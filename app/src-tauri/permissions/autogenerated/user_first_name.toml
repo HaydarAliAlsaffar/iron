@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-user-first-name"
+description = "Enables the user_first_name command without any pre-configured scope."
+commands.allow = ["user_first_name"]
+
+[[permission]]
+identifier = "deny-user-first-name"
+description = "Denies the user_first_name command without any pre-configured scope."
+commands.deny = ["user_first_name"]

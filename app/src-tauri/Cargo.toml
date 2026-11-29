@@ -1,0 +1,57 @@
+[package]
+name = "iron"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "=2.7.6", features = [] }
+
+[dependencies]
+# "unstable" turns on child webviews (one per tab).
+tauri = { version = "=2.12.7", features = ["unstable"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+# Filter list downloads with ETag (step 9).
+ureq = "=3.5.2"
+# adblock-rust with the WebKit content-blocking converter (spike 07).
+# default-features off: the default "single-thread" makes Engine unusable from other threads.
+# The other two defaults stay on.
+adblock = { version = "=0.13.6", default-features = false, features = ["content-blocking", "embedded-domain-resolver", "full-regex-handling"] }
+rusqlite = { version = "=0.43.0", features = ["bundled", "hooks"] }  # hooks: progress_handler, the time budget of Import from Brave (no extra crates)
+# Public suffix list for Import from Brave (brave.rs host_ok). Approved by Ali 26/11/26; the same
+# version adblock already pulls in through addr, so nothing new is downloaded.
+psl = "=2.1.261"
+# Phase 5 step 1 (Apple's extension, crxzip.rs and mac/crx.rs). Both already in the tree at
+# these versions (flate2 through png, sha2 through wry), so nothing new is downloaded.
+# flate2: deflate and CRC for the zip reader. sha2: the extension id and the file hashes.
+flate2 = "=1.1.11"
+sha2 = "=0.10.9"
+
+# Phase 7 item 2: WKFindConfiguration and WKFindResult (find in page); NSPrintInfo and NSPrintOperation
+# (print). Features only, no new crates.
+# Mac only: native back/forward on the tab's WKWebView. Same version as spike 08
+# (wry already depends on it). Only WebKit features, so no extra crates. Content world, script
+# message, frame info, security origin and block2: the private-world bridge (mac/channel.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKUserScript", "WKContentRuleList", "WKContentRuleListStore", "objc2-app-kit", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKFrameInfo", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKWebsiteDataStore", "WKHTTPCookieStore", "WKPreferences", "WKFindConfiguration", "WKFindResult", "block2"] }
+# Both already in the tree through wry. For "was this a real click" (mac.rs user_gesture_now). NSGraphicsContext: the event constructors of mac/input.rs (step 5).
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSWorkspace", "NSView", "NSWindow", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAlert", "NSPrintInfo", "NSPrintOperation", "NSButton", "NSTextField", "NSControl", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSMenu", "NSMenuItem", "block2"] }
+# NSMenu, NSMenuItem: the field menu Iron owns, so it can close it (mac/names.rs). Features only; muda builds them already.
+# NSTextField: the name box of File > Profile > New Profile (mac/cookies.rs ask_text). Feature only, no new crate.
+# NSURL, NSDictionary, NSArray, NSError: quarantine and "show in Finder" for downloads (step 8).
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSPathUtilities", "NSDate", "NSObject", "NSString", "NSURL", "NSDictionary", "NSArray", "NSError", "NSData", "NSValue", "NSGeometry", "NSHTTPCookie", "NSUUID", "NSFileCoordinator", "NSFilePresenter", "block2"] }
+# WKWebsiteDataStore, WKHTTPCookieStore, NSHTTPCookie, NSAlert: Import from Brave (brave.rs, mac/cookies.rs). Features only, no new crates.
+# NSUUID: a profile's own WebKit store (mac/stores.rs profile_store, Phase 7 item 5). wry turns it on already.
+# Approved in PLAN-v0.1.md section 4, already in the tree through wry. AnyObject and Retained.
+# "exception": catch an Objective-C exception instead of unwinding into Rust (mac/channel.rs). wry turns it on already.
+objc2 = { version = "=0.6.5", features = ["exception"] }
+# Blocks (callbacks) for WKContentRuleListStore and the click watch. Already in the tree through objc2-foundation.
+block2 = "=0.6.2"
+# openat, mkdirat, renameat, unlinkat, fdopendir, arc4random_buf, O_NOFOLLOW and getuid for
+# Apple's extension (mac/crx.rs). Already in the
+# tree at this version (through core-foundation and others), so nothing new is downloaded.
+libc = "=0.2.191"
+
+[features]
+# Builds the --selftest mode (fixture server and attack pages). Off in normal builds.
+selftest = ["objc2-app-kit/NSAppearance"]  # forced appearance (the snapshot features are on for the screenshot tool)

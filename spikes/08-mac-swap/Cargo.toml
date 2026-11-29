@@ -1,0 +1,16 @@
+[package]
+name = "mac-swap-spike"
+version = "0.0.1"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = "=2.7.6"
+
+[dependencies]
+tauri = { version = "=2.12.7", features = ["unstable"] }
+serde_json = "1"
+# Same versions as spike 01's Cargo.lock (they come in through wry). Mac only.
+objc2 = "=0.6.5"
+objc2-foundation = "=0.3.2"
+objc2-web-kit = "=0.3.2"
+block2 = "=0.6.2"

@@ -1,0 +1,1392 @@
+// Import from Brave (Mac). Copies every Brave cookie into Iron's own cookie store, once, from
+// Ali's menu click only (File > Import from Brave). No IPC command and no agent tool reaches it.
+//
+// Steps: copy Brave's Cookies database into a private temp folder (Brave's files are only read),
+// ask the Keychain for "Brave Safe Storage" (macOS shows its own prompt naming Iron), derive the
+// AES key, decrypt each row, hand the cookies to WebKit (mac/cookies.rs), delete the copy.
+// The password and key are zeroed after use and never logged. Cookie values never reach a log
+// or the UI: only counts do.
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Mutex;
+use std::time::Instant;
+use tauri::AppHandle;
+
+pub const MENU_ID: &str = "import_brave";
+
+const BRAVE_DIR: &str = "Library/Application Support/BraveSoftware/Brave-Browser";
+/// Chromium's time starts on 01/01/1601. Seconds from then to 01/01/1970.
+const EPOCH_1601: f64 = 11_644_473_600.0;
+
+// CommonCrypto lives in libSystem, which every Mac program links already.
+extern "C" {
+    fn CCKeyDerivationPBKDF(alg: u32, pw: *const u8, pw_len: usize, salt: *const u8, salt_len: usize, prf: u32, rounds: u32, out: *mut u8, out_len: usize) -> i32;
+    fn CCCrypt(op: u32, alg: u32, opts: u32, key: *const c_void, key_len: usize, iv: *const c_void, inp: *const c_void, in_len: usize, out: *mut c_void, out_cap: usize, moved: *mut usize) -> i32;
+    fn CC_SHA256(data: *const c_void, len: u32, md: *mut u8) -> *mut u8;
+}
+const PBKDF2: u32 = 2; // kCCPBKDF2
+const PRF_SHA1: u32 = 1; // kCCPRFHmacAlgSHA1
+const AES: u32 = 0; // kCCAlgorithmAES128
+#[cfg(any(test, feature = "selftest"))]
+const PKCS7: u32 = 1; // kCCOptionPKCS7Padding
+#[cfg(any(test, feature = "selftest"))]
+const ENCRYPT: u32 = 0;
+const DECRYPT: u32 = 1;
+
+/// Overwrite bytes so a secret does not linger in freed memory.
+fn wipe(b: &mut [u8]) {
+    for x in b.iter_mut() {
+        // SAFETY: a valid, aligned &mut u8. Volatile so the compiler keeps the write.
+        unsafe { std::ptr::write_volatile(x, 0) };
+    }
+}
+
+/// The AES-128 key. Zeroed when dropped.
+pub struct Key([u8; 16]);
+impl Drop for Key {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Chromium's Mac key: PBKDF2-HMAC-SHA1(password, "saltysalt", 1003 rounds, 16 bytes).
+pub fn derive_key(password: &[u8]) -> Option<Key> {
+    let mut k = Key([0; 16]);
+    let salt = b"saltysalt";
+    // SAFETY: every pointer and length pair describes a live buffer of that length.
+    let r = unsafe { CCKeyDerivationPBKDF(PBKDF2, password.as_ptr(), password.len(), salt.as_ptr(), salt.len(), PRF_SHA1, 1003, k.0.as_mut_ptr(), 16) };
+    (r == 0).then_some(k)
+}
+
+/// AES-128-CBC with an IV of 16 spaces. None on any CommonCrypto error (bad padding included).
+fn aes(op: u32, opts: u32, key: &Key, data: &[u8]) -> Option<Vec<u8>> {
+    let iv = [b' '; 16];
+    let mut out = vec![0u8; data.len() + 16];
+    let mut moved = 0usize;
+    // SAFETY: as above; `out` has room for the input plus one padding block.
+    let r = unsafe { CCCrypt(op, AES, opts, key.0.as_ptr().cast(), 16, iv.as_ptr().cast(), data.as_ptr().cast(), data.len(), out.as_mut_ptr().cast(), out.len(), &mut moved) };
+    if r != 0 {
+        wipe(&mut out);
+        return None;
+    }
+    out.truncate(moved);
+    Some(out)
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut md = [0u8; 32];
+    // SAFETY: `data` is live for its length, `md` holds 32 bytes. Cookie hosts are far below u32::MAX.
+    unsafe { CC_SHA256(data.as_ptr().cast(), data.len() as u32, md.as_mut_ptr()) };
+    md
+}
+
+/// Selftest and unit tests: make a "v10" value the way Brave does.
+#[cfg(any(test, feature = "selftest"))]
+pub fn encrypt_v10(key: &Key, plain: &[u8]) -> Vec<u8> {
+    let mut v = b"v10".to_vec();
+    v.extend(aes(ENCRYPT, PKCS7, key, plain).expect("encrypt"));
+    v
+}
+
+/// Selftest and unit tests: the plaintext Brave writes (version 24 and later): SHA-256 of the host, then the value.
+#[cfg(any(test, feature = "selftest"))]
+pub fn plain_for(host: &str, value: &str) -> Vec<u8> {
+    let mut p = sha256(host.as_bytes()).to_vec();
+    p.extend_from_slice(value.as_bytes());
+    p
+}
+
+/// The oldest database version Iron reads. From 24 every value starts with SHA-256 of its host,
+/// which ties a value to its row. Older files are refused whole.
+pub const MIN_VERSION: i64 = 24;
+pub const TOO_OLD: &str = "This Brave profile is too old to import.";
+/// Limits. Anything over one is skipped and counted (the file size refuses the whole import).
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+const MAX_ROWS: i64 = 20_000;
+const MAX_NAME_VALUE: usize = 4096;
+const MAX_PATH: usize = 1024;
+const MAX_HOST: usize = 253;
+
+/// Decrypt one "v10" value. The plaintext must start with SHA-256 of `host`, or the row is refused.
+/// None for anything that does not decrypt cleanly.
+pub fn decrypt(key: &Key, enc: &[u8], host: &str) -> Option<String> {
+    let body = enc.strip_prefix(b"v10")?;
+    if body.is_empty() || body.len() % 16 != 0 {
+        return None;
+    }
+    // Padding checked here: CommonCrypto's PKCS7 option passes some bad padding (a last byte of 0).
+    let mut plain = aes(DECRYPT, 0, key, body)?;
+    let pad = usize::from(*plain.last()?);
+    if !(1..=16).contains(&pad) || plain.len() < pad || plain[plain.len() - pad..].iter().any(|b| usize::from(*b) != pad) {
+        wipe(&mut plain);
+        return None;
+    }
+    plain.truncate(plain.len() - pad);
+    if plain.len() < 32 || plain[..32] != sha256(host.as_bytes()) {
+        wipe(&mut plain);
+        return None;
+    }
+    plain.drain(..32);
+    String::from_utf8(plain).ok()
+}
+
+/// Chromium time (microseconds since 01/01/1601 UTC) to Unix seconds. None for 0 or less.
+pub fn chromium_to_unix(us: i64) -> Option<f64> {
+    (us > 0).then(|| us as f64 / 1_000_000.0 - EPOCH_1601)
+}
+
+/// A cookie ready for WebKit. `expires` None means a session cookie.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cookie {
+    pub domain: String,
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    pub expires: Option<f64>,
+    pub secure: bool,
+    pub http_only: bool,
+    /// Chromium's numbers: 1 lax, 2 strict, anything else none.
+    pub same_site: i64,
+}
+
+/// One row as stored. Columns are read by name, so a missing or wrongly typed one fails the row.
+#[derive(Debug, Clone, Default)]
+pub struct Raw {
+    pub host: String,
+    pub name: String,
+    pub enc: Vec<u8>,
+    pub path: String,
+    pub expires_us: i64,
+    pub secure: bool,
+    pub http_only: bool,
+    pub has_expires: bool,
+    pub same_site: i64,
+    /// CHIPS partition (top_frame_site_key). Partitioned cookies are skipped: WebKit has no
+    /// public way to keep them partitioned, and unpartitioned they would follow Ali across sites.
+    pub partition: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Ok(Cookie),
+    Expired,
+    Skip,
+}
+
+/// A name, value or path WebKit could turn into a broken header: control characters anywhere,
+/// and ';' in the name or value. Chromium never stores these; a bad file could.
+fn clean(s: &str, semicolon_ok: bool) -> bool {
+    !s.chars().any(|c| c.is_control() || (!semicolon_ok && c == ';'))
+}
+
+/// A cookie host: at most 253 characters of letters, digits, '-' and '.', with an optional leading
+/// dot (a domain cookie), never on an IP address. Without the dot it must not be a public suffix
+/// (".com", ".co.uk") and must have a registrable domain: WebKit's setCookie keeps such cookies
+/// (seen in the selftest), and one would go to every site under that suffix.
+pub fn host_ok(host: &str) -> bool {
+    let bare = host.strip_prefix('.').unwrap_or(host);
+    let ip = bare.parse::<std::net::Ipv4Addr>().is_ok();
+    let shape = host.len() <= MAX_HOST
+        && !bare.is_empty()
+        && bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !bare.starts_with('.')
+        && !bare.ends_with('.')
+        && !bare.contains("..");
+    if !shape {
+        return false;
+    }
+    if ip {
+        return !host.starts_with('.'); // host-only IP cookies only
+    }
+    let lower = bare.to_ascii_lowercase();
+    psl::domain_str(&lower).is_some() && psl::suffix_str(&lower) != Some(lower.as_str())
+}
+
+pub fn to_cookie(r: &Raw, key: &Key, now: f64) -> Outcome {
+    // Only encrypted rows: a plain value has no host hash tying it to its row.
+    if !host_ok(&r.host) || !r.partition.is_empty() || r.enc.is_empty() {
+        return Outcome::Skip;
+    }
+    let Some(value) = decrypt(key, &r.enc, &r.host) else { return Outcome::Skip };
+    let expires = if r.has_expires { chromium_to_unix(r.expires_us) } else { None };
+    if expires.is_some_and(|t| t <= now) {
+        return Outcome::Expired;
+    }
+    let path = if r.path.is_empty() { "/".to_string() } else { r.path.clone() };
+    if !clean(&r.name, false) || !clean(&value, false) || !clean(&path, true) || r.name.len() + value.len() > MAX_NAME_VALUE || path.len() > MAX_PATH {
+        return Outcome::Skip;
+    }
+    Outcome::Ok(Cookie { domain: r.host.clone(), name: r.name.clone(), value, path, expires, secure: r.secure, http_only: r.http_only, same_site: r.same_site })
+}
+
+/// None if any column is missing or has the wrong type.
+fn read_raw(row: &rusqlite::Row) -> Option<Raw> {
+    use rusqlite::types::ValueRef;
+    // Only a missing column means unpartitioned (older files). If it exists it must be TEXT (NULL,
+    // a number or a blob skip the row).
+    let partition = match row.get_ref("top_frame_site_key") {
+        Ok(ValueRef::Text(t)) => String::from_utf8(t.to_vec()).ok()?,
+        Err(rusqlite::Error::InvalidColumnName(_)) => String::new(),
+        _ => return None,
+    };
+    let int = |c: &str| row.get::<_, i64>(c).ok();
+    Some(Raw {
+        host: row.get("host_key").ok()?,
+        name: row.get("name").ok()?,
+        enc: row.get("encrypted_value").ok()?,
+        path: row.get("path").ok()?,
+        expires_us: int("expires_utc")?,
+        secure: int("is_secure")? != 0,
+        http_only: int("is_httponly")? != 0,
+        has_expires: int("has_expires")? != 0,
+        same_site: int("samesite")?,
+        partition,
+    })
+}
+
+/// Most time SQLite may spend on one import. The progress handler stops any statement after it,
+/// so a crafted file cannot keep a query running forever.
+const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The time limit on a connection, removed again when this guard drops (on every path, a panic too).
+/// It is cooperative: SQLite calls the handler every 10,000 steps, so it stops runaway queries, not
+/// one slow disk read.
+struct Limited<'a>(&'a mut rusqlite::Connection);
+impl std::ops::Deref for Limited<'_> {
+    type Target = rusqlite::Connection;
+    fn deref(&self) -> &rusqlite::Connection {
+        self.0
+    }
+}
+impl Drop for Limited<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+/// Stop every statement on `conn` once `budget` has passed from now, until the guard drops.
+fn limit_time(conn: &mut rusqlite::Connection, budget: std::time::Duration) -> Limited<'_> {
+    let deadline = std::time::Instant::now() + budget;
+    let _ = conn.progress_handler(10_000, Some(move || std::time::Instant::now() > deadline));
+    Limited(conn)
+}
+
+/// Rows past the cap, counted as skipped. An error (timeout, corruption) is an error, never 0.
+fn rows_over_cap(conn: &rusqlite::Connection) -> Result<usize, String> {
+    let total: i64 = conn.query_row("SELECT count(*) FROM cookies", [], |r| r.get(0)).map_err(|_| "Brave's cookie file could not be read.".to_string())?;
+    Ok(usize::try_from(total - MAX_ROWS).unwrap_or(0))
+}
+
+/// (cookies to set, rows skipped). Expired cookies are dropped and not counted as skipped.
+pub fn read_conn(conn: &mut rusqlite::Connection, key: &Key, now: f64) -> Result<(Vec<Cookie>, usize), String> {
+    const BAD: &str = "Brave's cookie file could not be read.";
+    let conn = limit_time(conn, BUDGET);
+    // Real tables only: a view could compute rows from anything.
+    for t in ["meta", "cookies"] {
+        let kind: Option<String> = conn.query_row("SELECT type FROM sqlite_master WHERE name = ?1", [t], |r| r.get(0)).ok();
+        if kind.as_deref() != Some("table") {
+            return Err(if t == "meta" { TOO_OLD.into() } else { BAD.into() });
+        }
+    }
+    let version: Option<i64> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| r.get::<_, rusqlite::types::Value>(0))
+        .ok()
+        .and_then(|v| match v {
+            rusqlite::types::Value::Integer(i) => Some(i),
+            rusqlite::types::Value::Text(t) => t.trim().parse().ok(),
+            _ => None,
+        });
+    if version.is_none_or(|v| v < MIN_VERSION) {
+        return Err(TOO_OLD.into());
+    }
+    let mut stmt = conn.prepare(&format!("SELECT * FROM cookies LIMIT {MAX_ROWS}")).map_err(|_| BAD.to_string())?;
+    let mut rows = stmt.query([]).map_err(|_| BAD.to_string())?;
+    let (mut out, mut skipped) = (vec![], 0usize);
+    loop {
+        let row = match rows.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(_) => return Err(BAD.into()), // a corrupt page: stop, nothing half-read is set
+        };
+        match read_raw(row).map(|r| to_cookie(&r, key, now)) {
+            Some(Outcome::Ok(c)) => out.push(c),
+            Some(Outcome::Expired) => {}
+            Some(Outcome::Skip) | None => skipped += 1,
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    skipped += rows_over_cap(&conn)?;
+    Ok((out, skipped))
+}
+
+/// A private 0700 folder holding the copy. Removed when dropped, whatever happened. `_lock` holds an
+/// exclusive flock on its "lock" file for the whole import, so the launch cleanup of another Iron
+/// never deletes a live copy (even if the Keychain prompt stays open for hours).
+pub struct Copy(PathBuf, #[allow(dead_code)] std::fs::File);
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+impl Copy {
+    pub fn db(&self) -> PathBuf {
+        self.0.join("Cookies")
+    }
+}
+
+extern "C" {
+    fn flock(fd: i32, op: i32) -> i32;
+}
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+
+/// Take an exclusive flock on `f`. `wait` false: fail at once if someone holds it.
+fn lock(f: &std::fs::File, wait: bool) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a valid open fd; flock only changes the lock.
+    unsafe { flock(f.as_raw_fd(), if wait { LOCK_EX } else { LOCK_EX | LOCK_NB }) == 0 }
+}
+
+extern "C" {
+    fn getuid() -> u32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+fn my_uid() -> u32 {
+    // SAFETY: getuid cannot fail.
+    unsafe { getuid() }
+}
+
+/// Our own temp folder (/var/folders/.../T): a real folder, ours, writable by no one else.
+fn temp_base() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let base = crate::mac::user_temp_dir()?;
+    let m = std::fs::symlink_metadata(&base).ok()?;
+    (m.is_dir() && m.uid() == my_uid() && m.mode() & 0o022 == 0).then_some(base)
+}
+
+// libSystem calls for the no-follow copy. Flag values from macOS sys/fcntl.h.
+extern "C" {
+    fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+    fn openat(dir: i32, path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+}
+const O_RDONLY: i32 = 0;
+const O_NONBLOCK: i32 = 0x0004;
+const O_NOFOLLOW: i32 = 0x0100;
+const O_DIRECTORY: i32 = 0x0010_0000;
+const O_CLOEXEC: i32 = 0x0100_0000;
+
+/// `open` or `openat` as an owned File. `dir` None: `path` as is.
+fn open_raw(dir: Option<&std::fs::File>, path: &std::ffi::CStr, flags: i32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: `path` is a valid C string; a returned fd >= 0 is new and owned by the File.
+    let fd = unsafe {
+        match dir {
+            Some(d) => openat(d.as_raw_fd(), path.as_ptr(), flags | O_CLOEXEC),
+            None => open(path.as_ptr(), flags | O_CLOEXEC),
+        }
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Copy `<profile>/Cookies` and its -wal, -shm and -journal files (if any) into a new private
+/// folder. The profile folder is opened once without following a symlink, and each file is opened
+/// relative to that handle (openat), also without following one, and non-blocking so a FIFO cannot
+/// hang the open. fstat on the handle must say regular file. At most 64 MB in all. Brave's files
+/// are only read. The copy holds Brave's encrypted database, so it lives in a 0700 folder.
+pub fn copy_db(profile: &Path) -> Result<Copy, String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let not_real = || "Brave's profile folder is not a real folder.".to_string();
+    let cpath = std::ffi::CString::new(profile.as_os_str().as_bytes()).map_err(|_| not_real())?;
+    let dir = open_raw(None, &cpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW).map_err(|_| not_real())?;
+    let base = temp_base().ok_or("Iron has no private temp folder.")?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let out = base.join(format!("iron-brave-{}-{nanos}", std::process::id()));
+    // create (not create_all): fails if the folder already exists, so no one can plant it first.
+    std::fs::DirBuilder::new().mode(0o700).create(&out).map_err(|_| "Iron could not make a private temp folder.".to_string())?;
+    let lock_file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out.join("lock"));
+    let lock_file = match lock_file {
+        Ok(f) if lock(&f, true) => f,
+        _ => {
+            let _ = std::fs::remove_dir_all(&out);
+            return Err("Iron could not make a private temp folder.".into());
+        }
+    };
+    let copy = Copy(out, lock_file);
+    let mut total = 0u64;
+    const BIG: &str = "Brave's cookie file is larger than 64 MB, so Iron did not import it.";
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let name = format!("Cookies{suffix}");
+        let cname = std::ffi::CString::new(name.as_str()).expect("no NUL in a fixed name");
+        let src = match open_raw(Some(&dir), &cname, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("Brave's cookie file was not found.".into()),
+            Err(_) => return Err("Brave's cookie file could not be opened (it may be a link).".into()),
+        };
+        // fstat: S_ISREG only. A FIFO, device or folder is refused before any read. (O_NONBLOCK has
+        // no effect on reads of a regular file, so it can stay set.)
+        let m = src.metadata().map_err(|_| "Brave's cookie file could not be read.".to_string())?;
+        if !m.is_file() {
+            return Err("Brave's cookie file is not a regular file.".into());
+        }
+        if total + m.len() > MAX_FILE {
+            return Err(BIG.into());
+        }
+        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(copy.0.join(&name)).map_err(|_| "Iron could not copy Brave's cookie file.".to_string())?;
+        // take: the file may grow while it is copied; never copy past the cap.
+        let n = std::io::copy(&mut std::io::Read::take(&src, MAX_FILE - total + 1), &mut dst).map_err(|_| "Iron could not copy Brave's cookie file.".to_string())?;
+        total += n;
+        if total > MAX_FILE {
+            return Err(BIG.into());
+        }
+    }
+    Ok(copy)
+}
+
+/// The pid in a copy folder's name (`iron-brave-<pid>-<nanos>`), if it is one.
+fn folder_pid(name: &str) -> Option<i32> {
+    let (pid, nanos) = name.strip_prefix("iron-brave-")?.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(nanos) {
+        return None;
+    }
+    pid.parse::<i32>().ok().filter(|&p| p > 0)
+}
+
+/// At launch: copies left by an Iron that died mid-import are removed, and any of our copies older
+/// than an hour whatever the pid (an import never takes that long). Only real folders (never a
+/// symlink) owned by us, in our own private temp folder. A folder whose "lock" is held (a live
+/// import) is always kept.
+pub fn remove_stale() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(base) = temp_base() else { return };
+    let Ok(entries) = std::fs::read_dir(&base) else { return };
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(folder_pid) else { continue };
+        // SAFETY: signal 0 only asks whether the process exists. EPERM (1): it exists.
+        let alive = unsafe { kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1);
+        let p = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        if !m.is_dir() || m.uid() != my_uid() {
+            continue;
+        }
+        let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > std::time::Duration::from_secs(3600));
+        if !(old || (pid != std::process::id() as i32 && !alive)) {
+            continue;
+        }
+        // Held while removing, so an import cannot take the folder meanwhile. No lock file (a crash
+        // before it was made): the age and pid rules decide.
+        let cpath = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.join("lock").as_os_str())).ok();
+        let held = match cpath.map(|c| open_raw(None, &c, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
+            Some(Ok(f)) => {
+                if !lock(&f, false) {
+                    continue; // a live import holds it
+                }
+                Some(f)
+            }
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => continue, // a symlink or anything odd: leave it
+        };
+        let _ = std::fs::remove_dir_all(&p);
+        drop(held);
+    }
+}
+
+/// Read the copied database. The copy is ours, so SQLite may roll back a hot journal in it.
+pub fn read_copy(copy: &Copy, key: &Key) -> Result<(Vec<Cookie>, usize), String> {
+    let mut conn = rusqlite::Connection::open_with_flags(copy.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|_| "Brave's cookie file could not be opened.".to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    read_conn(&mut conn, key, now)
+}
+
+// Security.framework and CoreFoundation, for the Keychain read. Iron itself asks, so the macOS
+// prompt names Iron and an "Always Allow" goes to Iron only.
+#[repr(C)]
+struct CfCallbacks {
+    _opaque: [u8; 0],
+}
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    static kSecClass: *const c_void;
+    static kSecClassGenericPassword: *const c_void;
+    static kSecAttrService: *const c_void;
+    static kSecReturnData: *const c_void;
+    static kSecMatchLimit: *const c_void;
+    static kSecMatchLimitOne: *const c_void;
+    fn SecItemCopyMatching(query: *const c_void, result: *mut *const c_void) -> i32;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: CfCallbacks;
+    static kCFTypeDictionaryValueCallBacks: CfCallbacks;
+    fn CFDictionaryCreate(alloc: *const c_void, keys: *const *const c_void, values: *const *const c_void, n: isize, kcb: *const CfCallbacks, vcb: *const CfCallbacks) -> *const c_void;
+    fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, len: isize, encoding: u32, external: u8) -> *const c_void;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFDataGetTypeID() -> usize;
+    fn CFDataGetLength(d: *const c_void) -> isize;
+    fn CFDataGetBytePtr(d: *const c_void) -> *const u8;
+    fn CFRelease(cf: *const c_void);
+}
+const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+const ERR_NOT_FOUND: i32 = -25300; // errSecItemNotFound
+const ERR_CANCELLED: i32 = -128; // errSecUserCanceled
+
+/// The "Brave Safe Storage" password, straight from Security.framework. macOS shows its own
+/// Keychain prompt and Ali chooses. Nothing is stored; the caller wipes the returned Vec.
+fn keychain_password() -> Result<Vec<u8>, String> {
+    #[cfg(feature = "selftest")]
+    if let Some(h) = test_hooks() {
+        return Ok(h.password);
+    }
+    let service = "Brave Safe Storage";
+    // SAFETY: CoreFoundation calls with live pointers; every object we create or get back is released once.
+    unsafe {
+        let svc = CFStringCreateWithBytes(std::ptr::null(), service.as_ptr(), service.len() as isize, UTF8, 0);
+        if svc.is_null() {
+            return Err("Iron could not ask the Keychain.".into());
+        }
+        let keys = [kSecClass, kSecAttrService, kSecReturnData, kSecMatchLimit];
+        let vals = [kSecClassGenericPassword, svc, kCFBooleanTrue, kSecMatchLimitOne];
+        let query = CFDictionaryCreate(std::ptr::null(), keys.as_ptr(), vals.as_ptr(), 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFRelease(svc);
+        if query.is_null() {
+            return Err("Iron could not ask the Keychain.".into());
+        }
+        let mut out: *const c_void = std::ptr::null();
+        let status = SecItemCopyMatching(query, &mut out);
+        CFRelease(query);
+        if status != 0 || out.is_null() {
+            if !out.is_null() {
+                CFRelease(out);
+            }
+            return Err(match status {
+                ERR_NOT_FOUND => "Brave's key is not in the Keychain, so there is nothing to import.".into(),
+                ERR_CANCELLED => "The Keychain was not unlocked, so Iron imported nothing.".into(),
+                _ => "The Keychain did not give Iron Brave's key (Deny was chosen, or it failed).".into(),
+            });
+        }
+        if CFGetTypeID(out) != CFDataGetTypeID() {
+            CFRelease(out);
+            return Err("The Keychain gave back something unexpected.".into());
+        }
+        let (ptr, len) = (CFDataGetBytePtr(out), usize::try_from(CFDataGetLength(out)).unwrap_or(0));
+        // Copy out and release at once. CFData is immutable, so it is never written to; the caller
+        // wipes this Vec after use.
+        let pw = if ptr.is_null() { vec![] } else { std::slice::from_raw_parts(ptr, len).to_vec() };
+        CFRelease(out);
+        Ok(pw)
+    }
+}
+
+/// Control and bidi characters (which can make a name read as something else) removed, at most 40 left.
+fn shown_name(s: &str) -> String {
+    let bidi = |c: char| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    s.chars().filter(|&c| !c.is_control() && !bidi(c)).take(40).collect()
+}
+
+/// Brave profiles that have a Cookies file: (folder, name to show). Default first. The real error
+/// of reading Brave's folder comes back (macOS blocks other apps' data with PermissionDenied).
+fn profiles(root: &Path) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let rd = std::fs::read_dir(root)?;
+    // Names come from Brave's "Local State" (untrusted text, shown in an alert only).
+    let names: serde_json::Value = std::fs::read(root.join("Local State")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut out = vec![];
+    for e in rd {
+        let e = e?;
+        let dir = e.file_name().to_string_lossy().to_string();
+        if !(dir == "Default" || dir.starts_with("Profile ")) || !e.path().join("Cookies").is_file() {
+            continue;
+        }
+        let shown = shown_name(names["profile"]["info_cache"][&dir]["name"].as_str().unwrap_or(&dir));
+        let dir_shown = shown_name(&dir);
+        let label = if shown == dir_shown { dir_shown } else { format!("{shown} ({dir_shown})") };
+        out.push((e.path(), label));
+    }
+    out.sort_by_key(|(p, _)| (p.file_name().is_none_or(|n| n != "Default"), p.clone()));
+    Ok(out)
+}
+
+/// How long the first look into Brave's folder may take. macOS can hold the call while it decides
+/// about access to another app's data; Iron then says so instead of waiting in silence.
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub const BLOCKED: &str = "macOS blocked Iron from reading Brave's data.";
+pub const NONE_FOUND: &str = "No Brave profile with cookies was found.";
+
+#[derive(Debug, PartialEq)]
+pub enum Listed {
+    Found(Vec<(PathBuf, String)>),
+    /// macOS refused (PermissionDenied or "Operation not permitted"), or the call did not return in time.
+    Blocked,
+    /// No Brave folder, or one with no profile that has cookies.
+    None,
+    /// Any other error, by kind only.
+    Failed(std::io::ErrorKind),
+}
+
+fn classify(r: std::io::Result<Vec<(PathBuf, String)>>) -> Listed {
+    match r {
+        Ok(v) if v.is_empty() => Listed::None,
+        Ok(v) => Listed::Found(v),
+        // EPERM (1) is what the app-data protection gives; EACCES is plain permissions.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1) => Listed::Blocked,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Listed::None,
+        Err(e) => Listed::Failed(e.kind()),
+    }
+}
+
+pub const STILL: &str = "macOS is still deciding about access. Try again in a minute.";
+
+pub const STUCK: &str = "macOS has not answered about Brave's folder. Quit and reopen Iron, then try again.";
+pub const PROBE_FAILED: &str = "Iron could not look into Brave's folder. Try again.";
+/// A look still stuck after this long is not coming back while Iron runs.
+const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Why a bounded look into Brave's folder gave no answer.
+#[derive(Debug, PartialEq)]
+pub enum Probe {
+    /// It did not answer within the wait (the thread is left to finish on its own).
+    Late,
+    /// An earlier look is still stuck (started this long ago), so no second thread is started.
+    Busy(std::time::Duration),
+    /// The helper thread could not start, or the call panicked.
+    Failed,
+}
+
+/// When the one look into Brave's folder allowed at a time started. A stuck one keeps it until it
+/// returns, so stuck threads never pile up.
+static PROBING: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Clears the slot when the look ends: normally, by panic, or because its thread never started.
+struct Slot(&'static Mutex<Option<Instant>>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Run `f` on a helper thread and wait at most `wait`. At most one such thread per `slot`: while an
+/// earlier one is still stuck in the file system, this returns Busy instead of starting another.
+fn bounded<T: Send + 'static>(slot: &'static Mutex<Option<Instant>>, wait: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Probe> {
+    {
+        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = *s {
+            return Err(Probe::Busy(t.elapsed()));
+        }
+        *s = Some(Instant::now());
+    }
+    let guard = Slot(slot);
+    let (tx, rx) = std::sync::mpsc::channel();
+    // A failed spawn drops the closure, and with it the guard and the sender.
+    let _ = std::thread::Builder::new().name("iron-brave-probe".into()).spawn(move || {
+        let _guard = guard;
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(wait).map_err(|e| match e {
+        RecvTimeoutError::Timeout => Probe::Late,
+        RecvTimeoutError::Disconnected => Probe::Failed,
+    })
+}
+
+/// The message for a look that gave no answer, with a breadcrumb.
+fn no_answer(p: Probe) -> String {
+    use crate::crumbs::note;
+    match p {
+        Probe::Busy(d) if d >= STUCK_AFTER => {
+            note("brave", "an earlier look into Brave's folder has been stuck over 60 s");
+            STUCK.into()
+        }
+        Probe::Busy(_) => {
+            note("brave", "an earlier look into Brave's folder is still stuck");
+            STILL.into()
+        }
+        Probe::Late => {
+            note("brave", "a look into Brave's folder did not answer in time");
+            STILL.into()
+        }
+        Probe::Failed => {
+            note("brave", "a look into Brave's folder failed to run");
+            PROBE_FAILED.into()
+        }
+    }
+}
+
+/// `profiles` under `bounded`. Late counts as Blocked (macOS is holding the read); the rest are errors.
+fn list_timed(root: &Path, wait: std::time::Duration) -> Result<Listed, String> {
+    let r = root.to_path_buf();
+    match bounded(&PROBING, wait, move || profiles(&r)) {
+        Ok(r) => Ok(classify(r)),
+        Err(Probe::Late) => {
+            crate::crumbs::note("brave", "profile list did not answer in time");
+            Ok(Listed::Blocked)
+        }
+        Err(p) => Err(no_answer(p)),
+    }
+}
+
+/// `same_folder` under `bounded` (canonicalize also reads the protected folder). No answer is an
+/// error, never "not Brave's folder".
+fn same_folder_timed(picked: &Path, root: &Path, wait: std::time::Duration) -> Result<bool, String> {
+    let (p, r) = (picked.to_path_buf(), root.to_path_buf());
+    bounded(&PROBING, wait, move || same_folder(&p, &r)).map_err(no_answer)
+}
+
+/// Ali picked a folder in the open panel. It must be Brave's folder itself (same canonical path,
+/// and not a symlink), so a pick elsewhere is never read as Brave's data.
+pub fn same_folder(picked: &Path, root: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    std::fs::symlink_metadata(picked).is_ok_and(|m| m.is_dir()) && real(picked).is_some() && real(picked) == real(root)
+}
+
+fn brave_running() -> bool {
+    #[cfg(feature = "selftest")]
+    if test_hooks().is_some() {
+        return false; // the selftest's fake Brave never runs; Ali's real one must not matter
+    }
+    let child = {
+        let _spawning = crate::spawn_lock(); // see main.rs SPAWN
+        std::process::Command::new("/usr/bin/pgrep").args(["-x", "Brave Browser"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+    };
+    child.and_then(|mut c| c.wait()).is_ok_and(|s| s.success())
+}
+
+fn brave_root() -> Option<PathBuf> {
+    #[cfg(feature = "selftest")]
+    if let Some(h) = test_hooks() {
+        return Some(h.root);
+    }
+    Some(Path::new(&std::env::var_os("HOME")?).join(BRAVE_DIR))
+}
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Clears RUNNING when the import thread ends, also by a panic.
+struct Running;
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+pub const ALREADY: &str = "An import from Brave is already running. Finish or cancel its window first.";
+
+/// The menu click. Runs on its own thread so the menu stays free; one import at a time. A second
+/// click while one runs says so.
+pub fn start(app: &AppHandle) {
+    let app = app.clone();
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        crate::crumbs::note("brave", "start: an import is already running");
+        std::thread::spawn(move || tell(&app, ALREADY));
+        return;
+    }
+    crate::crumbs::note("brave", "start: import thread starting");
+    let guard = Running;
+    std::thread::spawn(move || {
+        let guard = guard;
+        let msg = match run(&app) {
+            Ok(Some((n, m))) => Some(format!("Imported {n} cookies from Brave. Skipped {m}.")),
+            Ok(None) => None, // cancelled
+            Err(e) => Some(e),
+        };
+        crate::crumbs::note("brave", match &msg {
+            None => "run: ended, cancelled",
+            Some(m) if m.starts_with("Imported ") => "run: ended, imported",
+            Some(_) => "run: ended with a message",
+        });
+        if let Some(m) = &msg {
+            // An alert that failed earlier has no text worth showing again; say what happened.
+            let shown = if m == ALERT_FAILED { "Iron could not show its import window, so nothing was imported. Try again." } else { m };
+            tell(&app, shown);
+        }
+        drop(guard); // the import is over once its last alert is closed
+        #[cfg(feature = "selftest")]
+        if let Some(h) = test_hooks() {
+            let _ = h.done.send(msg.unwrap_or_default());
+        }
+    });
+}
+
+pub const ALERT_FAILED: &str = "alert failed";
+
+/// An alert whose failure to show is an error (never read as Cancel), so the import stops and the
+/// last message gets its own fallback in `start`.
+fn ask(app: &AppHandle, title: &str, text: &str, buttons: &[&str]) -> Result<Option<usize>, String> {
+    crate::mac::cookies::alert(app, title, text, buttons).map_err(|_| ALERT_FAILED.to_string())
+}
+
+/// The last message of an import. If the alert cannot show, try once more, then ask macOS for
+/// attention (the Dock icon bounces) and log "alert failed": never nothing at all.
+fn tell(app: &AppHandle, text: &str) {
+    use crate::mac::cookies::{alert, request_attention};
+    if alert(app, "Import from Brave", text, &[]).is_ok() {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    if alert(app, "Import from Brave", text, &[]).is_ok() {
+        return;
+    }
+    crate::crumbs::note("alert", ALERT_FAILED);
+    request_attention(app);
+}
+
+/// Find the profile folder to import, asking Ali where needed. None: he cancelled (or a message is due).
+fn pick_profile(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    use crate::mac::cookies::{choose_folder, open_privacy_pane};
+    let alert = ask;
+    let root = brave_root().ok_or("no home folder")?;
+    let mut listed = list_timed(&root, PROBE_WAIT)?;
+    crate::crumbs::note("brave", &format!("run: profile list: {}", label(&listed)));
+    if listed == Listed::Blocked {
+        let text = "Choose Brave's folder in the next window to let Iron read it. It is already selected: click Open.";
+        match alert(app, BLOCKED, text, &["Choose Brave Folder\u{2026}"])? {
+            Some(0) => {}
+            _ => return Ok(None),
+        }
+        let Some(picked) = choose_folder(app, root.parent().unwrap_or(&root), "Choose Brave's folder (Brave-Browser) so Iron can read its cookies.") else { return Ok(None) };
+        if !same_folder_timed(&picked, &root, PROBE_WAIT)? {
+            crate::crumbs::note("brave", "run: the chosen folder is not Brave's folder");
+            return Err("That is not Brave's folder (Library > Application Support > BraveSoftware > Brave-Browser), so Iron imported nothing.".into());
+        }
+        listed = list_timed(&root, PROBE_WAIT)?;
+        crate::crumbs::note("brave", &format!("run: profile list after the pick: {}", label(&listed)));
+        if listed == Listed::Blocked {
+            let text = "Add Iron under System Settings > Privacy & Security > Full Disk Access, then choose File > Import from Brave again.";
+            if alert(app, BLOCKED, text, &["Open Full Disk Access"])? == Some(0) {
+                open_privacy_pane();
+            }
+            return Ok(None);
+        }
+    }
+    let list = match listed {
+        Listed::Found(v) => v,
+        Listed::None => return Err(NONE_FOUND.into()),
+        Listed::Blocked => return Err(BLOCKED.into()),
+        Listed::Failed(_) => return Err("Iron could not read Brave's folder.".into()),
+    };
+    if list.len() == 1 {
+        return Ok(Some(list[0].0.clone()));
+    }
+    let shown: Vec<&str> = list.iter().take(10).map(|(_, l)| l.as_str()).collect();
+    match alert(app, "Import from Brave", "Which Brave profile?", &shown)? {
+        Some(i) if i < shown.len() => Ok(Some(list[i].0.clone())),
+        _ => Ok(None),
+    }
+}
+
+/// For the log: the outcome without names or paths.
+fn label(l: &Listed) -> String {
+    match l {
+        Listed::Found(v) => format!("{} profile(s)", v.len()),
+        Listed::Blocked => "blocked".into(),
+        Listed::None => "none".into(),
+        Listed::Failed(k) => format!("failed ({k:?})"),
+    }
+}
+
+fn run(app: &AppHandle) -> Result<Option<(usize, usize)>, String> {
+    use crate::crumbs::note;
+    let alert = ask;
+    // Brave keeps recent cookie changes in memory and writes them later, so a copy taken while it
+    // runs can miss the newest ones. Ask Ali to quit it instead of importing a partial set.
+    if brave_running() {
+        note("brave", "run: Brave is running");
+        return Err("Quit Brave first, so every cookie is saved to disk. Then choose File > Import from Brave again.".into());
+    }
+    note("brave", "run: Brave is not running");
+    let Some(profile) = pick_profile(app)? else { return Ok(None) };
+    let notice = "Iron will copy all your Brave cookies, so you stay signed in to your sites.\nWhen macOS asks, choose Allow.";
+    if alert(app, "Import from Brave", notice, &["Import"])? != Some(0) {
+        return Ok(None);
+    }
+    let copy = copy_db(&profile).inspect_err(|_| note("brave", "run: copy failed"))?;
+    note("brave", "run: copied, asking the Keychain");
+    let mut pw = keychain_password().inspect_err(|_| note("brave", "run: Keychain gave no key"))?;
+    note("brave", "run: Keychain answered");
+    let key = derive_key(&pw);
+    wipe(&mut pw);
+    let key = key.ok_or("Iron could not derive Brave's key.")?;
+    let (cookies, skipped) = read_copy(&copy, &key).inspect_err(|_| note("brave", "run: reading the copy failed"))?;
+    note("brave", &format!("run: read {} cookies, skipped {skipped}", cookies.len()));
+    drop(key);
+    drop(copy);
+    let (set, failed) = crate::mac::cookies::set_all(app, cookies)?;
+    note("brave", &format!("run: set {set}, refused {failed}"));
+    Ok(Some((set, skipped + failed)))
+}
+
+/// Selftest hooks: a fake Brave folder and a test password (no Keychain), scripted answers for the
+/// alerts and the open panel (nothing is shown, so focus is never taken), the texts shown, and a
+/// channel for the final message.
+#[cfg(feature = "selftest")]
+#[derive(Clone)]
+pub struct TestHooks {
+    pub root: PathBuf,
+    pub password: Vec<u8>,
+    /// Answers in order: Some(button index) or None (closed or Cancel).
+    pub answers: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Option<usize>>>>,
+    /// Folder the open panel "returns".
+    pub pick: Option<PathBuf>,
+    pub shown: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub done: std::sync::mpsc::Sender<String>,
+}
+#[cfg(feature = "selftest")]
+pub static TEST: std::sync::Mutex<Option<TestHooks>> = std::sync::Mutex::new(None);
+#[cfg(feature = "selftest")]
+pub fn test_hooks() -> Option<TestHooks> {
+    TEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Selftest: the same pipeline with a test password and a fake profile folder (no Keychain, no alerts).
+#[cfg(feature = "selftest")]
+pub fn import_for_test(app: &AppHandle, profile: &Path, password: &[u8]) -> Result<(usize, usize), String> {
+    let copy = copy_db(profile)?;
+    let key = derive_key(password).ok_or("key")?;
+    let (cookies, skipped) = read_copy(&copy, &key)?;
+    let (set, failed) = crate::mac::cookies::set_all(app, cookies)?;
+    Ok((set, skipped + failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> Key {
+        derive_key(b"test password").unwrap()
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn known_vector() {
+        // Made outside Iron: Python hashlib.pbkdf2_hmac('sha1', b'test password', b'saltysalt', 1003, 16),
+        // then `openssl enc -aes-128-cbc -K <key> -iv 2020...20` of sha256("h") + "hello cookie".
+        let k = key();
+        assert_eq!(k.0, [0x24, 0x53, 0xfa, 0x64, 0x51, 0xa5, 0x91, 0xb0, 0x79, 0xc2, 0xa0, 0x35, 0x4c, 0xaa, 0x2e, 0xfe]);
+        let mut enc = b"v10".to_vec();
+        enc.extend(hex("84c14c6e2a90ab5aeaab75dd63daf554d4a84d9d5a67dfd628a9dbf69c02aab7c841b07e0438163dd11929fe925c837b"));
+        assert_eq!(decrypt(&k, &enc, "h").as_deref(), Some("hello cookie"));
+        assert_eq!(decrypt(&k, &enc, "g"), None); // the same value moved to another host
+    }
+
+    #[test]
+    fn round_trip() {
+        let k = key();
+        let enc = encrypt_v10(&k, &plain_for(".example.com", "abc=1"));
+        assert_eq!(decrypt(&k, &enc, ".example.com").as_deref(), Some("abc=1"));
+        // Empty value still round-trips.
+        let enc = encrypt_v10(&k, &plain_for("a.com", ""));
+        assert_eq!(decrypt(&k, &enc, "a.com").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn host_hash_always_checked() {
+        let k = key();
+        // No hash (an old-style value), long or short: refused.
+        for v in ["v", "a-value-longer-than-thirty-two-bytes-for-sure"] {
+            assert_eq!(decrypt(&k, &encrypt_v10(&k, v.as_bytes()), "a.com"), None, "{v}");
+        }
+        // Hash of another host: refused.
+        assert_eq!(decrypt(&k, &encrypt_v10(&k, &plain_for("b.com", "v")), "a.com"), None);
+    }
+
+    #[test]
+    fn bad_input_is_skipped() {
+        let k = key();
+        let good = encrypt_v10(&k, &plain_for("h", "hello"));
+        assert_eq!(decrypt(&k, &good, "h").as_deref(), Some("hello"));
+        // Not v10.
+        let mut v11 = good.clone();
+        v11[2] = b'1';
+        assert_eq!(decrypt(&k, &v11, "h"), None);
+        assert_eq!(decrypt(&k, &good[3..], "h"), None);
+        // Short and empty input, and a length that is not whole blocks.
+        assert_eq!(decrypt(&k, b"v10", "h"), None);
+        assert_eq!(decrypt(&k, b"v1", "h"), None);
+        assert_eq!(decrypt(&k, b"", "h"), None);
+        assert_eq!(decrypt(&k, &good[..good.len() - 1], "h"), None);
+        // Bad padding: last byte 0, 17 (too big), and 2 after a byte that is not 2.
+        for b in [0u8, 17, 2] {
+            let mut block = [b'x'; 16];
+            block[15] = b;
+            let mut bad = b"v10".to_vec();
+            bad.extend(aes(ENCRYPT, 0, &k, &block).unwrap());
+            assert_eq!(decrypt(&k, &bad, "h"), None, "pad {b}");
+        }
+        // Good manual padding (hash, 14 bytes, then 2 2) still passes.
+        let mut plain = plain_for("h", "xxxxxxxxxxxxxx");
+        plain.extend([2, 2]);
+        let mut ok = b"v10".to_vec();
+        ok.extend(aes(ENCRYPT, 0, &k, &plain).unwrap());
+        assert_eq!(decrypt(&k, &ok, "h").as_deref(), Some("xxxxxxxxxxxxxx"));
+        // Wrong key.
+        assert_eq!(decrypt(&derive_key(b"other").unwrap(), &good, "h"), None);
+    }
+
+    #[test]
+    fn one_probe_at_a_time() {
+        use std::time::Duration;
+        static SLOT: Mutex<Option<Instant>> = Mutex::new(None);
+        let free = || {
+            let t = Instant::now();
+            while SLOT.lock().unwrap().is_some() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        // A stuck look answers late, and while it is stuck no second thread starts.
+        assert_eq!(bounded(&SLOT, Duration::from_millis(50), move || wait.recv().is_ok()), Err(Probe::Late));
+        assert!(matches!(bounded(&SLOT, Duration::from_secs(5), || true), Err(Probe::Busy(d)) if d < STUCK_AFTER));
+        // Stuck for over a minute: the Busy message changes to "quit and reopen".
+        *SLOT.lock().unwrap() = Some(Instant::now() - STUCK_AFTER);
+        let Err(p) = bounded(&SLOT, Duration::from_secs(5), || true) else { panic!("not busy") };
+        assert_eq!(no_answer(p), STUCK);
+        // Once the stuck call returns, the next look runs normally.
+        go.send(()).unwrap();
+        free();
+        assert_eq!(bounded(&SLOT, Duration::from_secs(5), || 7), Ok(7));
+        // A panicking look frees the slot too.
+        assert_eq!(bounded(&SLOT, Duration::from_secs(5), || -> u8 { panic!("test panic") }), Err(Probe::Failed));
+        free();
+        assert_eq!(bounded(&SLOT, Duration::from_secs(5), || 8), Ok(8));
+        assert_eq!(no_answer(Probe::Late), STILL);
+    }
+
+    #[test]
+    fn blocked_folder_is_not_no_profile() {
+        use std::os::unix::fs::PermissionsExt;
+        // PermissionDenied and EPERM ("Operation not permitted", the app-data protection) are Blocked.
+        assert_eq!(classify(Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))), Listed::Blocked);
+        assert_eq!(classify(Err(std::io::Error::from_raw_os_error(1))), Listed::Blocked);
+        assert_eq!(classify(Err(std::io::Error::from(std::io::ErrorKind::NotFound))), Listed::None);
+        assert_eq!(classify(Ok(vec![])), Listed::None);
+        // A real unreadable folder.
+        let d = std::env::temp_dir().join(format!("iron-bravetest-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Default")).unwrap();
+        std::fs::write(d.join("Default/Cookies"), b"x").unwrap();
+        assert!(matches!(list_timed(&d, std::time::Duration::from_secs(5)), Ok(Listed::Found(ref v)) if v.len() == 1));
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(list_timed(&d, std::time::Duration::from_secs(5)), Ok(Listed::Blocked));
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The picked folder must be that same folder, not a link to it or another one.
+        let link = d.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&d, &link).unwrap();
+        assert!(same_folder(&d, &d));
+        assert!(!same_folder(&link, &d));
+        assert!(!same_folder(&d.join("Default"), &d));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_ne!(BLOCKED, NONE_FOUND);
+    }
+
+    #[test]
+    fn time_from_1601() {
+        assert_eq!(chromium_to_unix(0), None);
+        assert_eq!(chromium_to_unix(-5), None);
+        assert_eq!(chromium_to_unix(11_644_473_600_000_000), Some(0.0));
+        // 01/01/2030 00:00 UTC = 1893456000.
+        assert_eq!(chromium_to_unix((1_893_456_000 + 11_644_473_600) * 1_000_000), Some(1_893_456_000.0));
+    }
+
+    #[test]
+    fn hosts() {
+        // Three 63-letter labels, one of `n`, then ".com": 253 characters for n = 57.
+        let long = |n: usize| format!("{0}.{0}.{0}.{1}.com", "a".repeat(63), "a".repeat(n));
+        assert_eq!(long(57).len(), 253);
+        for ok in ["a.com", ".a.com", "A.COM", "a.co.uk", ".a.co.uk", "iron-selftest.localhost", "127.0.0.1", "xn--bcher-kva.example", "a-b.c0m", &long(57)] {
+            assert!(host_ok(ok), "{ok}");
+        }
+        for bad in ["", ".", ".127.0.0.1", "a .com", "a;b.com", "a_b.com", "[::1]", "a..com", "..a.com", "a.com.", "ü.com", "a.com\n", "com", ".com", ".co.uk", "co.uk", ".COM", ".github.io", "localhost", &long(58), &format!(".{}", long(57))] {
+            assert!(!host_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_shown_safely() {
+        assert_eq!(shown_name("Work\u{202E}moc.evil\u{200F}\n"), "Workmoc.evil");
+        assert_eq!(shown_name(&"x".repeat(50)).len(), 40);
+        assert_eq!(folder_pid("iron-brave-123-456789"), Some(123));
+        for bad in ["iron-brave-123", "iron-brave-0-1", "iron-brave-1-2-3", "iron-brave-src-1", "iron-brave-1a-2", "x-iron-brave-1-2", "iron-claude-1-2-3"] {
+            assert_eq!(folder_pid(bad), None, "{bad}");
+        }
+    }
+
+    fn raw(host: &str, enc: Vec<u8>) -> Raw {
+        Raw { host: host.into(), name: "n".into(), enc, path: "/".into(), has_expires: true, expires_us: (2_000_000_000 + 11_644_473_600) * 1_000_000, ..Default::default() }
+    }
+
+    #[test]
+    fn rows_to_cookies() {
+        let k = key();
+        let now = 1_800_000_000.0;
+        let enc = |h: &str, v: &str| encrypt_v10(&k, &plain_for(h, v));
+        let Outcome::Ok(c) = to_cookie(&raw(".a.com", enc(".a.com", "x")), &k, now) else { panic!() };
+        assert_eq!((c.domain.as_str(), c.value.as_str(), c.expires), (".a.com", "x", Some(2_000_000_000.0)));
+        // Session: has_expires off, or a zero time.
+        let mut r = raw("a.com", enc("a.com", "x"));
+        r.has_expires = false;
+        assert!(matches!(to_cookie(&r, &k, now), Outcome::Ok(Cookie { expires: None, .. })));
+        r.has_expires = true;
+        r.expires_us = 0;
+        assert!(matches!(to_cookie(&r, &k, now), Outcome::Ok(Cookie { expires: None, .. })));
+        // Expired.
+        r.expires_us = (1_700_000_000 + 11_644_473_600) * 1_000_000;
+        assert_eq!(to_cookie(&r, &k, now), Outcome::Expired);
+        // Empty path becomes "/"; limits right at the edge pass.
+        let mut p = raw("a.com", enc("a.com", &"v".repeat(4095)));
+        p.path = String::new();
+        assert!(matches!(to_cookie(&p, &k, now), Outcome::Ok(Cookie { ref path, .. }) if path == "/"));
+        let mut p = raw("a.com", enc("a.com", "x"));
+        p.path = format!("/{}", "p".repeat(1023));
+        assert!(matches!(to_cookie(&p, &k, now), Outcome::Ok(_)));
+        // Skipped: plain value, bad hosts, partitioned, moved value, header-breaking text, over a limit.
+        let mut bad = vec![raw("a.com", vec![]), raw("", enc("", "x")), raw("a.com", b"v10junk".to_vec()), raw("b.com", enc("a.com", "x"))];
+        bad.push(raw(".127.0.0.1", enc(".127.0.0.1", "x")));
+        bad.push(raw("a .com", enc("a .com", "x")));
+        let mut part = raw("a.com", enc("a.com", "x"));
+        part.partition = "https://b.com".into();
+        bad.push(part);
+        bad.push(raw("a.com", enc("a.com", "x\r\nSet-Cookie: y")));
+        bad.push(raw("a.com", enc("a.com", "x;y")));
+        let mut name = raw("a.com", enc("a.com", "x"));
+        name.name = "a\nb".into();
+        bad.push(name);
+        bad.push(raw("a.com", enc("a.com", &"v".repeat(4096)))); // name "n" + 4096
+        let mut long_path = raw("a.com", enc("a.com", "x"));
+        long_path.path = format!("/{}", "p".repeat(1024));
+        bad.push(long_path);
+        for r in &bad {
+            assert_eq!(to_cookie(r, &k, now), Outcome::Skip, "{r:?}");
+        }
+    }
+
+    const SCHEMA: &str = "CREATE TABLE meta(key TEXT, value TEXT); CREATE TABLE cookies(host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, has_expires INTEGER, samesite INTEGER);";
+    const INS: &str = "INSERT INTO cookies VALUES(?1, ?2, 'n', '', ?3, '/', 0, 1, 1, 0, 1)";
+
+    fn db(version: &str) -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute("INSERT INTO meta VALUES('version', ?1)", [version]).unwrap();
+        c
+    }
+
+    #[test]
+    fn malformed_rows_are_counted_not_fatal() {
+        let k = key();
+        let mut c = db("24");
+        let enc = |h: &str| encrypt_v10(&k, &plain_for(h, "ok"));
+        c.execute(INS, rusqlite::params!["good.com", "", enc("good.com")]).unwrap();
+        c.execute(INS, rusqlite::params![42, "", enc("42")]).unwrap(); // a number: the TEXT column stores "42", a bare suffix, refused
+        c.execute(INS, rusqlite::params!["text.com", "", "v10 not a blob"]).unwrap(); // encrypted value is text
+        c.execute(INS, rusqlite::params!["part.com", vec![0u8, 1], enc("part.com")]).unwrap(); // partition is a blob
+        c.execute(INS, rusqlite::params!["nullpart.com", rusqlite::types::Null, enc("nullpart.com")]).unwrap(); // partition NULL
+        c.execute("INSERT INTO cookies VALUES('nulls.com', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)", []).unwrap();
+        let (cookies, skipped) = read_conn(&mut c, &k, 0.0).unwrap();
+        let mut hosts: Vec<&str> = cookies.iter().map(|c| c.domain.as_str()).collect();
+        hosts.sort();
+        assert_eq!(hosts, ["good.com"]);
+        let g = cookies.iter().find(|c| c.domain == "good.com").unwrap();
+        assert_eq!((g.value.as_str(), g.secure, g.http_only, g.same_site), ("ok", true, true, 1));
+        assert_eq!(skipped, 5);
+    }
+
+    #[test]
+    fn whole_file_refusals() {
+        let k = key();
+        // No cookies table, or only a view: an error, not a panic.
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(read_conn(&mut c, &k, 0.0).is_err());
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE meta(key, value); INSERT INTO meta VALUES('version', 24); CREATE TABLE t(x); CREATE VIEW cookies AS SELECT * FROM t;").unwrap();
+        assert!(read_conn(&mut c, &k, 0.0).is_err());
+        // meta as a view.
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE m(key, value); INSERT INTO m VALUES('version', 24); CREATE VIEW meta AS SELECT * FROM m;").unwrap();
+        c.execute_batch(&SCHEMA.replace("CREATE TABLE meta(key TEXT, value TEXT); ", "")).unwrap();
+        assert!(read_conn(&mut c, &k, 0.0).is_err());
+        // Old, missing or odd versions.
+        assert_eq!(read_conn(&mut db("23"), &k, 0.0).err().as_deref(), Some(TOO_OLD));
+        assert_eq!(read_conn(&mut db("x"), &k, 0.0).err().as_deref(), Some(TOO_OLD));
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE cookies(host_key);").unwrap();
+        assert_eq!(read_conn(&mut c, &k, 0.0).err().as_deref(), Some(TOO_OLD));
+        // A missing partition column is fine (unpartitioned).
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE meta(key, value); INSERT INTO meta VALUES('version', 24); CREATE TABLE cookies(host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, has_expires, samesite);").unwrap();
+        c.execute("INSERT INTO cookies VALUES('a.com', 'n', '', ?1, '/', 0, 0, 0, 0, -1)", [encrypt_v10(&k, &plain_for("a.com", "v"))]).unwrap();
+        let (cookies, skipped) = read_conn(&mut c, &k, 0.0).unwrap();
+        assert_eq!((cookies.len(), skipped), (1, 0));
+    }
+
+    #[test]
+    fn row_cap() {
+        let k = key();
+        let mut c = db("24");
+        let t = c.transaction().unwrap();
+        for _ in 0..MAX_ROWS + 5 {
+            t.execute(INS, rusqlite::params!["a.com", "", b"v10junk".to_vec()]).unwrap();
+        }
+        t.commit().unwrap();
+        let (cookies, skipped) = read_conn(&mut c, &k, 0.0).unwrap();
+        assert_eq!((cookies.len(), skipped), (0, MAX_ROWS as usize + 5));
+    }
+
+    #[test]
+    fn time_budget_stops_a_runaway_query() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        let g = limit_time(&mut c, std::time::Duration::from_millis(200));
+        let start = std::time::Instant::now();
+        let r: rusqlite::Result<i64> = g.query_row("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n", [], |r| r.get(0));
+        assert!(matches!(r, Err(rusqlite::Error::SqliteFailure(ref e, _)) if e.code == rusqlite::ErrorCode::OperationInterrupted), "{r:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn time_limit_is_removed_with_its_guard() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        drop(limit_time(&mut c, std::time::Duration::from_millis(20)));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        // Far more than 10,000 steps after the old deadline: it must run to the end.
+        let n: i64 = c.query_row("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 200000) SELECT count(*) FROM n", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 200_000);
+        // read_conn removes its own limit too, on the error path as well.
+        let k = key();
+        assert!(read_conn(&mut c, &k, 0.0).is_err());
+        std::thread::sleep(BUDGET + std::time::Duration::from_millis(100));
+        let n: i64 = c.query_row("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 200000) SELECT count(*) FROM n", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 200_000);
+    }
+
+    #[test]
+    fn count_errors_surface() {
+        // count(*) failing is an error, never "0 extra rows".
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(rows_over_cap(&c).is_err());
+        c.execute_batch("CREATE TABLE cookies(x);").unwrap();
+        assert_eq!(rows_over_cap(&c), Ok(0));
+    }
+
+    #[test]
+    fn locked_copies_are_kept() {
+        let base = temp_base().unwrap();
+        // A live pid's folder with its lock held: kept while young and while old.
+        let dir = base.join(format!("iron-brave-{}-2", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let held = std::fs::File::create(dir.join("lock")).unwrap();
+        assert!(lock(&held, false));
+        remove_stale();
+        assert!(dir.exists());
+        std::fs::File::open(&dir).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200)).unwrap();
+        remove_stale();
+        assert!(dir.exists(), "a locked old copy was removed");
+        // Unlocked and old: removed.
+        drop(held);
+        remove_stale();
+        assert!(!dir.exists());
+        // A real copy holds its lock for its whole life.
+        let src = std::env::temp_dir().join(format!("iron-bravetest-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("Cookies"), b"x").unwrap();
+        let copy = copy_db(&src).unwrap();
+        let other = std::fs::File::open(copy.0.join("lock")).unwrap();
+        assert!(!lock(&other, false));
+        drop(copy);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn fifo_is_refused_without_hanging() {
+        extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u16) -> i32;
+        }
+        let src = std::env::temp_dir().join(format!("iron-bravetest-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("Cookies"), b"x").unwrap();
+        let fifo = std::ffi::CString::new(src.join("Cookies-wal").to_str().unwrap()).unwrap();
+        // SAFETY: a valid C path.
+        assert_eq!(unsafe { mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s2 = src.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(copy_db(&s2).map(|_| ()));
+        });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("copy_db hung on a FIFO");
+        assert!(r.is_err());
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn stale_copies_by_age() {
+        // A folder named like a copy of this live process is kept while young.
+        let base = temp_base().unwrap();
+        let young = base.join(format!("iron-brave-{}-1", std::process::id()));
+        let _ = std::fs::remove_dir_all(&young);
+        std::fs::create_dir(&young).unwrap();
+        remove_stale();
+        assert!(young.exists());
+        // Made older than an hour (mtime set back), it goes even though the pid is alive.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::open(&young).unwrap().set_modified(old).unwrap();
+        remove_stale();
+        assert!(!young.exists());
+        // A symlink with a copy's name is never followed or removed.
+        let target = base.join(format!("iron-bravetest-target-{}", std::process::id()));
+        std::fs::create_dir_all(&target).unwrap();
+        let link = base.join("iron-brave-999999-1");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_stale();
+        assert!(link.exists() && target.exists());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn copy_is_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = std::env::temp_dir().join(format!("iron-bravetest-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(&src).unwrap();
+        assert!(copy_db(&src).is_err()); // no Cookies file
+        std::fs::write(src.join("Cookies"), b"x").unwrap();
+        std::fs::write(src.join("Cookies-journal"), b"j").unwrap();
+        let copy = copy_db(&src).unwrap();
+        let dir = copy.0.clone();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(dir.join("Cookies")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(dir.join("Cookies-journal").is_file() && !dir.join("Cookies-wal").exists());
+        drop(copy);
+        assert!(!dir.exists());
+        // A symlinked side file, a symlinked Cookies, and a symlinked profile folder are refused.
+        std::os::unix::fs::symlink(src.join("Cookies-journal"), src.join("Cookies-wal")).unwrap();
+        assert!(copy_db(&src).is_err());
+        std::fs::remove_file(src.join("Cookies-wal")).unwrap();
+        std::fs::rename(src.join("Cookies"), src.join("real")).unwrap();
+        std::os::unix::fs::symlink(src.join("real"), src.join("Cookies")).unwrap();
+        assert!(copy_db(&src).is_err());
+        std::fs::remove_file(src.join("Cookies")).unwrap();
+        std::fs::rename(src.join("real"), src.join("Cookies")).unwrap();
+        let link = src.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+        assert!(copy_db(&link).is_err());
+        assert!(copy_db(&src).is_ok());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}

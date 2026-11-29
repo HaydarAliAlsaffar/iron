@@ -1,0 +1,1 @@
+! domain mode   (mode = off | light | full)

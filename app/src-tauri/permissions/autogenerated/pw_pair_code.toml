@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pw-pair-code"
+description = "Enables the pw_pair_code command without any pre-configured scope."
+commands.allow = ["pw_pair_code"]
+
+[[permission]]
+identifier = "deny-pw-pair-code"
+description = "Denies the pw_pair_code command without any pre-configured scope."
+commands.deny = ["pw_pair_code"]

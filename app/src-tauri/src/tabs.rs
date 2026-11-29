@@ -1,0 +1,2558 @@
+// Tab list and the child webviews behind it. The only code that builds a tab.
+// Layout from spike 01: the chrome webview fills the window, tabs sit in the content area.
+//
+// Threads: open, switch and close each hold one operation lock from start to end, so
+// two of them never interleave. They wait for the main thread (add_child, show, hide),
+// so never call them on the main thread itself.
+use serde::Serialize;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
+
+use crate::ipc_guard::{self, CHROME};
+
+/// Page text is untrusted and can be huge. Snapshots keep at most this much.
+const MAX_TITLE: usize = 300;
+const MAX_URL: usize = crate::nav::MAX_INPUT;
+
+// WKWebView's default user agent has no Safari token, so Google and YouTube serve legacy pages. Say Safari.
+#[cfg(target_os = "macos")]
+const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15";
+
+// Fallback insets until the chrome sends its own (see set_overlay): tab strip 38 + toolbar 44.
+const DEFAULT_TOP: u32 = 82;
+const MAX_LEFT: u32 = 480;
+const MAX_TOP: u32 = 400;
+
+/// Most closed tabs we remember for "reopen closed tab".
+const CLOSED_MAX: usize = 25;
+/// Closed tabs the home screen can list (url and title, newest first).
+const RECENT_MAX: usize = 10;
+/// Most tabs open at once. Stops a page that opens tabs in a loop.
+const MAX_TABS: usize = 100;
+/// The error text when the live tab cap stops a new tab (links.rs shows a note for it).
+pub const TOO_MANY: &str = "too many tabs";
+
+/// The live tab cap. The selftest can lower it (to reach the cap without 100 views).
+#[cfg(not(feature = "selftest"))]
+fn max_tabs() -> usize {
+    MAX_TABS
+}
+#[cfg(feature = "selftest")]
+pub static CAP_FOR_TESTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "selftest")]
+fn max_tabs() -> usize {
+    match CAP_FOR_TESTS.load(Ordering::SeqCst) {
+        0 => MAX_TABS,
+        n => n,
+    }
+}
+/// The next freeze number (every freeze of any tab gets its own).
+fn next_freeze() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    N.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// May an answer for freeze `given` unfreeze a tab that is `frozen` with freeze number `current`?
+/// Only the exact freeze it was raised for.
+fn freeze_current(frozen: bool, current: u64, given: u64) -> bool {
+    frozen && current == given
+}
+
+/// Most tabs in the agent group (shared tabs, tabs Claude opened and hidden pages).
+pub const MAX_AGENT_TABS: usize = 10;
+/// `open_agent` refused: the group already has `MAX_AGENT_TABS`.
+pub const AGENT_FULL: &str = "Claude already has 10 tabs.";
+/// `open_agent` refused: the hidden page's store was torn down since the call began.
+pub const STORE_GONE: &str = "That hidden page's store was closed.";
+/// The colored frame around an agent tab's page, in px. The chrome draws it; the webview sits inside.
+pub const AGENT_FRAME: f64 = 3.0;
+/// A page may open a new tab at most this often (WebKit tells us nothing about user clicks).
+const POPUP_GAP: Duration = Duration::from_millis(800);
+
+/// How long the navigation stop lasts after an agent click or Enter that did not ask.
+pub const GUARD: Duration = Duration::from_secs(2);
+/// Navigations the stop cancelled (selftest counter).
+pub static STEPS_STOPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// The navigation stop, pure: is a navigation to `url` at `now` cancelled? Only inside the guard
+/// time and only for a path that looks like a purchase, a send or a delete (risk.rs). The one
+/// address Ali let through with Continue passes once.
+fn guard_stops(guard: Option<Instant>, now: Instant, pass: &mut Option<String>, url: &Url) -> bool {
+    if !guard.is_some_and(|g| now < g) || !crate::risk::risky_path(url) {
+        return false;
+    }
+    // Continue lets the same place through once, whatever its query (a page may add a timestamp).
+    let place = |u: &Url| (u.scheme().to_string(), u.host_str().map(str::to_string), u.port_or_known_default(), u.path().to_string());
+    if pass.as_deref().and_then(|p| Url::parse(p).ok()).is_some_and(|p| place(&p) == place(url)) {
+        *pass = None;
+        return false;
+    }
+    true
+}
+
+/// New-window requests from tabs that were refused, and that became a tab (selftest counters).
+pub static TAB_POPUPS_REFUSED: AtomicUsize = AtomicUsize::new(0);
+pub static TAB_POPUPS_OPENED: AtomicUsize = AtomicUsize::new(0);
+/// The selftest cannot make a real mouse click while hidden, so it can pretend there was one.
+#[cfg(feature = "selftest")]
+pub static GESTURE_FOR_TESTS: AtomicBool = AtomicBool::new(false);
+static LAST_POPUP: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[derive(Clone, Serialize)]
+pub struct Tab {
+    pub id: u32,
+    pub title: String,
+    /// The last committed address. Empty until the first page commits. The address bar shows this.
+    pub url: String,
+    /// What we last asked this tab to load. Shown on the error page and used by Retry.
+    pub target: String,
+    pub loaded: bool,
+    /// The last load we started never committed (refused, offline, no server...).
+    pub failed: bool,
+    /// The page's WebContent process died (`failed` is set too, so the page is hidden). The chrome
+    /// shows "This page stopped" and Reload loads the tab's address again.
+    pub crashed: bool,
+    /// Restored from a saved session and not loaded yet: no webview until it is switched to.
+    pub lazy: bool,
+    /// The home screen: no page is loaded and there is no webview. The chrome draws it.
+    pub home: bool,
+    /// The shield mode of the tab's site (off, light or full). Filled in by `snapshot`, never stored.
+    pub mode: &'static str,
+    /// The video a "Video stuck?" bar waits on (see watchdog.rs). Filled in by `snapshot`, never stored.
+    pub stall: Option<String>,
+    // How many page commits this tab has had (see `watch`). Sent as `doc`: it changes with every new
+    // document in the tab, a same-address reload too, so the Claude pane can drop an old answer.
+    #[serde(rename = "doc")]
+    pub commits: u32,
+    /// Shared with Claude: in the agent group (see `share` and `open_agent`). The chrome draws its frame.
+    pub agent: bool,
+    /// The origin Claude was let into on this tab (grants::origin_key). A page that commits any other
+    /// origin freezes the tab until it is allowed. Memory only.
+    #[serde(skip)]
+    allowed: Option<String>,
+    /// The page went to an origin that is not allowed yet. Claude's tools refuse the tab until then.
+    #[serde(skip)]
+    frozen: bool,
+    /// The approval in `allowed` is single use: the next commit spends it (http origins and `ask` sites).
+    #[serde(skip)]
+    once: bool,
+    /// The number of the freeze this tab is in now (0 before any). Each freeze gets a new one, and an
+    /// answer only unfreezes the exact freeze it was asked for.
+    #[serde(skip)]
+    freeze: u64,
+    // How many load watches this tab has had (see `watch`).
+    #[serde(skip)]
+    watches: u32,
+    // How many navigation requests reached on_navigation (our load has started if this grew).
+    #[serde(skip)]
+    requests: u32,
+    // Page zoom, 1.0 is 100%. Per tab, not saved. The chrome shows it in the address bar.
+    pub zoom: f64,
+    /// The navigation stop (step 5): until this time, a navigation whose path looks like a purchase,
+    /// a send or a delete is cancelled. Set by an agent click or Enter that did not ask.
+    #[serde(skip)]
+    guard: Option<Instant>,
+    /// The one address the stop lets through (Ali pressed Continue). Used once.
+    #[serde(skip)]
+    nav_pass: Option<String>,
+    /// The address the stop cancelled last, for the tool to ask about.
+    #[serde(skip)]
+    stopped: Option<String>,
+    /// The sidebar job this agent tab belongs to (0: Ali shared it for outside clients). While that
+    /// job runs only it sees the tab, and it sees only its own tabs (step 7).
+    #[serde(skip)]
+    job: u64,
+    /// The job shared or opened this tab itself (not one Ali had shared): it is unshared when the job ends.
+    #[serde(skip)]
+    added: bool,
+    /// A hidden page (Phase 4): an agent tab Claude opened with `hidden`. It has no place in the strip,
+    /// history, the saved session, Home or the closed stack, and its view is never shown. Its data
+    /// store is the in-memory one of its owner (`job`; mac/stores.rs).
+    #[serde(skip)]
+    pub hidden: bool,
+    /// The commit number `read_page` last waited for this hidden page to settle on (0: none yet).
+    #[serde(skip)]
+    settled: u32,
+    /// A hidden page's store number (hidden.rs), set at creation and never changed. 0 for other tabs.
+    #[serde(skip)]
+    store: u64,
+    /// Iron filled a password here (Phase 5 step 4), or the tab was opened by one that had. Never
+    /// cleared: the tab can never join the agent group, be used by a job or be read by Claude.
+    #[serde(skip)]
+    pub sealed: bool,
+    /// The tabs that opened this one as a popup, oldest first (kept after they close), so a fill
+    /// in any of them seals this tab too.
+    #[serde(skip)]
+    from: Vec<u32>,
+    /// Sleeping (Phase 7 item 4): the view is closed to save memory, and `lazy` is set too, so the tab
+    /// is treated like a restored one that was never shown. The chrome draws a mark.
+    pub asleep: bool,
+    /// WebKit's saved back and forward list for a sleeping tab (`mac::take_state`). Memory only.
+    #[serde(skip)]
+    slept: Option<Vec<u8>>,
+    /// The last time this tab was the active one (or was made). Idle time counts from here.
+    #[serde(skip)]
+    seen: Instant,
+    /// A real click or key press reached this tab's page since its last commit: a form may hold typing.
+    #[serde(skip)]
+    touched: bool,
+    /// The tab just woke: its first commit is the old page again, not a new visit for history.
+    #[serde(skip)]
+    woke: bool,
+    /// The address the saved list ends on (what WebKit shows when it is restored). A wake is only
+    /// confirmed when the view shows this address, loaded.
+    #[serde(skip)]
+    slept_url: Option<String>,
+    /// Wakes that did not come back right. Two in a row show the failed page with Retry.
+    #[serde(skip)]
+    wake_fails: u8,
+    /// Which wake is under way (each wake gets a new number; a late answer for an old one is ignored).
+    #[serde(skip)]
+    wake_gen: u32,
+}
+
+impl Tab {
+    fn blank(id: u32) -> Tab {
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, job: 0, added: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0 }
+    }
+
+    fn home(id: u32) -> Tab {
+        Tab { title: "Home".into(), target: crate::session::HOME.into(), loaded: true, home: true, ..Tab::blank(id) }
+    }
+}
+
+/// A closed tab the home screen offers again.
+#[derive(Clone, Serialize, Debug, PartialEq)]
+pub struct Recent {
+    pub id: u32,
+    pub url: String,
+    pub title: String,
+    /// The closed tab's opener chain (`Tab::from`), so reopening it from Home keeps its seal.
+    #[serde(skip)]
+    pub from: Vec<u32>,
+}
+
+/// Newest first, one row per address, at most RECENT_MAX.
+fn push_recent(list: &mut Vec<Recent>, r: Recent) {
+    list.retain(|e| e.url != r.url);
+    list.insert(0, r);
+    list.truncate(RECENT_MAX);
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Closed tabs for the home screen, newest first. Memory only.
+    recent: Vec<Recent>,
+    tabs: Vec<Tab>,
+    active: Option<u32>,
+    next: u32,
+    /// Closed tabs, newest last: the closed tab's id, its address, and the tabs that opened it
+    /// (`Tab::from`), so a reopened popup is still sealed by a fill in its opener. The session file
+    /// keeps the address only.
+    closed: Vec<(u32, String, Vec<u32>)>,
+    /// Every tab id Iron ever sealed, for the life of the app (never cleared; ids are never reused).
+    /// A new tab whose opener chain holds one is sealed, even if that tab has closed.
+    sealed_ever: HashSet<u32>,
+    /// Pixels of the content area the chrome UI is using (suggestion list): tabs sit below
+    /// them. OVERLAY_FULL means a full-page view (history, bookmarks): tabs are hidden.
+    overlay: u32,
+    /// Insets the chrome sends: sidebar width (0 when closed) and the height of toolbar, tab bar
+    /// and any slim bar. Tabs fill the rest of the window.
+    left: u32,
+    top: u32,
+    /// Set by `freeze_shared` (the agent is starting or on), under the same lock `share` reads it with,
+    /// so a share can never fall between the snapshot and the start. Cleared by Stop or a failed start.
+    agent_on: bool,
+    /// Hidden pages that closed lately, as (id, owner), newest last: a call that still names one gets
+    /// "That tab was closed." Memory only, capped.
+    gone: Vec<(u32, u64)>,
+    /// The store numbers of hidden pages taken out of the list whose views are not closed yet (one
+    /// per page): a torn-down store is kept, for its last wipe, until none is left here.
+    closing: Vec<u64>,
+}
+
+/// How many closed hidden pages `Inner::gone` remembers.
+const GONE_MAX: usize = 64;
+
+fn remember_gone(gone: &mut Vec<(u32, u64)>, id: u32, owner: u64) {
+    if gone.len() >= GONE_MAX {
+        gone.remove(0);
+    }
+    gone.push((id, owner));
+}
+
+/// `overlay` value for a full-page chrome view.
+pub const OVERLAY_FULL: u32 = 10_000;
+const OVERLAY_MAX: u32 = 600;
+
+/// Remember a closed tab's address. Empty ones are skipped. The oldest drops out at the cap.
+fn push_closed(stack: &mut Vec<(u32, String, Vec<u32>)>, id: u32, url: String, from: Vec<u32>) {
+    if url.is_empty() {
+        return;
+    }
+    if stack.len() >= CLOSED_MAX {
+        stack.remove(0);
+    }
+    stack.push((id, url, from));
+}
+
+/// App state for tabs. Commands run on many threads, so it sits behind a Mutex.
+/// `ops` is the operation lock (see the top of this file).
+#[derive(Default)]
+pub struct Tabs {
+    state: Mutex<Inner>,
+    ops: Mutex<()>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Snapshot {
+    /// The tabs Ali sees. Hidden pages are not in it, only counted.
+    pub tabs: Vec<Tab>,
+    pub active: Option<u32>,
+    pub hidden: usize,
+}
+
+fn with<T>(app: &AppHandle, f: impl FnOnce(&mut Inner) -> T) -> T {
+    f(&mut app.state::<Tabs>().state.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn op_lock(app: &AppHandle) -> MutexGuard<'_, ()> {
+    app.state::<Tabs>().inner().ops.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Cut to at most n characters (not bytes, so a multi-byte letter is never split).
+fn cap(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn label(id: u32) -> String {
+    format!("tab-{id}")
+}
+
+pub fn snapshot(app: &AppHandle) -> Snapshot {
+    let mut s = with(app, |i| Snapshot { tabs: i.tabs.iter().filter(|t| !t.hidden).cloned().collect(), active: i.active, hidden: i.tabs.iter().filter(|t| t.hidden).count() });
+    for t in &mut s.tabs {
+        t.mode = crate::shield::mode_of_url(app, &t.url);
+        t.stall = crate::watchdog::pending(app, t.id);
+    }
+    s
+}
+
+/// Every tab, hidden pages too (layout and show/hide need their views). Never for the chrome.
+fn all(app: &AppHandle) -> Vec<Tab> {
+    with(app, |i| i.tabs.clone())
+}
+
+static PUSH_PENDING: AtomicBool = AtomicBool::new(false);
+
+// Tell the chrome webview (and only it) that the tab list changed. Changes within
+// 50 ms are sent as one event, so a page spamming title changes cannot flood the UI.
+fn push(app: &AppHandle) {
+    crate::session::changed(app);
+    if PUSH_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        PUSH_PENDING.store(false, Ordering::SeqCst);
+        let snap = snapshot(&app);
+        // The field menu's cached names go with any tab that is no longer the allowed active one.
+        #[cfg(target_os = "macos")]
+        crate::mac::names::prune(&app);
+        // A Claude answer belongs to the tab you are looking at: any other active tab stops it.
+        crate::claude::active_is(snap.active);
+        let _ = app.emit_to(CHROME, "tabs-changed", snap);
+    });
+}
+
+/// Tell the chrome the tab list changed (something outside this file changed what it shows).
+pub fn changed(app: &AppHandle) {
+    push(app);
+}
+
+/// The address the tab's page shows right now. It follows in-page navigation (pushState), which
+/// the stored committed address does not. Not under any lock of ours: the webview answers from the main thread.
+pub fn url_of(app: &AppHandle, id: u32) -> Option<String> {
+    webview(app, id).ok()?.url().ok().map(|u| u.to_string())
+}
+
+fn update(app: &AppHandle, label: &str, f: impl FnOnce(&mut Tab)) {
+    if let Some(id) = label.strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) {
+        with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(f));
+    }
+    push(app);
+}
+
+/// Tab webview for an id that exists. Fails if the id is unknown.
+fn webview(app: &AppHandle, id: u32) -> Result<Webview, String> {
+    if !with(app, |i| i.tabs.iter().any(|t| t.id == id)) {
+        return Err("no such tab".into());
+    }
+    app.get_webview(&label(id)).ok_or_else(|| "no such tab".into())
+}
+
+/// Top edge of the tabs: under the address bar, and under any list the chrome has open.
+fn top(app: &AppHandle) -> f64 {
+    with(app, |i| i.top.max(DEFAULT_TOP) + if i.overlay >= OVERLAY_FULL { 0 } else { i.overlay }) as f64
+}
+
+/// Where the tabs start under the chrome's bars, without any open list (confirm.rs: the confirm
+/// bar must sit wholly above this).
+pub fn inset_top(app: &AppHandle) -> f64 {
+    with(app, |i| i.top.max(DEFAULT_TOP)) as f64
+}
+
+/// Left edge of the tabs: the sidebar width when it is open.
+fn left(app: &AppHandle) -> f64 {
+    with(app, |i| i.left) as f64
+}
+
+fn content_size(app: &AppHandle) -> Result<LogicalSize<f64>, String> {
+    let win = app.get_window("main").ok_or("no main window")?;
+    let size = win.inner_size().map_err(|e| e.to_string())?;
+    let size = size.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
+    Ok(LogicalSize::new((size.width - left(app)).max(1.0), (size.height - top(app)).max(1.0)))
+}
+
+/// Chrome over the whole window, each tab in the content area. Runs on resize.
+pub fn layout(app: &AppHandle) -> tauri::Result<()> {
+    let Some(win) = app.get_window("main") else { return Ok(()) };
+    let size = win.inner_size()?.to_logical::<f64>(win.scale_factor()?);
+    if let Some(c) = app.get_webview(CHROME) {
+        c.set_position(LogicalPosition::new(0.0, 0.0))?;
+        c.set_size(size)?;
+    }
+    // The confirm bar's checks read where the tabs start and how tall the window is.
+    crate::confirm::set_layout(inset_top(app), size.height);
+    let (top, left) = (top(app), left(app));
+    let (cw, ch) = ((size.width - left).max(1.0), (size.height - top).max(1.0));
+    for t in all(app) {
+        if let Some(w) = app.get_webview(&label(t.id)) {
+            let (pos, size) = placed(framed(left, top, cw, ch, t.agent), t.hidden);
+            w.set_position(pos)?;
+            w.set_size(size)?;
+        }
+    }
+    Ok(())
+}
+
+/// Where a tab's webview sits in the content area. An agent tab sits `AGENT_FRAME` inside it on every
+/// side, so the chrome's colored frame shows around the page.
+fn framed(left: f64, top: f64, w: f64, h: f64, agent: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    let f = if agent { AGENT_FRAME } else { 0.0 };
+    (LogicalPosition::new(left + f, top + f), LogicalSize::new((w - 2.0 * f).max(1.0), (h - 2.0 * f).max(1.0)))
+}
+
+/// Hidden pages sit this far left, outside the window, so even a frame drawn before `hide()` takes
+/// effect is off-screen (tauri 2.12.7 has no "build hidden" for child views). Same size as a tab.
+const OFFSCREEN_X: f64 = -20_000.0;
+
+fn placed((pos, size): (LogicalPosition<f64>, LogicalSize<f64>), hidden: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    if hidden {
+        (LogicalPosition::new(OFFSCREEN_X, pos.y), size)
+    } else {
+        (pos, size)
+    }
+}
+
+// What a tab, or any frame in it, may navigate to: http, https, about:blank and
+// about:srcdoc, never an app host or app origin. on_navigation gets no frame info, so
+// data: and blob: are refused for frames too. That breaks data:/blob: iframes (some
+// embeds, PDF viewers, code playground previews) and opening a generated blob file in
+// the same tab. Downloads take a separate path (downloads.rs: http and https only). App schemes
+// (tauri:, ipc:) and file: are never allowed.
+pub fn tab_may_load(url: &Url, app_origins: &[Url]) -> bool {
+    match url.scheme() {
+        "http" | "https" => crate::nav::is_web_url(url) && !ipc_guard::is_app_origin(url, app_origins),
+        "about" => matches!(url.path(), "blank" | "srcdoc"),
+        _ => false,
+    }
+}
+
+/// A web address a tab may be opened on (http or https, not an app host).
+pub fn web_target(url: &Url, app_origins: &[Url]) -> bool {
+    tab_may_load(url, app_origins) && matches!(url.scheme(), "http" | "https")
+}
+
+pub fn check_target(app: &AppHandle, url: &Url) -> Result<(), String> {
+    if web_target(url, &ipc_guard::app_origins(app)) {
+        Ok(())
+    } else {
+        Err("only http and https web addresses".into())
+    }
+}
+
+// ---- the agent group (Phase 3 step 3) ----
+
+/// One tab of the agent group, as Claude's tools see it. Memory only, no webview calls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupTab {
+    pub id: u32,
+    pub title: String,
+    /// The last committed address (full; the tools strip the query).
+    pub url: String,
+    pub active: bool,
+    pub loading: bool,
+    pub failed: bool,
+    pub frozen: bool,
+    /// Page commits so far (a navigation made a new page when this grows).
+    pub nav: u32,
+    /// The sidebar job that owns it, or 0.
+    pub job: u64,
+    /// A hidden page: no view on screen, its own in-memory store.
+    pub hidden: bool,
+    /// A hidden page that `read_page` already waited on for this page (see `mark_settled`).
+    pub settled: bool,
+    /// A hidden page's store number (hidden.rs), 0 for a visible tab.
+    pub store: u64,
+}
+
+fn group_tab(t: &Tab, active: Option<u32>) -> GroupTab {
+    GroupTab { id: t.id, title: t.title.clone(), url: t.url.clone(), active: active == Some(t.id), loading: !t.loaded && !t.lazy && !t.failed, failed: t.failed, frozen: t.frozen, nav: t.commits, job: t.job, hidden: t.hidden, settled: t.commits > 0 && t.settled == t.commits, store: t.store }
+}
+
+/// The agent group, in tab order. Tabs outside it never show up here.
+/// A sealed tab is never in it, whatever its flags say (a second wall behind `share_with`).
+pub fn group(app: &AppHandle) -> Vec<GroupTab> {
+    with(app, |i| i.tabs.iter().filter(|t| t.agent && !t.sealed).map(|t| group_tab(t, i.active)).collect())
+}
+
+/// Is this tab in the agent group?
+pub fn is_agent(app: &AppHandle, id: u32) -> bool {
+    with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent))
+}
+
+// ---- passwords (Phase 5 step 4) ----
+
+/// What a password fill recorded about its tab at Ali's click, checked again before every step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillSpot {
+    pub id: u32,
+    /// The committed address of the top frame (a pushState cannot change its origin).
+    pub url: String,
+    /// Page commits so far: any navigation since the click changes it.
+    pub commits: u32,
+}
+
+/// Why a tab gets no fill. The helper is never asked for these tabs.
+pub const FILL_NOT_HERE: &str = "Iron fills passwords only in the tab you are looking at.";
+pub const FILL_CLAUDE: &str = "Iron does not fill passwords in a tab Claude uses.";
+
+/// Tab `id` as a fill sees it now, or why it gets none: the active tab, on a committed page (not
+/// Home, a placeholder, an error page or a hidden page), not in the agent group, not owned by a
+/// sidebar job, and not the tab a Claude answer runs on (`busy`, from claude.rs).
+pub fn fill_spot(app: &AppHandle, id: u32, busy: Option<u32>) -> Result<FillSpot, &'static str> {
+    with(app, |i| spot_of(i, id, busy))
+}
+
+fn spot_of(i: &Inner, id: u32, busy: Option<u32>) -> Result<FillSpot, &'static str> {
+    let t = i.tabs.iter().find(|t| t.id == id).ok_or(FILL_NOT_HERE)?;
+    if t.hidden || t.agent || t.job != 0 || busy == Some(id) {
+        return Err(FILL_CLAUDE);
+    }
+    if i.active != Some(id) || t.home || t.lazy || t.asleep || t.failed || t.url.is_empty() {
+        return Err(FILL_NOT_HERE);
+    }
+    Ok(FillSpot { id, url: t.url.clone(), commits: t.commits })
+}
+
+/// Is the tab still exactly as `spot` recorded it, and still allowed a fill?
+pub fn fill_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool {
+    fill_spot(app, spot.id, busy).as_ref() == Ok(spot)
+}
+
+/// The last check and the seal in one step under the tab lock: if the tab is still as `spot`
+/// recorded it, it is sealed for life and this is true. Quick, memory only (the main thread calls
+/// it right before the fill script goes to WebKit).
+pub fn seal_if_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool {
+    with(app, |i| {
+        let same = spot_of(i, spot.id, busy).as_ref() == Ok(spot);
+        if same {
+            // Popups it opened before the fill (and theirs) are sealed in the same step. Each tab the
+            // seal reaches leaves Claude's group and its job: the fields an unshare clears.
+            for t in i.tabs.iter_mut().filter(|t| !t.hidden && (t.id == spot.id || t.from.contains(&spot.id))) {
+                t.sealed = true;
+                i.sealed_ever.insert(t.id);
+                (t.agent, t.allowed, t.once, t.frozen, t.job, t.added) = (false, None, false, false, 0, false);
+                (t.guard, t.nav_pass, t.stopped) = (None, None, None);
+            }
+        }
+        same
+    })
+}
+
+/// After a seal (called off the main thread, after the fill step): the chrome and the layout show
+/// that the sealed tabs left Claude's group.
+pub fn sealed_now(app: &AppHandle) {
+    if let Err(e) = layout(app) {
+        eprintln!("tabs: layout after a seal: {e}");
+    }
+    push(app);
+}
+
+/// Did Iron fill a password in tab `id` (or in a tab that opened it, before or after the fill)?
+pub fn is_sealed(app: &AppHandle, id: u32) -> bool {
+    with(app, |i| i.tabs.iter().any(|t| t.id == id && t.sealed))
+}
+
+/// What a page commit at `origin` does to an agent tab, as (frozen, allowed). Frozen is sticky: only
+/// Ali's answer for that navigation unfreezes it (`agent_allow`), never a later commit, not even one
+/// back to the allowed origin. A commit that matches the approval is fine, and a single-use approval
+/// is spent by it. Anything else freezes the tab.
+fn commit_state(frozen: bool, allowed: Option<&str>, once: bool, origin: Option<&str>) -> (bool, Option<String>) {
+    if frozen || origin.is_none() || origin != allowed {
+        return (true, allowed.map(str::to_string));
+    }
+    (false, if once { None } else { allowed.map(str::to_string) })
+}
+
+/// Does sharing start the tab frozen? When the agent is on, or `freeze_shared` has begun turning it on.
+fn share_freezes(on: bool, agent_on: bool, starting: bool) -> bool {
+    on && (agent_on || starting)
+}
+
+/// Share a tab with Claude, or stop sharing it. Either way, a click made earlier in the page is no
+/// longer good for a download (the ledger's own rule for a new page), and the tab's frame is redrawn.
+/// Sharing needs a loaded page (not home, not a restored placeholder, one that committed) and room in
+/// the group. A tab shared while the agent is on starts frozen, and agent_tools decides at once: an
+/// https site that is not blocked is granted for this session (sharing is Ali's own act), anything
+/// else (http, blocked) asks or stays frozen.
+pub fn share(app: &AppHandle, id: u32, on: bool) -> Result<(), String> {
+    share_with(app, id, on, None)
+}
+
+/// The sidebar's agent mode (step 7) shares the tab it starts on, whatever the agent switch says:
+/// Ali's click is the consent. So the tab starts frozen and goes through the share decision, as if
+/// the switch were on. A tab already shared but never decided (shared while the switch was off, so
+/// not frozen and with no allowed origin) is frozen and decided now too. The tab then belongs to the
+/// job. `seen` is the job's stop mark: after a Stop or the job's end nothing is shared, checked under
+/// the same lock Stop's unsharing takes, and the share decision runs with that mark too.
+pub fn share_for_sidebar(app: &AppHandle, id: u32, seen: u64) -> Result<(), String> {
+    share_with(app, id, true, Some(seen))
+}
+
+pub const SHARE_STOPPED: &str = "Claude was stopped.";
+/// Sharing (or any Claude use of) a tab Iron filled a password in.
+pub const SEALED: &str = "Iron filled a password in this tab, so Claude can't use it.";
+
+fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(), String> {
+    let _op = op_lock(app);
+    let sidebar = side.is_some();
+    let agent_on = crate::agent::is_on() || sidebar;
+    let (changed, check) = with(app, |i| {
+        if side.is_some_and(crate::agent::stopped) {
+            return Err(SHARE_STOPPED.to_string());
+        }
+        let starting = i.agent_on;
+        let n = i.tabs.iter().filter(|t| t.agent).count();
+        // A hidden page is never shared or unshared: unsharing would leave it as a non-agent tab.
+        let t = i.tabs.iter_mut().find(|t| t.id == id && !t.hidden).ok_or("no such tab")?;
+        if on && t.sealed {
+            return Err(SEALED.to_string());
+        }
+        if t.home || t.lazy || t.asleep || t.url.is_empty() {
+            return Err("That tab has no page yet.".to_string());
+        }
+        let undecided = sidebar && t.agent && !t.frozen && t.allowed.is_none();
+        let was_agent = t.agent;
+        if t.agent == on && !undecided {
+            // Already shared and decided: the sidebar job takes it as its own.
+            if let Some(seen) = side {
+                t.job = crate::agent::job_of(seen);
+            }
+            return Ok((false, None));
+        }
+        if on && !t.agent && n >= MAX_AGENT_TABS {
+            return Err(format!("Claude can have {MAX_AGENT_TABS} tabs at most."));
+        }
+        let freeze = share_freezes(on, agent_on, starting);
+        (t.agent, t.allowed, t.once, t.frozen) = (on, None, false, freeze);
+        if let Some(seen) = side {
+            (t.job, t.added) = (crate::agent::job_of(seen), !was_agent);
+        } else if !on {
+            (t.job, t.added) = (0, false);
+        }
+        (t.guard, t.nav_pass, t.stopped) = (None, None, None);
+        if freeze {
+            t.freeze = next_freeze();
+        }
+        Ok((true, freeze.then(|| (t.url.clone(), t.commits, t.freeze))))
+    })?;
+    if sidebar {
+        // The tab is the job's now. An outside click or typing already past its owner check (under
+        // the input lock) finishes first; none starts after this.
+        crate::agent::input_barrier();
+    }
+    if changed {
+        crate::downloads::committed(app, &label(id));
+        layout(app).map_err(|e| e.to_string())?;
+        push(app);
+    }
+    if let Some((url, nav, freeze)) = check {
+        crate::agent_tools::shared(app, id, &url, nav, freeze, side.unwrap_or_else(crate::agent::stops));
+    }
+    Ok(())
+}
+
+/// The agent was just switched on: every tab shared while it was off is frozen now and must pass the
+/// same share decision as a tab shared while it was on. Returns (tab, address, commit number, freeze number).
+/// The tabs of a running sidebar job are its own and already decided: they are left alone.
+pub fn freeze_shared(app: &AppHandle) -> Vec<(u32, String, u32, u64)> {
+    let live = crate::agent::side_job();
+    with(app, |i| {
+        i.agent_on = true;
+        i.tabs
+            .iter_mut()
+            .filter(|t| t.agent && !(t.job != 0 && t.job == live))
+            .map(|t| {
+                (t.allowed, t.once, t.frozen, t.freeze) = (None, false, true, next_freeze());
+                (t.id, t.url.clone(), t.commits, t.freeze)
+            })
+            .collect()
+    })
+}
+
+/// The start that `freeze_shared` began failed: shares are not frozen any more.
+pub fn start_failed(app: &AppHandle) {
+    with(app, |i| i.agent_on = false);
+}
+
+/// Stop (the kill switch): every agent tab becomes a normal tab, and every hidden page closes (Stop
+/// retired their stores first, agent.rs). Never blocks, never takes the operation lock (Stop runs on
+/// the main thread, which tab operations wait for). The layout change goes on another thread.
+pub fn clear_agent(app: &AppHandle) {
+    let (gone, any) = with(app, |i| {
+        i.agent_on = false;
+        // Hidden pages leave the list in this same step, so none of them can become a tab.
+        let gone = take_hidden(i, |_| true);
+        let mut any = !gone.is_empty();
+        for t in i.tabs.iter_mut().filter(|t| t.agent) {
+            (t.agent, t.allowed, t.frozen, t.once, any) = (false, None, false, false, true);
+            (t.guard, t.nav_pass, t.stopped, t.job, t.added) = (None, None, None, 0, false);
+        }
+        (gone, any)
+    });
+    close_hidden(app, gone);
+    if any {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let _ = layout(&app);
+            push(&app);
+        });
+    }
+}
+
+/// A hidden page taken out of the tab list: (id, owner, store number).
+type Gone = (u32, u64, u64);
+
+/// Take the hidden pages `pick` names out of the list and remember them as closed. Call it under the
+/// tab lock (`with`): memory only, so it is safe on the main thread.
+fn take_hidden(i: &mut Inner, pick: impl Fn(&Tab) -> bool) -> Vec<Gone> {
+    let gone: Vec<Gone> = i.tabs.iter().filter(|t| t.hidden && pick(t)).map(|t| (t.id, t.job, t.store)).collect();
+    i.tabs.retain(|t| !(t.hidden && gone.iter().any(|g| g.0 == t.id)));
+    for g in &gone {
+        remember_gone(&mut i.gone, g.0, g.1);
+        i.closing.push(g.2);
+    }
+    gone
+}
+
+/// Close what `take_hidden` took, on another thread so the caller never waits (`close_now`).
+fn close_hidden(app: &AppHandle, gone: Vec<Gone>) {
+    if gone.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || close_now(&app, gone));
+}
+
+/// Close what `take_hidden` took, on the calling thread (never the main thread): their loads stop at
+/// once; then, under the operation lock (so a view still being built is closed right after its
+/// build), their views close on the main thread and each store goes after its last view.
+/// Every store that is torn down is wiped as well (all website data, since the epoch; `wipe_dead`):
+/// once right after the loads stop, and again after the views closed, against that same store, which
+/// is only then let go, so a response that was already on its way cannot leave a cookie behind.
+/// (`end_stores` waits for that, whichever caller's close_now gets there.)
+fn close_now(app: &AppHandle, gone: Vec<Gone>) {
+    #[cfg(target_os = "macos")]
+    {
+        let ids: Vec<u32> = gone.iter().map(|g| g.0).collect();
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            stop_views(&a, &ids);
+            wipe_dead(&a);
+        });
+    }
+    let _op = op_lock(app);
+    for (id, ..) in &gone {
+        if let Some(w) = app.get_webview(&label(*id)) {
+            let _ = w.close();
+        }
+        crate::shield::forget(app, &label(*id));
+    }
+    let closed: Vec<u64> = gone.iter().map(|g| g.2).collect();
+    // On the main thread after the closes above (its queue keeps their order): the views are gone,
+    // so their stores are no longer in use, and the last wipe lets them go.
+    #[cfg(target_os = "macos")]
+    {
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            with(&a, |i| forget_closing(i, &closed));
+            wipe_dead(&a);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    with(app, |i| forget_closing(i, &closed));
+    let mut gens: Vec<u64> = gone.iter().map(|g| g.2).collect();
+    gens.sort_unstable();
+    gens.dedup();
+    for g in gens {
+        release_store(app, g);
+    }
+    push(app);
+}
+
+/// Views of stores `gens` (one each) are closed now.
+fn forget_closing(i: &mut Inner, gens: &[u64]) {
+    for g in gens {
+        if let Some(p) = i.closing.iter().position(|c| c == g) {
+            i.closing.swap_remove(p);
+        }
+    }
+}
+
+/// Wipe every torn-down store, and let go of those no tab and no closing view uses (mac/stores.rs
+/// `wipe_dead`). Main thread.
+#[cfg(target_os = "macos")]
+fn wipe_dead(app: &AppHandle) {
+    let used: Vec<u64> = with(app, |i| i.tabs.iter().map(|t| t.store).chain(i.closing.iter().copied()).collect());
+    crate::mac::stores::wipe_dead(None, |g| used.contains(&g));
+}
+
+/// Stop the loads of views `ids`. Main thread (the calls run inline).
+#[cfg(target_os = "macos")]
+fn stop_views(app: &AppHandle, ids: &[u32]) {
+    for id in ids {
+        if let Some(w) = app.get_webview(&label(*id)) {
+            let _ = w.with_webview(|pw| crate::mac::stop_loading(pw.inner()));
+        }
+    }
+}
+
+/// The end of a borrowed sign-in (hidden.rs `finish`), after its stores `gens` were retired: their
+/// pages leave the list now, then (on this thread, never the main thread) every load of theirs
+/// stops, their views close, and the stores are wiped and let go (`close_now`). Then it waits, up to
+/// `wait`, until every one of those stores is let go after its last view and its final wipe, by
+/// this close or by any other teardown that took a page first (the reaper): one teardown per store,
+/// and every caller waits on it (mac/stores.rs `when_gone`). (pages went, all done in time)
+pub fn end_stores(app: &AppHandle, gens: &[u64], wait: std::time::Duration) -> (bool, bool) {
+    let gone = with(app, |i| take_hidden(i, |t| gens.contains(&t.store)));
+    let any = !gone.is_empty();
+    close_now(app, gone);
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let list = gens.to_vec();
+        // Queued after this close's last step on the main thread, so a store it lets go is seen as finishing.
+        if app.run_on_main_thread(move || list.into_iter().for_each(|g| crate::mac::stores::when_gone(g, tx.clone()))).is_err() {
+            return (any, false);
+        }
+        let end = std::time::Instant::now() + wait;
+        let done = gens.iter().all(|_| rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).is_ok());
+        (any, done)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = wait; // shortcut: no hidden pages on Windows yet (2c)
+        (any, true)
+    }
+}
+
+/// Selftest only: let a borrowed page's navigations to another host through `on_navigation` (to reach
+/// the backstop in `close_foreign`).
+#[cfg(feature = "selftest")]
+pub static NO_HOST_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Does `on_navigation` hold borrowed pages to their host? Always, outside the one selftest line.
+fn host_check() -> bool {
+    #[cfg(feature = "selftest")]
+    return !NO_HOST_CHECK.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(feature = "selftest"))]
+    true
+}
+
+/// A borrowed page committed a page on another host (the one-host list and on_navigation should make
+/// that impossible; this is the backstop): it closes. Its store and borrow stay. Quick, memory only.
+fn close_foreign(app: &AppHandle, id: u32, url: &str) {
+    let gone = with(app, |i| take_hidden(i, |t| t.id == id));
+    if !gone.is_empty() {
+        crate::agent_tools::note("closed a signed-in page", url, "It reached another site.");
+    }
+    close_hidden(app, gone);
+}
+
+/// The hidden pages of stores `gens`, which hidden.rs has already retired: out of the list now, closed
+/// on another thread. True if any went.
+pub fn reap(app: &AppHandle, gens: &[u64]) -> bool {
+    let gone = with(app, |i| take_hidden(i, |t| gens.contains(&t.store)));
+    let any = !gone.is_empty();
+    close_hidden(app, gone);
+    any
+}
+
+/// A backstop, every second (hidden.rs): any hidden page whose store is no longer live leaves too.
+/// Every teardown reaps its own pages; this makes sure none outlives its store by more than a moment.
+/// It also wipes and lets go of every torn-down store, with pages or without (a borrow whose copy
+/// stopped, or whose pages had all closed).
+pub fn reap_dead(app: &AppHandle) -> bool {
+    let gone = with(app, |i| take_hidden(i, |t| !crate::hidden::is_live(t.store)));
+    let any = !gone.is_empty();
+    close_hidden(app, gone);
+    #[cfg(target_os = "macos")]
+    {
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || wipe_dead(&a));
+    }
+    any
+}
+
+/// Did hidden page `id`, owned by `owner`, close lately, or is its store torn down and it is about to
+/// leave? (A call naming it gets "That tab was closed.")
+pub fn closed_hidden(app: &AppHandle, id: u32, owner: u64) -> bool {
+    with(app, |i| i.gone.contains(&(id, owner)) || i.tabs.iter().any(|t| t.id == id && t.hidden && t.job == owner && !crate::hidden::is_live(t.store)))
+}
+
+/// The one guard for tab commands from the chrome: a hidden page, open or closed, is "no such tab".
+/// The chrome never gets a hidden id (the snapshot leaves them out); this makes sure.
+pub fn chrome_tab(app: &AppHandle, id: u32) -> Result<(), String> {
+    if with(app, |i| i.tabs.iter().any(|t| t.id == id && t.hidden) || i.gone.iter().any(|g| g.0 == id)) {
+        Err("no such tab".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Navigation requests on_navigation has seen for a tab, and whether it is asleep (selftest).
+#[cfg(feature = "selftest")]
+pub fn requests_of(app: &AppHandle, id: u32) -> u32 {
+    with(app, |i| i.tabs.iter().find(|t| t.id == id).map_or(0, |t| t.requests))
+}
+
+/// Is there a tab with this id at all, hidden or not? (selftest)
+#[cfg(feature = "selftest")]
+pub fn has_tab(app: &AppHandle, id: u32) -> bool {
+    with(app, |i| i.tabs.iter().any(|t| t.id == id))
+}
+
+/// Let go of store `gen` (on the main thread, where WebKit objects live), unless a tab still uses it
+/// when the main thread gets there.
+fn release_store(app: &AppHandle, gen: u64) {
+    #[cfg(target_os = "macos")]
+    {
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !with(&a, |i| i.tabs.iter().any(|t| t.store == gen)) {
+                crate::mac::stores::release(gen);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, gen); // shortcut: no hidden pages on Windows yet (2c)
+}
+
+/// `read_page` waited for hidden page `id` and it settled on commit `nav`: later reads of the same page skip the wait.
+pub fn mark_settled(app: &AppHandle, id: u32, nav: u32) {
+    with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id && t.commits == nav).for_each(|t| t.settled = nav));
+}
+
+/// Sidebar job `job` ended (call after `agent::side_ended`, so the job can add no more): its hidden
+/// pages close, the tabs it shared or opened itself become normal tabs, and tabs Ali had shared go
+/// back to outside clients.
+/// Like `clear_agent`: never blocks, no operation lock, the layout change on another thread.
+pub fn end_job(app: &AppHandle, job: u64) {
+    if job == 0 {
+        return;
+    }
+    let (gone, any) = with(app, |i| {
+        // Its hidden pages close (side_ended retired their stores first); they never become tabs.
+        let gone = take_hidden(i, |t| t.job == job);
+        let mut any = !gone.is_empty();
+        for t in i.tabs.iter_mut().filter(|t| t.job == job) {
+            if t.added {
+                (t.agent, t.allowed, t.frozen, t.once, any) = (false, None, false, false, true);
+                (t.guard, t.nav_pass, t.stopped) = (None, None, None);
+            }
+            (t.job, t.added) = (0, false);
+        }
+        (gone, any)
+    });
+    close_hidden(app, gone);
+    if any {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let _ = layout(&app);
+            push(&app);
+        });
+    }
+}
+
+/// An agent click or Enter that did not ask is about to go: start the 2 s navigation stop in tab
+/// `id`, letting `pass` through once (Ali's Continue). Quick, memory only (the main thread calls it).
+pub fn arm_guard(app: &AppHandle, id: u32, pass: Option<String>) {
+    with(app, |i| {
+        if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id && t.agent) {
+            (t.guard, t.nav_pass, t.stopped) = (Some(Instant::now() + GUARD), pass, None);
+        }
+    });
+}
+
+/// The address the navigation stop cancelled in tab `id` since it was armed, if any (taken once).
+pub fn take_stopped(app: &AppHandle, id: u32) -> Option<String> {
+    with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.stopped.take()))
+}
+
+/// Open a new tab in the agent group, in the background: the active tab stays active and nothing is
+/// focused. The tab's allowed origin is the address's own (the caller has checked and been allowed).
+/// `seen` is the call's stop mark (`agent::mark`): after a Stop, or the end of its sidebar job, nothing is opened.
+/// `store`: 0 for a visible agent tab, else a hidden page (Phase 4) in that in-memory store
+/// (hidden.rs), the one the call took when it began: never shown, not in the strip, history, session,
+/// Home or closed stack. The owner is the call's sidebar job (0 for outside clients). A store torn
+/// down since the call began gets nothing (`STORE_GONE`).
+pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) -> Result<u32, String> {
+    let hidden = store != 0;
+    let job = crate::agent::job_of(seen);
+    let _op = op_lock(app);
+    check_target(app, &url)?;
+    if url.as_str().len() > MAX_URL {
+        return Err("address too long".into());
+    }
+    let origin = crate::grants::origin_key(&url).ok_or("only http and https web addresses")?;
+    if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
+        return Err(TOO_MANY.into());
+    }
+    // One section under the tab lock: the Stop check, the store check (a teardown retires the store
+    // before it takes this lock to remove pages, so a page added here is either refused or removed),
+    // the cap (hidden pages count) and the push.
+    let id = with(app, |i| {
+        if crate::agent::stopped(seen) {
+            return Err("Claude was stopped.".to_string());
+        }
+        if hidden && !crate::hidden::is_live(store) {
+            return Err(STORE_GONE.into());
+        }
+        if i.tabs.iter().filter(|t| t.agent).count() >= MAX_AGENT_TABS {
+            return Err(AGENT_FULL.into());
+        }
+        i.next += 1;
+        // A tab the sidebar job opens is that job's own, from its first moment.
+        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, allowed: Some(origin), once, job, added: job != 0, hidden, store, ..Tab::blank(i.next) });
+        Ok(i.next)
+    })?;
+    // The store goes to `build` as it was taken here, never read back from the list, so a page torn
+    // down meanwhile is never built as a normal tab: `build` refuses a store that is not live (no view,
+    // an error), and a view made just before the retire loads nothing (on_navigation) and is closed.
+    let watch = match build(app, id, url, hidden.then_some((job, store))) {
+        Ok(w) => w,
+        Err(e) => {
+            with(app, |i| i.tabs.retain(|t| t.id != id));
+            if hidden {
+                release_store(app, store);
+            }
+            push(app);
+            return Err(e);
+        }
+    };
+    // Put the view back as it was: only the tab the user is looking at shows. A hidden page was
+    // hidden by `build` and stays so.
+    match active(app) {
+        Some(a) if !hidden => show_only(app, a)?,
+        _ => push(app),
+    }
+    watch.run(app, id);
+    Ok(id)
+}
+
+fn owned_by_caller(tab_job: u64, seen: u64) -> bool {
+    crate::agent_tools::visible(tab_job, crate::agent::job_of(seen), crate::agent::side_job())
+}
+
+/// May the call with mark `seen` act on agent tab `id` now (shared, and its owner)? Quick, memory
+/// only: the main thread asks it right before Claude's native input.
+pub fn may_act(app: &AppHandle, id: u32, seen: u64) -> bool {
+    with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent && !t.sealed && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)))
+}
+
+/// Selftest only: hold `agent_navigate` before it takes the operation lock (the unshare race check).
+#[cfg(feature = "selftest")]
+pub static PAUSE_NAV: AtomicBool = AtomicBool::new(false);
+
+/// Send an agent tab to `url`, which the caller has checked and been allowed. The tab's allowed origin
+/// becomes the new address's, in the same step. `once`: the approval is single use (http, `ask` sites).
+/// Group membership is checked again here, under the operation lock that `share` takes, so a tab
+/// unshared a moment ago is never navigated: it gets "not shared" and nothing loads.
+pub fn agent_navigate(app: &AppHandle, id: u32, url: Url, seen: u64, once: bool) -> Result<(), String> {
+    #[cfg(feature = "selftest")]
+    while PAUSE_NAV.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _op = op_lock(app);
+    let origin = crate::grants::origin_key(&url).ok_or("only http and https web addresses")?;
+    check_target(app, &url)?;
+    with(app, |i| {
+        if crate::agent::stopped(seen) {
+            return Err("Claude was stopped.".to_string());
+        }
+        // The owner is checked here too, under the operation lock a sidebar claim takes: a tab
+        // claimed since the caller picked it is not navigated.
+        // A hidden page whose store was torn down is not navigated (its on_navigation refuses the
+        // load too, if a retire lands after this look).
+        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && !t.sealed && !t.frozen && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)).ok_or("That tab is not shared with Claude.")?;
+        (t.allowed, t.once) = (Some(origin), once);
+        Ok(())
+    })?;
+    #[cfg(feature = "selftest")]
+    {
+        if PAUSE_NAV_GO.load(Ordering::SeqCst) {
+            NAV_GO_HELD.fetch_add(1, Ordering::SeqCst);
+        }
+        while PAUSE_NAV_GO.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    navigate_tab(app, id, url)
+}
+
+/// Selftest only: hold a hidden page's `on_navigation` (main thread) after its first checks and
+/// before its last look at the store, how many times it was held, and the held load's verdict.
+#[cfg(feature = "selftest")]
+pub static HOLD_NAV_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "selftest")]
+pub static NAV_HELD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "selftest")]
+pub static NAV_LET: AtomicBool = AtomicBool::new(false);
+
+/// A hidden page's last look (`look`), with the selftest hold before it.
+fn last_look(look: impl FnOnce() -> bool) -> bool {
+    #[cfg(feature = "selftest")]
+    {
+        let ms = HOLD_NAV_MS.load(Ordering::SeqCst);
+        if ms > 0 {
+            NAV_HELD.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(ms));
+            let go = look();
+            NAV_LET.store(go, Ordering::SeqCst);
+            return go;
+        }
+    }
+    look()
+}
+
+/// Selftest only: hold `agent_navigate` after its checks and before the navigation, and how many
+/// times it was held.
+#[cfg(feature = "selftest")]
+pub static PAUSE_NAV_GO: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "selftest")]
+pub static NAV_GO_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// An answer for freeze number `freeze` of agent tab `id` allows it: unfreeze it. A
+/// lasting approval remembers `origin`; a single-use one (`once`) was for this page only. Does
+/// nothing if the tab is in another freeze now (a newer one has its own question) or is not frozen.
+pub fn agent_allow(app: &AppHandle, id: u32, freeze: u64, origin: &str, once: bool) -> bool {
+    with(app, |i| {
+        i.tabs.iter_mut().find(|t| t.id == id && t.agent && freeze_current(t.frozen, t.freeze, freeze) && crate::hidden::is_live(t.store)).map(|t| (t.allowed, t.once, t.frozen) = ((!once).then(|| origin.to_string()), once, false)).is_some()
+    })
+}
+
+/// Stop the load of tab `id` (a page that went somewhere not allowed). Quick, safe on the main thread.
+pub fn stop_loading(app: &AppHandle, id: u32) {
+    #[cfg(target_os = "macos")]
+    if let Ok(w) = webview(app, id) {
+        let _ = w.with_webview(|pw| crate::mac::stop_loading(pw.inner()));
+    }
+    // shortcut: no stop on Windows yet (2c, Mac first). The tab is still frozen and cancels every
+    // new navigation, but the load in flight is not cut. Upgrade: WebView2 Stop().
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, id);
+}
+
+/// Open a new tab on a web URL and make it active. Gets no capability, so no IPC.
+pub fn open(app: &AppHandle, url: Url) -> Result<u32, String> {
+    let _op = op_lock(app);
+    open_locked(app, url, None, vec![])
+}
+
+/// Open the home screen in a new active tab. No page, no webview: the chrome draws it.
+pub fn open_home(app: &AppHandle) -> Result<u32, String> {
+    let _op = op_lock(app);
+    open_home_locked(app)
+}
+
+// Needs the operation lock held.
+fn open_home_locked(app: &AppHandle) -> Result<u32, String> {
+    if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
+        return Err(TOO_MANY.into());
+    }
+    let id = with(app, |i| {
+        i.next += 1;
+        i.tabs.push(Tab::home(i.next));
+        i.next
+    });
+    show_only(app, id)?;
+    Ok(id)
+}
+
+// Needs the operation lock held. `opener` is the tab a page opened this one from: it must
+// still be the active tab at this moment, so a switch or close in between cancels the popup.
+// `chain` is the opener chain of a reopened tab (used when there is no `opener`).
+fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>) -> Result<u32, String> {
+    check_target(app, &url)?;
+    if url.as_str().len() > MAX_URL {
+        return Err("address too long".into());
+    }
+    if opener.is_some_and(|o| active(app) != Some(o)) {
+        return Err("opener is not the active tab".into());
+    }
+    // The cap is on live webviews. Restored placeholders cost almost nothing.
+    if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
+        return Err(TOO_MANY.into());
+    }
+    let id = with(app, |i| {
+        i.next += 1;
+        let target = url.as_str().to_string();
+        // A page Iron filled a password in may hand it to a tab it opens: that tab is sealed too.
+        let from = match opener.and_then(|o| i.tabs.iter().find(|t| t.id == o)) {
+            Some(t) => [t.from.as_slice(), &[t.id]].concat(),
+            None => chain,
+        };
+        // A tab whose opener chain holds a sealed tab, open or closed, is sealed too (a popup, or a
+        // reopened one). Under the same lock as the fill's seal, so one of the two sees the other.
+        let sealed = from.iter().any(|f| i.sealed_ever.contains(f));
+        if sealed {
+            i.sealed_ever.insert(i.next);
+        }
+        i.tabs.push(Tab { target, sealed, from, ..Tab::blank(i.next) });
+        i.next
+    });
+    let watch = match build(app, id, url, None) {
+        Ok(w) => w,
+        Err(e) => {
+            with(app, |i| i.tabs.retain(|t| t.id != id));
+            push(app);
+            return Err(e);
+        }
+    };
+    show_only(app, id)?;
+    watch.run(app, id);
+    Ok(id)
+}
+
+// Build the webview for a tab that is already in the list. Needs the operation lock. `hidden` is
+// Some((owner, store number)) for a hidden page, from the caller (open_agent), never read back.
+fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>) -> Result<Watch, String> {
+    let watch = Watch::start(app, id);
+    let new_window_app = app.clone();
+    let nav_app = app.clone();
+    let origins = ipc_guard::app_origins(app);
+    let is_hidden = hidden.is_some();
+    // A borrowed sign-in's page (Phase 4 step 3): the exact host it may load, taken once here.
+    let lent_host = hidden.and_then(|(_, gen)| crate::hidden::host_of(gen));
+    let commit_host = lent_host.clone();
+    let b = WebviewBuilder::new(label(id), WebviewUrl::External(url));
+    #[cfg(target_os = "macos")]
+    let b = b.user_agent(SAFARI_UA);
+    let b = b
+        .on_navigation(move |u| {
+            // A frozen agent tab cancels every navigation (frames too) until Ali answers or unshares it.
+            // In the 2 s after an agent click that did not ask, a purchase, send or delete path is
+            // cancelled too (the tool then asks Ali, who can Continue).
+            // An agent tab also cancels, before the request, every navigation (page, frame, redirect)
+            // to a site Ali blocked or to a host with a trailing dot, and every web one while the site
+            // list is not in memory (from memory only, grants::nav_refusal).
+            let refusal = crate::grants::nav_refusal(u);
+            let (found, frozen, stopped, blocked) = with(&nav_app, |i| {
+                i.tabs.iter_mut().find(|t| t.id == id).map_or((false, false, false, None), |t| {
+                    t.requests += 1;
+                    let stop = t.agent && !t.frozen && guard_stops(t.guard, Instant::now(), &mut t.nav_pass, u);
+                    if stop {
+                        t.stopped = Some(cap(u.as_str(), MAX_URL));
+                        STEPS_STOPPED.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (true, t.agent && t.frozen, stop, if t.agent { refusal } else { None })
+                })
+            });
+            // A hidden page that left the list, or whose store was torn down, loads nothing more. Every
+            // load of the page passes here on the main thread before its request.
+            if hidden.is_some_and(|(_, gen)| !found || !crate::hidden::is_live(gen)) {
+                return false;
+            }
+            // A borrowed page loads only its own host: every page, frame and redirect to another is
+            // cancelled before its request (its one-host rule list also blocks every subresource).
+            if lent_host.as_deref().is_some_and(|h| !crate::borrow::same_host(u, h)) && host_check() {
+                crate::agent_tools::note("blocked a request", u.as_str(), "A signed-in page may load only its own site.");
+                return false;
+            }
+            if let Some(why) = blocked {
+                // The missing list is logged once, not at every request.
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if why != crate::grants::NOT_LOADED || !SAID.swap(true, Ordering::SeqCst) {
+                    crate::agent_tools::note("blocked a request", u.as_str(), why);
+                }
+            }
+            let ok = !frozen && !stopped && blocked.is_none() && tab_may_load(u, &origins);
+            #[cfg(feature = "selftest")]
+            if !ok && crate::selftest::probe_on() {
+                eprintln!("PROBE refused {u}");
+            }
+            let shield = || {
+                if ok && !no_init() {
+                    // Scripts for this frame's site, before its request starts (shield.rs).
+                    crate::shield::on_navigation(&nav_app, &label(id), u);
+                }
+                ok
+            };
+            // A hidden page: the last look at its store, the shield's scripts and the answer under the
+            // retire gate, so a retire either comes first (no scripts, no load) or finds this load
+            // already let through. The shield takes only its own leaf locks (shield state, rule log).
+            match hidden {
+                Some((_, gen)) => last_look(|| crate::hidden::admit(gen, shield).unwrap_or(false)),
+                None => shield(),
+            }
+        })
+        .on_permission_request(move |_, kind| if hidden.is_some() { crate::permissions::decide_hidden(kind) } else { crate::permissions::decide(kind) })
+        // Downloads land only in the downloads folder, under a cleaned name (downloads.rs).
+        .on_download(|wv, event| match event {
+            DownloadEvent::Requested { url, destination } => crate::downloads::requested(wv.app_handle(), wv.label(), &url, destination),
+            DownloadEvent::Finished { url, success, .. } => {
+                crate::downloads::finished(wv.app_handle(), &url, success);
+                true
+            }
+            _ => false,
+        })
+        .initialization_script_for_all_frames(if no_init() { "" } else { crate::permissions::GEO_DENY_JS })
+        // The new window itself is always refused (it would be a webview with no checks).
+        // A good request becomes a normal tab instead, built by `open`.
+        .on_new_window(move |url, _| {
+            from_page(&new_window_app, id, url);
+            NewWindowResponse::Deny
+        })
+        // On the Mac "Started" fires when the page commits, so the address changes only then.
+        // shortcut: on Windows "Started" fires on the request; 2c must use the commit event.
+        // `is_hidden` is captured, not read from the list: a late callback after the page left the list
+        // must still skip history.
+        .on_page_load(move |wv, p| {
+            let (url, done) = (cap(p.url().as_str(), MAX_URL), matches!(p.event(), PageLoadEvent::Finished));
+            // A freeze at this commit: (commit, freeze number, was frozen, job, store number).
+            let mut froze: Option<(u32, u64, bool, u64, u64)> = None;
+            let (mut revive, mut title, mut quiet) = (false, String::new(), false);
+            let hidden = is_hidden;
+            update(wv.app_handle(), wv.label(), |t| {
+                t.url = url.clone();
+                t.loaded = done;
+                // Only a commit counts. A late "Finished" of the previous load must not
+                // cancel the watch of the new one.
+                if !done {
+                    t.commits += 1;
+                    t.touched = false;
+                    quiet = std::mem::take(&mut t.woke);
+                    // An agent tab that commits an origin Claude was not let into is frozen at once,
+                    // in the same step as the commit, so no tool call can see it unfrozen.
+                    if t.agent {
+                        let origin = Url::parse(&url).ok().and_then(|u| crate::grants::origin_key(&u));
+                        let was_frozen = t.frozen;
+                        (t.frozen, t.allowed) = commit_state(t.frozen, t.allowed.as_deref(), t.once, origin.as_deref());
+                        if t.frozen {
+                            t.freeze = next_freeze();
+                            froze = Some((t.commits, t.freeze, was_frozen, t.job, t.store));
+                        }
+                    }
+                }
+                title = t.title.clone();
+                revive = std::mem::take(&mut t.failed);
+                if revive {
+                    t.crashed = false;
+                }
+            });
+            // History: a visit at commit; the title is filled in once the page has one.
+            if done {
+                crate::shield::load_ended(wv.app_handle(), wv.label());
+                if !hidden {
+                    crate::history::title(wv.app_handle(), &url, &title);
+                }
+            } else {
+                if !hidden && !quiet {
+                    crate::history::visit(wv.app_handle(), &url);
+                }
+                // Clicks from before this page may no longer start a download.
+                crate::downloads::committed(wv.app_handle(), wv.label());
+                crate::shield::committed(wv.app_handle(), wv.label(), &url);
+            }
+            // A borrowed page that committed another host closes (the backstop behind the list).
+            if !done && commit_host.as_deref().is_some_and(|h| !Url::parse(&url).is_ok_and(|u| crate::borrow::same_host(&u, h))) {
+                close_foreign(wv.app_handle(), id, &url);
+                return;
+            }
+            if let Some((nav, freeze, was_frozen, job, store)) = froze {
+                crate::agent_tools::frozen(wv.app_handle(), wv.label(), &url, nav, freeze, was_frozen, job, store);
+            }
+            if revive {
+                let app = wv.app_handle().clone();
+                std::thread::spawn(move || sync_visibility(&app)); // shows the tab again
+            }
+        })
+        .on_document_title_changed(move |wv, title| {
+            #[cfg(feature = "selftest")]
+            if title.starts_with("IRONPROBE ") {
+                println!("{title}"); // --probe: the page report arrives as a title, longer than MAX_TITLE
+            }
+            let title = cap(&title, MAX_TITLE);
+            let mut url = String::new();
+            let hidden = is_hidden;
+            update(wv.app_handle(), wv.label(), |t| {
+                t.title = title.clone();
+                url = t.url.clone();
+            });
+            if !hidden {
+                crate::history::title(wv.app_handle(), &url, &title);
+            }
+        });
+    #[cfg(feature = "selftest")]
+    let b = crate::selftest::probe_init(b);
+    let content = content_size(app)?;
+    let agent = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent));
+    let (pos, size) = placed(framed(left(app), top(app), content.width, content.height, agent), hidden.is_some());
+    let win = app.get_window("main").ok_or("no main window")?;
+    // Mac: a configuration with the rule lists already attached, so the first load is covered.
+    #[cfg(target_os = "macos")]
+    let config = crate::shield::tab_config(app, &label(id), hidden)?;
+    #[cfg(target_os = "macos")]
+    let b = b.with_webview_configuration(config.for_builder());
+    // A hidden page is never focused: wry activates the app only for a visible, focused view.
+    let b = if hidden.is_some() { b.focused(false) } else { b };
+    // A store torn down while the config was made: no view. (One torn down after this look gets a
+    // view that loads nothing, on_navigation, and is closed by the teardown.) Not under the retire
+    // gate: this runs on a tool thread and `add_child` waits for the main thread, which may itself be
+    // waiting for the gate. The view alone loads nothing; its every load passes on_navigation.
+    if hidden.is_some_and(|(_, gen)| !crate::hidden::is_live(gen)) {
+        crate::shield::forget(app, &label(id));
+        return Err(STORE_GONE.into());
+    }
+    if let Err(e) = win.add_child(b, pos, size) {
+        crate::shield::forget(app, &label(id));
+        return Err(e.to_string());
+    }
+    crate::shield::tab_built(app, &label(id));
+    // A popover that is open stays above the new page.
+    crate::overlay::raise(app);
+    // A hidden page's view goes out of sight in the same step it was made (it never takes focus).
+    // If it cannot be hidden there is no page: the view is closed and the caller gets the error.
+    if hidden.is_some() {
+        let hid = app.get_webview(&label(id)).ok_or("no hidden view").and_then(|w| w.hide().map_err(|_| "could not hide the view"));
+        if let Err(e) = hid {
+            if let Some(w) = app.get_webview(&label(id)) {
+                let _ = w.close();
+            }
+            crate::shield::forget(app, &label(id));
+            return Err(e.into());
+        }
+    }
+    Ok(watch)
+}
+
+// --probe --no-init: leave out our own injected scripts (geolocation stub, shield scriptlets).
+fn no_init() -> bool {
+    #[cfg(feature = "selftest")]
+    return crate::selftest::probe_no_init();
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
+// A restored tab has no webview until the first time it is shown. Needs the operation lock.
+// A sleeping tab wakes the same way, but with its saved history: the view starts on about:blank (no
+// network), and when that has stopped loading the saved list goes to WebKit, which loads the saved page
+// once (spike 16). The saved bytes and the asleep mark stay until the view shows the saved address
+// loaded (`confirm_wake`). A failed wake closes the view and keeps the bytes for the next select.
+fn materialize(app: &AppHandle, id: u32) -> Result<(), String> {
+    let found = with(app, |i| i.tabs.iter().find(|t| t.id == id && t.lazy).map(|t| (t.target.clone(), t.slept.clone(), t.slept_url.clone(), t.zoom)));
+    let Some((target, saved, expect, zoom)) = found else { return Ok(()) };
+    let url = Url::parse(&target).map_err(|e| e.to_string())?;
+    check_target(app, &url)?;
+    let started = Instant::now();
+    let watch = build(app, id, if saved.is_some() { Url::parse("about:blank").map_err(|e| e.to_string())? } else { url }, None)?;
+    let wake = with(app, |i| {
+        i.tabs.iter_mut().find(|t| t.id == id).map_or(0, |t| {
+            t.lazy = false;
+            t.seen = started;
+            if saved.is_some() {
+                // Still asleep, with its bytes, until the wake is confirmed.
+                t.woke = true;
+                t.wake_gen += 1;
+            } else {
+                t.asleep = false;
+            }
+            t.wake_gen
+        })
+    });
+    if let (Some(list), Some(expect)) = (saved, expect.clone()) {
+        let w = webview(app, id)?;
+        if !restore_list(&w, list) {
+            return if wake_failed(app, id) { Ok(()) } else { Err("This tab could not wake. Select it again to try once more.".into()) };
+        }
+        if (zoom - 1.0).abs() > f64::EPSILON {
+            let _ = w.set_zoom(zoom);
+        }
+        confirm_wake(app, id, wake, expect);
+    } else if with(app, |i| i.tabs.iter().any(|t| t.id == id && t.asleep)) {
+        // Saved bytes with no address (never made like that): treat as a failed wake, not as success.
+        return if wake_failed(app, id) { Ok(()) } else { Err("This tab could not wake. Select it again to try once more.".into()) };
+    }
+    watch.run(app, id);
+    Ok(())
+}
+
+#[cfg(feature = "selftest")]
+pub static FORCE_WAKE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "selftest")]
+pub static WAKE_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn wake_timeout() -> Duration {
+    #[cfg(feature = "selftest")]
+    if WAKE_TIMEOUT_MS.load(Ordering::SeqCst) > 0 {
+        return Duration::from_millis(WAKE_TIMEOUT_MS.load(Ordering::SeqCst));
+    }
+    Duration::from_secs(20)
+}
+
+/// Give the blank view its saved list. False if it could not be done (no view, never stopped loading,
+/// or the hand-over failed): the caller then keeps the bytes.
+#[cfg(target_os = "macos")]
+fn restore_list(w: &Webview, list: Vec<u8>) -> bool {
+    // Selftest: 1 = the hand-over fails, 2 = it "works" but nothing is restored.
+    #[cfg(feature = "selftest")]
+    match FORCE_WAKE.load(Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    while loading(w) == Some(true) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if loading(w) != Some(false) {
+        return false;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if w.with_webview(move |pw| {
+        crate::mac::put_state(pw.inner(), &list);
+        let _ = tx.send(());
+    })
+    .is_err()
+    {
+        return false;
+    }
+    rx.recv_timeout(Duration::from_secs(2)).is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restore_list(_: &Webview, _: Vec<u8>) -> bool {
+    false
+}
+
+/// (loading, address) of the view right now.
+#[cfg(target_os = "macos")]
+fn view_state(w: &Webview) -> Option<(bool, Option<String>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.with_webview(move |pw| {
+        let _ = tx.send((crate::mac::is_loading(pw.inner()), crate::mac::current_url(pw.inner())));
+    })
+    .ok()?;
+    rx.recv_timeout(Duration::from_secs(2)).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn view_state(_: &Webview) -> Option<(bool, Option<String>)> {
+    None
+}
+
+/// A wake did not come back right (operation lock held). The first time: close the view, keep the tab
+/// asleep with its bytes, so the next select tries again; returns false. The second time in a row: give
+/// up on the saved list, keep the blank view and show the failed page (its Retry loads the address);
+/// returns true.
+fn wake_failed(app: &AppHandle, id: u32) -> bool {
+    let second = with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| {
+        t.wake_fails += 1;
+        t.wake_fails >= 2
+    }));
+    if second {
+        with(app, |i| {
+            i.tabs.iter_mut().find(|t| t.id == id).map(|t| {
+                (t.asleep, t.slept, t.slept_url, t.woke, t.wake_fails) = (false, None, None, false, 0);
+                t.failed = true;
+            })
+        });
+    } else {
+        if let Ok(w) = webview(app, id) {
+            let _ = w.close();
+        }
+        crate::shield::forget(app, &label(id));
+        with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.lazy, t.woke, t.loaded) = (true, false, false)));
+    }
+    push(app);
+    second
+}
+
+/// After the saved list was handed over: wait for the view to show the saved address, loaded. Then the
+/// wake is real (the bytes and the asleep mark go). A timeout or a different address is a failed wake.
+fn confirm_wake(app: &AppHandle, id: u32, wake: u32, expect: String) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let end = Instant::now() + wake_timeout();
+        let current = |app: &AppHandle| with(app, |i| i.tabs.iter().find(|t| t.id == id).is_some_and(|t| t.asleep && !t.lazy && t.wake_gen == wake));
+        let mut ok = false;
+        while Instant::now() < end && current(&app) {
+            std::thread::sleep(Duration::from_millis(50));
+            let loaded = with(&app, |i| i.tabs.iter().any(|t| t.id == id && t.loaded));
+            if let Some((false, Some(u))) = app.get_webview(&label(id)).and_then(|w| view_state(&w)) {
+                if loaded && u == expect {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        let _op = op_lock(&app);
+        if !current(&app) {
+            return;
+        }
+        if ok {
+            with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.asleep, t.slept, t.slept_url, t.wake_fails) = (false, None, None, 0)));
+            push(&app);
+        } else {
+            wake_failed(&app, id);
+        }
+    });
+}
+
+/// A page asked for a new window (target=_blank, window.open). Open a tab for it, but
+/// only after a real click or key press, for a web address, from the tab the user is
+/// looking at, and not too often. Runs on the main thread (where the current event is
+/// readable), so the tab is built on another thread.
+fn from_page(app: &AppHandle, opener: u32, url: Url) {
+    // A page in the agent group never opens a tab: an agent click must not become a popup.
+    let ok = !is_agent(app, opener) && gesture_now() && active(app) == Some(opener) && check_target(app, &url).is_ok() && {
+        let mut last = LAST_POPUP.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = last.is_none_or(|t| t.elapsed() >= POPUP_GAP);
+        if ok {
+            *last = Some(Instant::now());
+        }
+        ok
+    };
+    if !ok {
+        TAB_POPUPS_REFUSED.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _op = op_lock(&app);
+        if open_locked(&app, url, Some(opener), vec![]).is_ok() {
+            TAB_POPUPS_OPENED.fetch_add(1, Ordering::SeqCst);
+        } else {
+            TAB_POPUPS_REFUSED.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+}
+
+// Was the event being handled a real mouse click or key press in the last second?
+fn gesture_now() -> bool {
+    #[cfg(feature = "selftest")]
+    if GESTURE_FOR_TESTS.load(Ordering::SeqCst) {
+        return true;
+    }
+    // shortcut: no gesture check on Windows yet, so popups are refused there (2c).
+    #[cfg(target_os = "macos")]
+    return crate::mac::user_gesture_now();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Hide the tab if its load failed (the chrome shows the error page there), else show it.
+fn sync_visibility(app: &AppHandle) {
+    let _op = op_lock(app);
+    if let Some(id) = with(app, |i| i.active) {
+        let _ = show_only(app, id);
+    }
+}
+
+// WebKit says nothing when a load fails, so we watch each load we start. Every load gets
+// an id (`watches`); a newer load replaces an older watch. A load has failed when: its
+// request reached on_navigation, no page committed since it began, and the view has
+// stopped loading (or 60 s passed). Only commits ("Started") count, so the late "Finished"
+// of the previous load cannot cancel it.
+// shortcut: this is polling, not a native failure callback. Only loads we start (open,
+// navigate, reload) are watched, not link clicks inside a page, because on_navigation
+// cannot tell a frame from the top. A failure that finishes inside one 150 ms poll gap is
+// still caught (we look for "not loading", not for the flip). Upgrade: a native
+// didFailProvisionalNavigation hook, which needs a delegate wry does not expose.
+struct Watch {
+    watches: u32,
+    commits: u32,
+    requests: u32,
+}
+
+impl Watch {
+    fn start(app: &AppHandle, id: u32) -> Watch {
+        with(app, |i| {
+            let t = i.tabs.iter_mut().find(|t| t.id == id);
+            t.map_or(Watch { watches: 0, commits: 0, requests: 0 }, |t| {
+                t.watches += 1;
+                Watch { watches: t.watches, commits: t.commits, requests: t.requests }
+            })
+        })
+    }
+
+    fn run(self, app: &AppHandle, id: u32) {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let same = |t: &Tab| t.watches == self.watches && t.commits == self.commits;
+            let current = |app: &AppHandle| with(app, |i| i.tabs.iter().find(|t| t.id == id).is_some_and(same));
+            let (begin, mut idle) = (Instant::now(), 0);
+            std::thread::sleep(Duration::from_millis(250));
+            while idle < 2 && begin.elapsed() < Duration::from_secs(60) {
+                if !current(&app) {
+                    return;
+                }
+                let started = with(&app, |i| i.tabs.iter().find(|t| t.id == id).is_some_and(|t| t.requests > self.requests));
+                match app.get_webview(&label(id)).and_then(|w| loading(&w)) {
+                    // Not loading before the request reached us means the load has not begun yet.
+                    Some(false) if started => idle += 1,
+                    Some(false) => {}
+                    Some(true) => idle = 0,
+                    None => return,
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            // (this load failed, and the tab was not already showing a failure)
+            let (failed, fresh) = with(&app, |i| {
+                let t = i.tabs.iter_mut().find(|t| t.id == id && same(t) && t.requests > self.requests);
+                t.map_or((false, false), |t| (true, !std::mem::replace(&mut t.failed, true)))
+            });
+            if failed {
+                crate::shield::load_failed(&app, &label(id));
+            }
+            if fresh {
+                push(&app);
+                sync_visibility(&app);
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn loading(w: &Webview) -> Option<bool> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.with_webview(move |pw| {
+        let _ = tx.send(crate::mac::is_loading(pw.inner()));
+    })
+    .ok()?;
+    rx.recv_timeout(Duration::from_secs(2)).ok()
+}
+
+// shortcut: no failure detection on Windows yet, so no error page there (2c).
+#[cfg(not(target_os = "macos"))]
+fn loading(_: &Webview) -> Option<bool> {
+    None
+}
+
+/// Show one tab, hide the rest.
+pub fn switch(app: &AppHandle, id: u32) -> Result<(), String> {
+    let _op = op_lock(app);
+    show_only(app, id)
+}
+
+// Needs the operation lock held.
+fn show_only(app: &AppHandle, id: u32) -> Result<(), String> {
+    materialize(app, id)?;
+    // A home tab has no webview: every page webview is hidden and the chrome shows the home screen.
+    // A hidden page is never shown, whoever asks.
+    if with(app, |i| i.tabs.iter().any(|t| t.id == id && t.hidden)) {
+        return Err("no such tab".into());
+    }
+    if !with(app, |i| i.tabs.iter().find(|t| t.id == id).map(|t| t.home)).ok_or("no such tab")? {
+        webview(app, id)?;
+    }
+    let covered = with(app, |i| i.overlay >= OVERLAY_FULL);
+    for t in all(app) {
+        if let Some(w) = app.get_webview(&label(t.id)) {
+            let r = if t.id == id && !t.failed && !covered { w.show() } else { w.hide() };
+            r.map_err(|e| e.to_string())?;
+        }
+    }
+    with(app, |i| {
+        let now = Instant::now();
+        // Idle time counts from the moment a tab stops being the active one, and from now for the new one.
+        for t in i.tabs.iter_mut().filter(|t| Some(t.id) == i.active || t.id == id) {
+            t.seen = now;
+        }
+        i.active = Some(id);
+    });
+    push(app);
+    Ok(())
+}
+
+// What to save for a tab: a failed tab, or one that never committed, reopens on what we tried
+// to load. A committed address that hit the display cap may be cut, so use the target then too.
+fn saved_addr(t: &Tab) -> String {
+    if t.home {
+        crate::session::HOME.into()
+    } else if (t.failed && !t.crashed) || t.url.is_empty() || t.url.chars().count() >= MAX_URL {
+        t.target.clone()
+    } else {
+        t.url.clone()
+    }
+}
+
+/// The tabs as a session file holds them.
+pub fn session_snapshot(app: &AppHandle) -> crate::session::Session {
+    with(app, |i| crate::session::Session {
+        tabs: i.tabs.iter().filter(|t| !t.hidden).map(saved_addr).collect(),
+        active: i.active.and_then(|a| i.tabs.iter().filter(|t| !t.hidden).position(|t| t.id == a)).unwrap_or(0),
+        closed: i.closed.iter().map(|c| c.1.clone()).collect(),
+    })
+}
+
+/// Add a saved session's tabs as placeholders and show the active one (the only one that
+/// gets a webview). All saved tabs are restored: the tab cap counts live webviews only.
+/// `replace` is the tab opened at start: it is closed if it is still on its start
+/// address, so a restore does not leave a spare tab. It is all or nothing: if the active
+/// tab cannot be built, the added tabs are removed again and the old state is back.
+pub fn restore(app: &AppHandle, session: &crate::session::Session, replace: Option<(u32, String)>) -> Result<(), String> {
+    let _op = op_lock(app);
+    let old_closed = with(app, |i| i.closed.clone());
+    let ids: Vec<u32> = with(app, |i| {
+        session
+            .tabs
+            .iter()
+            .map(|u| {
+                i.next += 1;
+                i.tabs.push(if u == crate::session::HOME { Tab::home(i.next) } else { Tab { url: u.clone(), target: u.clone(), lazy: true, ..Tab::blank(i.next) } });
+                i.next
+            })
+            .collect()
+    });
+    let Some(&active_id) = ids.get(session.active.min(ids.len().saturating_sub(1))) else { return Ok(()) };
+    // Build the active tab before touching anything else. Undo everything if that fails.
+    let undo = |app: &AppHandle| {
+        for id in &ids {
+            if let Some(w) = app.get_webview(&label(*id)) {
+                let _ = w.close();
+                crate::shield::forget(app, &label(*id));
+            }
+        }
+        with(app, |i| {
+            i.tabs.retain(|t| !ids.contains(&t.id));
+            i.closed = old_closed.clone();
+        });
+        push(app);
+    };
+    if let Err(e) = materialize(app, active_id) {
+        undo(app);
+        return Err(e);
+    }
+    if let Err(e) = show_only(app, active_id) {
+        undo(app);
+        return Err(e);
+    }
+    // The restored tab is active now, so closing the start tab wakes no other placeholder.
+    if let Some((id, start)) = replace {
+        if with(app, |i| i.tabs.iter().any(|t| t.id == id && t.target == start)) {
+            if let Err(e) = close_locked(app, id) {
+                eprintln!("restore: could not close the start tab: {e}");
+            }
+        }
+    }
+    with(app, |i| i.closed = session.closed.iter().map(|u| (0, u.clone(), vec![])).collect());
+    Ok(())
+}
+
+/// Make room for a chrome list (`px` high) under the address bar, or hide the tabs for a
+/// full-page view (OVERLAY_FULL). 0 puts everything back. Tab webviews sit over the
+/// chrome, so without this a list in the chrome would be drawn under the page.
+/// `left` and `top` are the chrome's insets (sidebar width, toolbar + tab bar + slim bar).
+pub fn set_overlay(app: &AppHandle, px: u32, left: u32, top: u32) -> Result<(), String> {
+    let _op = op_lock(app);
+    with(app, |i| {
+        i.overlay = if px >= OVERLAY_FULL { OVERLAY_FULL } else { px.min(OVERLAY_MAX) };
+        i.left = left.min(MAX_LEFT);
+        // Never above the toolbar, whatever the chrome sends.
+        i.top = top.clamp(DEFAULT_TOP, MAX_TOP);
+    });
+    layout(app).map_err(|e| e.to_string())?;
+    match active(app) {
+        Some(id) => show_only(app, id),
+        None => Ok(()),
+    }
+}
+
+/// Close a tab. If it was active, the tab that slides into its place (same index,
+/// or the new last one) becomes active.
+pub fn close(app: &AppHandle, id: u32) -> Result<(), String> {
+    let _op = op_lock(app);
+    close_locked(app, id)
+}
+
+// Needs the operation lock held.
+fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
+    // Close the webview first: if that fails, the state still matches what is on screen.
+    // A restored tab that was never shown has no webview to close.
+    match with(app, |i| i.tabs.iter().find(|t| t.id == id).map(|t| t.lazy || t.home)) {
+        None => return Err("no such tab".into()),
+        Some(true) => {}
+        Some(false) => {
+            webview(app, id)?.close().map_err(|e| e.to_string())?;
+            crate::shield::forget(app, &label(id));
+        }
+    }
+    let (mut freed, mut was_hidden) = (None, false);
+    let next = with(app, |i| {
+        let idx = i.tabs.iter().position(|t| t.id == id)?;
+        let shown_before = i.tabs[..idx].iter().filter(|t| !t.hidden).count();
+        let gone = i.tabs.remove(idx);
+        // A hidden page leaves no trace: no closed stack, no Home entry. Its store is let go with the
+        // store's last page (release_store looks).
+        if gone.hidden {
+            was_hidden = true;
+            remember_gone(&mut i.gone, gone.id, gone.job);
+            freed = Some(gone.store);
+        }
+        // A failed tab, or one that never committed, reopens on what we tried to load. A
+        // committed address that hit the display cap may be cut, so use the target then too.
+        if !gone.home && !gone.hidden {
+            let url = saved_addr(&gone);
+            push_recent(&mut i.recent, Recent { id: gone.id, url: url.clone(), title: gone.title.clone(), from: gone.from.clone() });
+            push_closed(&mut i.closed, gone.id, url, gone.from.clone());
+        }
+        if i.active != Some(id) {
+            return None;
+        }
+        i.active = None;
+        // The tab that slides into its place, never a hidden page.
+        let shown: Vec<u32> = i.tabs.iter().filter(|t| !t.hidden).map(|t| t.id).collect();
+        shown.get(shown_before.min(shown.len().saturating_sub(1))).copied()
+    });
+    if let Some(gen) = freed {
+        release_store(app, gen);
+    }
+    match next {
+        Some(n) => show_only(app, n),
+        // The last tab closed: show the home screen, never a blank window.
+        // (Closing a hidden page changes nothing on screen, so it never opens Home.)
+        None if !was_hidden && with(app, |i| i.tabs.iter().all(|t| t.hidden)) => open_home_locked(app).map(|_| ()),
+        None => {
+            push(app);
+            Ok(())
+        }
+    }
+}
+
+// ---- Tab sleeping (Phase 7 item 4) ----
+// A background tab idle for a while loses its view (its WebContent memory goes back to the system) and
+// keeps its place in the strip, its title and address, and WebKit's saved back and forward list. It is not
+// closed: the closed stack and the Home list are not touched (that is `close_locked`). Switching to it
+// builds a view again (`materialize`). Spike 16 proved the saved list restores with one load.
+
+/// A real click or key press reached the active tab's page (mac.rs's event monitor, main thread).
+pub fn gestured(app: &AppHandle) {
+    with(app, |i| {
+        let active = i.active;
+        i.tabs.iter_mut().filter(|t| Some(t.id) == active).for_each(|t| t.touched = true);
+    });
+}
+
+/// Could this tab sleep, by what the tab list knows? Media and camera are asked later. Pure, so it has tests.
+fn may_sleep(t: &Tab, active: Option<u32>, now: Instant, idle: Duration, pressure: bool) -> bool {
+    let plain = !t.lazy && !t.asleep && !t.home && !t.hidden && !t.agent && !t.sealed && !t.frozen && !t.failed && !t.crashed && t.loaded && !t.url.is_empty();
+    plain && active != Some(t.id) && !t.touched && (pressure || now.saturating_duration_since(t.seen) >= idle)
+}
+
+/// Selftest: sleep rounds look only at tabs with this id or higher (0: all).
+#[cfg(feature = "selftest")]
+pub static SLEEP_MIN_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Selftest: runs after a tab said it is not busy and before the sleep takes the lock.
+#[cfg(feature = "selftest")]
+pub static SLEEP_GAP: Mutex<Option<Box<dyn Fn(u32) + Send>>> = Mutex::new(None);
+
+/// One sleeping round: every background tab that has been idle `idle` (or any, under memory `pressure`)
+/// and is not busy goes to sleep. Returns how many. Never call it on the main thread or under the
+/// operation lock: it waits for WebKit. For each tab, WebKit is asked if media plays, and in the answer
+/// (on the main thread) the last checks and the close run as ONE main-thread step (`sleep_step`): the
+/// tab rules, the capture state and downloads (whose start is also handled on the main thread, so none
+/// can slip in between) are looked at right before the view closes.
+pub fn sleep_round(app: &AppHandle, idle: Duration, pressure: bool) -> usize {
+    if crate::downloads::busy(app) {
+        return 0;
+    }
+    // Selftest: only tabs made by the sleep lines (earlier groups leave idle tabs behind).
+    #[cfg(feature = "selftest")]
+    let min_id = SLEEP_MIN_ID.load(Ordering::SeqCst);
+    #[cfg(not(feature = "selftest"))]
+    let min_id = 0;
+    let found: Vec<(u32, u32)> = with(app, |i| i.tabs.iter().filter(|t| t.id >= min_id && may_sleep(t, i.active, Instant::now(), idle, pressure)).map(|t| (t.id, t.commits)).collect());
+    let mut slept = 0;
+    for (id, gen) in found {
+        let Ok(w) = webview(app, id) else { continue };
+        #[cfg(feature = "selftest")]
+        if let Some(f) = SLEEP_GAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f(id);
+        }
+        if sleep_try(app, &w, id, gen, idle, pressure) {
+            slept += 1;
+        }
+    }
+    slept
+}
+
+#[cfg(target_os = "macos")]
+fn sleep_try(app: &AppHandle, w: &Webview, id: u32, gen: u32, idle: Duration, pressure: bool) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let (app2, w2) = (app.clone(), w.clone());
+    let sent = w.with_webview(move |pw| {
+        crate::mac::busy(pw.inner(), move |busy| {
+            if busy {
+                let _ = tx.send(false);
+                return;
+            }
+            let (app3, w3, tx3) = (app2.clone(), w2.clone(), tx.clone());
+            // (On the main thread this runs at once. If not, it still runs on the main thread.)
+            if w2.with_webview(move |pw| {
+                let _ = tx3.send(sleep_step(&app3, &w3, pw.inner(), id, gen, idle, pressure));
+            }).is_err() {
+                let _ = tx.send(false);
+            }
+        })
+    });
+    sent.is_ok() && rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sleep_try(_: &AppHandle, _: &Webview, _: u32, _: u32, _: Duration, _: bool) -> bool {
+    false
+}
+
+/// The last look and the close, in one step on the main thread. It never waits for the operation lock
+/// (the main thread must not): if another tab operation holds it, the tab is skipped this round.
+#[cfg(target_os = "macos")]
+fn sleep_step(app: &AppHandle, w: &Webview, ptr: *mut std::ffi::c_void, id: u32, gen: u32, idle: Duration, pressure: bool) -> bool {
+    let ops = &app.state::<Tabs>().inner().ops;
+    let _op = match ops.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(_) => return false,
+    };
+    let same = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.commits == gen && may_sleep(t, i.active, Instant::now(), idle, pressure)));
+    if !same || crate::downloads::busy(app) || !crate::mac::quiet(ptr) {
+        return false;
+    }
+    // No saved list or address, no sleep: a wake would lose the history.
+    let (Some(state), Some(url)) = (crate::mac::take_state(ptr), crate::mac::current_url(ptr)) else { return false };
+    if w.close().is_err() {
+        return false;
+    }
+    crate::shield::forget(app, &label(id));
+    with(app, |i| {
+        i.tabs.iter_mut().find(|t| t.id == id).map(|t| {
+            // The fallback if the list cannot be used: the committed address, as a saved session has it.
+            let addr = saved_addr(t);
+            t.target = addr;
+            (t.lazy, t.asleep, t.loaded, t.touched, t.slept, t.slept_url, t.wake_fails) = (true, true, false, false, Some(state), Some(url), 0);
+        })
+    });
+    push(app);
+    true
+}
+
+/// Open the most recently closed tab again, as a new active tab. Pop and open happen
+/// under one lock, and the entry goes back on the stack if the open fails.
+pub fn reopen(app: &AppHandle) -> Result<u32, String> {
+    let _op = op_lock(app);
+    let (id, url, from) = with(app, |i| i.closed.pop()).ok_or("no closed tabs")?;
+    let r = Url::parse(&url).map_err(|e| e.to_string()).and_then(|u| open_locked(app, u, None, from.clone()));
+    match &r {
+        // Id 0: an entry from a restored session, which has no Home row of its own.
+        Ok(_) => with(app, |i| i.recent.retain(|e| if id == 0 { e.url != url } else { e.id != id })),
+        Err(_) => with(app, |i| i.closed.push((id, url, from))),
+    }
+    r
+}
+
+/// Closed tabs for the home screen, newest first.
+pub fn recent(app: &AppHandle) -> Vec<Recent> {
+    with(app, |i| i.recent.clone())
+}
+
+/// Open one of the home screen's closed tabs again, as a new active tab. The address was
+/// a web address when it was saved, and `open_locked` checks it again.
+pub fn reopen_recent(app: &AppHandle, id: u32) -> Result<u32, String> {
+    let _op = op_lock(app);
+    let (url, from) = with(app, |i| i.recent.iter().find(|e| e.id == id).map(|e| (e.url.clone(), e.from.clone()))).ok_or("that tab is no longer in the list")?;
+    let opened = open_locked(app, Url::parse(&url).map_err(|e| e.to_string())?, None, from)?;
+    with(app, |i| {
+        i.recent.retain(|e| e.id != id);
+        i.closed.retain(|c| c.0 != id);
+    });
+    Ok(opened)
+}
+
+#[cfg(feature = "selftest")]
+pub fn clear_closed(app: &AppHandle) {
+    with(app, |i| i.closed.clear())
+}
+
+#[cfg(feature = "selftest")]
+pub fn closed_len(app: &AppHandle) -> usize {
+    with(app, |i| i.closed.len())
+}
+
+fn active(app: &AppHandle) -> Option<u32> {
+    with(app, |i| i.active)
+}
+
+/// The tab the user is looking at.
+pub fn active_id(app: &AppHandle) -> Option<u32> {
+    active(app)
+}
+
+/// Close the active tab. The active tab is read under the operation lock.
+pub fn close_active(app: &AppHandle) -> Result<(), String> {
+    let _op = op_lock(app);
+    close_locked(app, active(app).ok_or("no tab")?)
+}
+
+/// Run reload, back or forward on the active tab, read under the operation lock.
+pub fn on_active(app: &AppHandle, f: fn(&AppHandle, u32) -> Result<(), String>) -> Result<(), String> {
+    let _op = op_lock(app);
+    f(app, active(app).ok_or("no tab")?)
+}
+
+/// Make the next (1) or previous (-1) tab active, wrapping around.
+pub fn step(app: &AppHandle, delta: i32) -> Result<(), String> {
+    let _op = op_lock(app);
+    let s = snapshot(app);
+    let n = s.tabs.len() as i32;
+    let at = s.tabs.iter().position(|t| Some(t.id) == s.active).ok_or("no tabs")? as i32;
+    show_only(app, s.tabs[(at + delta).rem_euclid(n) as usize].id)
+}
+
+/// Make tab number `n` (0 is the first) active. `None` means the last tab.
+pub fn nth(app: &AppHandle, n: Option<usize>) -> Result<(), String> {
+    let _op = op_lock(app);
+    let s = snapshot(app);
+    let t = match n {
+        Some(n) => s.tabs.get(n),
+        None => s.tabs.last(),
+    };
+    show_only(app, t.ok_or("no such tab")?.id)
+}
+
+/// Navigate tab `id` (the chrome's address bar and Claude's `agent_navigate`).
+pub fn navigate(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
+    navigate_tab(app, id, url)
+}
+
+fn navigate_tab(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
+    check_target(app, &url)?;
+    if url.as_str().len() > MAX_URL {
+        return Err("address too long".into());
+    }
+    if with(app, |i| i.tabs.iter().any(|t| t.id == id && t.home)) {
+        return leave_home(app, id, url);
+    }
+    let w = webview(app, id)?;
+    update(app, &label(id), |t| t.target = url.as_str().to_string());
+    let watch = Watch::start(app, id);
+    w.navigate(url).map_err(|e| e.to_string())?;
+    watch.run(app, id);
+    Ok(())
+}
+
+// A home tab gets its page: it becomes a restored placeholder, and the usual wake-up builds
+// the webview. On an error it is a home tab again.
+fn leave_home(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
+    let _op = op_lock(app);
+    let woke = with(app, |i| {
+        i.tabs.iter_mut().find(|t| t.id == id && t.home).map(|t| *t = Tab { target: url.as_str().to_string(), lazy: true, ..Tab::blank(id) }).is_some()
+    });
+    if !woke {
+        return Err("that tab changed, try again".into());
+    }
+    let shown = active(app).unwrap_or(id);
+    if let Err(e) = materialize(app, id).and_then(|()| show_only(app, shown)) {
+        if let Some(w) = app.get_webview(&label(id)) {
+            let _ = w.close();
+            crate::shield::forget(app, &label(id));
+        }
+        with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| *t = Tab::home(id)));
+        push(app);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn back(app: &AppHandle, id: u32) -> Result<(), String> {
+    history(&webview(app, id)?, false)
+}
+
+pub fn forward(app: &AppHandle, id: u32) -> Result<(), String> {
+    history(&webview(app, id)?, true)
+}
+
+#[cfg(target_os = "macos")]
+fn history(w: &Webview, forward: bool) -> Result<(), String> {
+    w.with_webview(move |pw| crate::mac::history(pw.inner(), forward)).map_err(|e| e.to_string())
+}
+
+// shortcut: Windows still uses page JS for back/forward; 2c switches to WebView2's GoBack.
+#[cfg(not(target_os = "macos"))]
+fn history(w: &Webview, forward: bool) -> Result<(), String> {
+    w.eval(if forward { "history.forward()" } else { "history.back()" }).map_err(|e| e.to_string())
+}
+
+/// Reload the page. After a failed load (or before any page committed) there is nothing
+/// to reload, so this is Retry: load the address we last asked for again.
+/// Brave's zoom steps.
+const ZOOMS: [f64; 15] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+/// The next zoom step up (`dir` 1), down (-1), or back to 100% (0).
+fn next_zoom(now: f64, dir: i32) -> f64 {
+    match dir {
+        1 => ZOOMS.iter().copied().find(|&z| z > now + 0.001).unwrap_or(ZOOMS[ZOOMS.len() - 1]),
+        -1 => ZOOMS.iter().rev().copied().find(|&z| z < now - 0.001).unwrap_or(ZOOMS[0]),
+        _ => 1.0,
+    }
+}
+
+fn zoom(app: &AppHandle, id: u32, dir: i32) -> Result<(), String> {
+    let w = webview(app, id)?;
+    let z = next_zoom(with(app, |i| i.tabs.iter().find(|t| t.id == id).map_or(1.0, |t| t.zoom)), dir);
+    w.set_zoom(z).map_err(|e| e.to_string())?;
+    with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.zoom = z));
+    push(app);
+    Ok(())
+}
+
+pub fn zoom_in(app: &AppHandle, id: u32) -> Result<(), String> {
+    zoom(app, id, 1)
+}
+pub fn zoom_out(app: &AppHandle, id: u32) -> Result<(), String> {
+    zoom(app, id, -1)
+}
+pub fn zoom_reset(app: &AppHandle, id: u32) -> Result<(), String> {
+    zoom(app, id, 0)
+}
+
+/// The tab's WebContent process died (the hook in main.rs). Mark the tab failed so its page is
+/// hidden and the chrome shows "This page stopped". Runs on the main thread: no waiting here.
+pub fn crashed(app: &AppHandle, label: &str) {
+    let Some(id) = label.strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) else { return };
+    let seen = with(app, |i| {
+        i.tabs.iter_mut().find(|t| t.id == id && !t.hidden).map(|t| {
+            t.failed = true;
+            t.crashed = true;
+        })
+    });
+    if seen.is_some() {
+        push(app);
+        let app = app.clone();
+        std::thread::spawn(move || sync_visibility(&app)); // hides the dead view
+    }
+}
+
+/// The active tab's view, if it shows a page (not home, not a failed or placeholder tab).
+fn page_view(app: &AppHandle) -> Result<Webview, String> {
+    let id = active(app).ok_or("no page")?;
+    if !with(app, |i| i.tabs.iter().any(|t| t.id == id && !t.home && !t.lazy && !t.failed && !t.hidden)) {
+        return Err("no page".into());
+    }
+    webview(app, id)
+}
+
+/// Find `text` in the active page (WKWebView's own search: no page script). Ok(true) if found.
+/// Empty text clears the highlight. `backwards` searches up from the current match.
+#[cfg(target_os = "macos")]
+pub fn find(app: &AppHandle, text: &str, backwards: bool) -> Result<bool, String> {
+    let text = cap(text, MAX_FIND);
+    if !text.is_empty() {
+        *LAST_FIND.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
+    }
+    let w = page_view(app)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.with_webview(move |pw| crate::mac::find(pw.inner(), &text, backwards, move |found| {
+        let _ = tx.send(found);
+    })).map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "find timed out".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn find(_: &AppHandle, _: &str, _: bool) -> Result<bool, String> {
+    Err("Not available on Windows yet.".into())
+}
+
+const MAX_FIND: usize = 200;
+/// The last text searched, for Find Next and Find Previous.
+static LAST_FIND: Mutex<String> = Mutex::new(String::new());
+
+pub fn last_find() -> String {
+    LAST_FIND.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Close the find bar's search: clear the highlight and give the keyboard back to the page.
+pub fn find_close(app: &AppHandle) -> Result<(), String> {
+    let _ = find(app, "", false);
+    // The chrome held the keyboard (the bar's field): the page takes it back.
+    if let Some(id) = active(app) {
+        if let Ok(w) = webview(app, id) {
+            let _ = w.set_focus();
+        }
+    }
+    Ok(())
+}
+
+/// Print the active page: the system print sheet, which also saves as PDF.
+#[cfg(target_os = "macos")]
+pub fn print(app: &AppHandle) -> Result<(), String> {
+    let w = page_view(app)?;
+    w.with_webview(|pw| crate::mac::print(pw.inner())).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn print(_: &AppHandle) -> Result<(), String> {
+    Err("Not available on Windows yet.".into())
+}
+
+pub fn reload(app: &AppHandle, id: u32) -> Result<(), String> {
+    let w = webview(app, id)?;
+    let retry = with(app, |i| i.tabs.iter().find(|t| t.id == id).filter(|t| t.failed || t.url.is_empty()).map(|t| if t.crashed && !t.url.is_empty() { t.url.clone() } else { t.target.clone() }));
+    let watch = Watch::start(app, id);
+    match retry {
+        Some(target) => {
+            let url = Url::parse(&target).map_err(|e| e.to_string())?;
+            check_target(app, &url)?;
+            w.navigate(url)
+        }
+        None => w.reload(),
+    }
+    .map_err(|e| e.to_string())?;
+    watch.run(app, id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cap, push_closed, push_recent, tab_may_load, Recent, CLOSED_MAX, RECENT_MAX};
+    use tauri::Url;
+
+    #[test]
+    fn the_navigation_stop() {
+        use super::{guard_stops, GUARD};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let u = |s: &str| Url::parse(s).unwrap();
+        let on = Some(now + GUARD);
+        let mut none: Option<String> = None;
+        assert!(guard_stops(on, now, &mut none, &u("http://a.test/checkout/pay?x=1")), "a purchase path inside the 2 s");
+        assert!(guard_stops(on, now, &mut none, &u("http://a.test/t/1/reply")), "a send path");
+        assert!(guard_stops(on, now, &mut none, &u("http://a.test/%63heckout")), "an encoded path");
+        let mut other = Some("http://b.test/checkout/pay?x=1".to_string());
+        assert!(guard_stops(on, now, &mut other, &u("http://a.test/checkout/pay?x=1")), "another host is not the same place");
+        assert!(!guard_stops(on, now, &mut none, &u("http://a.test/items/7")), "a plain path goes");
+        assert!(!guard_stops(on, now + Duration::from_secs(3), &mut none, &u("http://a.test/checkout")), "after the 2 s");
+        assert!(!guard_stops(None, now, &mut none, &u("http://a.test/checkout")), "not armed");
+        // Continue: that one address passes once.
+        let mut pass = Some("http://a.test/checkout/pay?x=1".to_string());
+        assert!(guard_stops(on, now, &mut pass, &u("http://a.test/checkout/other")), "another address is still stopped");
+        assert!(!guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=2&t=9")), "the same place, another query");
+        assert!(pass.is_none() && guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=1")), "used once");
+    }
+
+    #[test]
+    fn only_an_idle_plain_background_tab_may_sleep() {
+        use super::{may_sleep, Tab};
+        use std::time::{Duration, Instant};
+        let idle = Duration::from_secs(1800);
+        let long_ago = Instant::now();
+        let now = long_ago + Duration::from_secs(1801);
+        let plain = || Tab { url: "https://example.com/".into(), loaded: true, ..Tab::blank(7) };
+        let mut t = plain();
+        t.seen = long_ago;
+        assert!(may_sleep(&t, Some(1), now, idle, false));
+        // Not idle long enough, unless the Mac is short of memory.
+        assert!(!may_sleep(&t, Some(1), long_ago + Duration::from_secs(1799), idle, false));
+        assert!(may_sleep(&t, Some(1), long_ago, idle, true));
+        // Each reason on its own, with and without memory pressure.
+        let reasons: [fn(&mut Tab); 11] = [
+            |t| t.agent = true,
+            |t| t.sealed = true,
+            |t| t.hidden = true,
+            |t| t.home = true,
+            |t| t.lazy = true,
+            |t| t.frozen = true,
+            |t| t.failed = true,
+            |t| t.crashed = true,
+            |t| t.loaded = false,
+            |t| t.url.clear(),
+            |t| t.touched = true,
+        ];
+        for (n, f) in reasons.iter().enumerate() {
+            let mut t = plain();
+            t.seen = long_ago;
+            f(&mut t);
+            assert!(!may_sleep(&t, Some(1), now, idle, false), "reason {n}");
+            assert!(!may_sleep(&t, Some(1), now, idle, true), "reason {n} under pressure");
+        }
+        // The active tab never sleeps.
+        assert!(!may_sleep(&t, Some(7), now, idle, true));
+    }
+
+    #[test]
+    fn commits_freeze_unless_approved_and_frozen_is_sticky() {
+        use super::commit_state;
+        let (a, b) = (Some("https://a.test:443"), Some("https://b.test:443"));
+        let own = |s: Option<&str>| s.map(str::to_string);
+        // The approved origin: fine, and a lasting approval stays.
+        assert_eq!(commit_state(false, a, false, a), (false, own(a)));
+        // A single-use approval is spent by its commit; the next commit, same origin, freezes.
+        assert_eq!(commit_state(false, a, true, a), (false, None));
+        assert_eq!(commit_state(false, None, true, a), (true, None));
+        // Another origin, or no web origin at all, freezes. A tab shared with nothing approved freezes.
+        assert_eq!(commit_state(false, a, false, b), (true, own(a)));
+        assert_eq!(commit_state(false, a, false, None), (true, own(a)));
+        assert_eq!(commit_state(false, None, false, a), (true, None));
+        // Sticky: a frozen tab stays frozen on a commit back to the allowed origin.
+        assert_eq!(commit_state(true, a, false, a), (true, own(a)));
+        assert_eq!(commit_state(true, a, true, a), (true, own(a)));
+    }
+
+    #[test]
+    fn a_share_during_start_is_frozen() {
+        use super::share_freezes;
+        assert!(share_freezes(true, true, false), "agent on");
+        assert!(share_freezes(true, false, true), "between freeze_shared and the start: still frozen");
+        assert!(!share_freezes(true, false, false), "agent off");
+        assert!(!share_freezes(false, true, true), "unsharing never freezes");
+    }
+
+    #[test]
+    fn an_answer_unfreezes_only_its_own_freeze() {
+        use super::freeze_current;
+        assert!(freeze_current(true, 7, 7));
+        assert!(!freeze_current(true, 8, 7), "a newer freeze has its own question");
+        assert!(!freeze_current(false, 7, 7), "not frozen: nothing to unfreeze");
+    }
+
+    #[test]
+    fn agent_tabs_sit_inside_their_frame() {
+        use super::{framed, AGENT_FRAME};
+        let (p, s) = framed(10.0, 80.0, 500.0, 300.0, false);
+        assert_eq!((p.x, p.y, s.width, s.height), (10.0, 80.0, 500.0, 300.0));
+        let (p, s) = framed(10.0, 80.0, 500.0, 300.0, true);
+        assert_eq!((p.x, p.y, s.width, s.height), (10.0 + AGENT_FRAME, 80.0 + AGENT_FRAME, 494.0, 294.0));
+        assert_eq!(framed(0.0, 0.0, 2.0, 2.0, true).1.width, 1.0, "never smaller than one pixel");
+    }
+
+    #[test]
+    fn zoom_steps() {
+        use super::next_zoom;
+        assert_eq!(next_zoom(1.0, 1), 1.1);
+        assert_eq!(next_zoom(1.0, -1), 0.9);
+        assert_eq!(next_zoom(3.0, 1), 3.0);
+        assert_eq!(next_zoom(0.25, -1), 0.25);
+        assert_eq!(next_zoom(1.75, 0), 1.0);
+    }
+
+    #[test]
+    fn tab_navigation_policy() {
+        let origins = [Url::parse("tauri://localhost").unwrap(), Url::parse("http://127.0.0.1:1420").unwrap()];
+        for ok in ["https://example.com/", "http://127.0.0.1:8080/x", "http://localhost:3000/", "about:blank", "about:srcdoc"] {
+            assert!(tab_may_load(&Url::parse(ok).unwrap(), &origins), "{ok}");
+        }
+        for bad in [
+            "data:text/html,hi",
+            "blob:https://example.com/0b1c",
+            "about:config",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "tauri://localhost/index.html",
+            "ipc://localhost/new_tab",
+            "ftp://example.com/",
+            "http://tauri.localhost/index.html",
+            "http://ipc.localhost/new_tab",
+            "https://asset.localhost/x",
+            "http://127.0.0.1:1420/index.html",
+        ] {
+            assert!(!tab_may_load(&Url::parse(bad).unwrap(), &origins), "{bad}");
+        }
+    }
+
+    #[test]
+    fn closed_stack_is_newest_last_and_capped() {
+        let mut s = vec![];
+        push_closed(&mut s, 1, String::new(), vec![]);
+        assert!(s.is_empty());
+        for n in 0..CLOSED_MAX + 5 {
+            push_closed(&mut s, n as u32 + 1, format!("https://e.com/{n}"), vec![n as u32]);
+        }
+        assert_eq!(s.len(), CLOSED_MAX);
+        assert_eq!(s.first().unwrap().1, "https://e.com/5");
+        assert_eq!(s.pop().unwrap(), (CLOSED_MAX as u32 + 5, format!("https://e.com/{}", CLOSED_MAX + 4), vec![CLOSED_MAX as u32 + 4]));
+    }
+
+    #[test]
+    fn recent_list_is_newest_first_one_per_address_and_capped_at_10() {
+        let mut l = vec![];
+        for n in 0..RECENT_MAX + 4 {
+            push_recent(&mut l, Recent { id: n as u32, url: format!("https://e.com/{n}"), title: format!("T{n}"), from: vec![] });
+        }
+        assert_eq!(l.len(), 10);
+        assert_eq!(l[0].url, "https://e.com/13");
+        assert_eq!(l[9].url, "https://e.com/4");
+        push_recent(&mut l, Recent { id: 99, url: "https://e.com/6".into(), title: "again".into(), from: vec![] });
+        assert_eq!((l.len(), l[0].id, l[0].title.as_str()), (10, 99, "again"), "the same address moves to the front");
+    }
+
+    #[test]
+    fn fill_spot_rules() {
+        use super::{spot_of, FillSpot, Inner, Tab, FILL_CLAUDE, FILL_NOT_HERE};
+        let page = |id: u32| Tab { url: format!("https://example.com/{id}"), commits: 1, loaded: true, ..Tab::blank(id) };
+        let mut i = Inner { tabs: vec![page(1), page(2)], active: Some(1), ..Default::default() };
+        let spot = spot_of(&i, 1, None).unwrap();
+        assert_eq!(spot, FillSpot { id: 1, url: "https://example.com/1".into(), commits: 1 });
+        assert_eq!(spot_of(&i, 2, None), Err(FILL_NOT_HERE), "not the active tab");
+        assert_eq!(spot_of(&i, 3, None), Err(FILL_NOT_HERE), "no such tab");
+        assert_eq!(spot_of(&i, 1, Some(1)), Err(FILL_CLAUDE), "a Claude answer runs on it");
+        for f in [|t: &mut Tab| t.agent = true, |t: &mut Tab| t.job = 4, |t: &mut Tab| t.hidden = true] {
+            let mut j = Inner { tabs: vec![page(1)], active: Some(1), ..Default::default() };
+            f(&mut j.tabs[0]);
+            assert_eq!(spot_of(&j, 1, None), Err(FILL_CLAUDE));
+        }
+        for f in [|t: &mut Tab| t.home = true, |t: &mut Tab| t.lazy = true, |t: &mut Tab| t.failed = true, |t: &mut Tab| t.url.clear()] {
+            let mut j = Inner { tabs: vec![page(1)], active: Some(1), ..Default::default() };
+            f(&mut j.tabs[0]);
+            assert_eq!(spot_of(&j, 1, None), Err(FILL_NOT_HERE));
+        }
+        // A sealed tab may get another fill (it is Ali's own tab); a commit makes it another spot.
+        i.tabs[0].sealed = true;
+        assert_eq!(spot_of(&i, 1, None).as_ref(), Ok(&spot));
+        i.tabs[0].commits = 2;
+        assert_ne!(spot_of(&i, 1, None).as_ref(), Ok(&spot));
+    }
+
+    #[test]
+    fn cap_counts_characters() {
+        assert_eq!(cap("abc", 2), "ab");
+        assert_eq!(cap("مرحبا", 2), "مر");
+        assert_eq!(cap(&"x".repeat(1000), 300).len(), 300);
+    }
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-watchdog-dismiss"
+description = "Enables the watchdog_dismiss command without any pre-configured scope."
+commands.allow = ["watchdog_dismiss"]
+
+[[permission]]
+identifier = "deny-watchdog-dismiss"
+description = "Denies the watchdog_dismiss command without any pre-configured scope."
+commands.deny = ["watchdog_dismiss"]

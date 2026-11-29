@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pw-status"
+description = "Enables the pw_status command without any pre-configured scope."
+commands.allow = ["pw_status"]
+
+[[permission]]
+identifier = "deny-pw-status"
+description = "Denies the pw_status command without any pre-configured scope."
+commands.deny = ["pw_status"]

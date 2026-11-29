@@ -1,0 +1,910 @@
+// Iron: start, window, chrome webview, command wiring.
+// Hide the console window on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod agent;
+mod agent_tools;
+mod bookmarks;
+mod borrow;
+#[cfg(target_os = "macos")]
+mod brave;
+mod bucket;
+mod claude;
+mod confirm;
+mod cosmetics;
+mod crumbs;
+// CRX and zip reading for Apple's extension (mac/crx.rs).
+mod crxzip;
+mod dark;
+mod db;
+mod downloads;
+mod filters;
+mod grants;
+mod hidden;
+mod history;
+mod home;
+mod ipc_guard;
+mod links;
+#[cfg(target_os = "macos")]
+mod mac;
+mod menu;
+mod nav;
+// The portable half of passwords (Phase 5 step 2): origin rule, code check, pipe messages.
+mod passwords;
+mod permissions;
+mod profiles;
+mod risk;
+mod rulelog;
+#[cfg(feature = "selftest")]
+mod selftest;
+// The selftest's stand-in for Google Chrome (mac/apw.rs's pipe), started under that name.
+#[cfg(all(feature = "selftest", target_os = "macos"))]
+mod fake_chrome;
+mod overlay;
+mod session;
+mod shield;
+mod sleep;
+mod suggest;
+mod sync;
+mod sync_app;
+mod tabs;
+// User scripts and user CSS (Phase 7 item 3).
+#[cfg(target_os = "macos")]
+mod userscripts;
+mod watchdog;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionResponse, WebviewBuilder};
+use tauri::window::WindowBuilder;
+use tauri::TitleBarStyle;
+use tauri::{LogicalPosition, LogicalSize, Manager, Webview, WebviewUrl, WindowEvent};
+
+/// Held by every process spawn in Iron (claude.rs, brave.rs, mac/cookies.rs, mac/apw.rs, and the
+/// selftest's sweep decoys). mac/apw.rs holds it from making its pipe until Chrome has started:
+/// macOS has no pipe2, so for a moment that pipe could leak into a child forked by another thread.
+static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    SPAWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// The counters below are read only by the selftest (cargo feature "selftest").
+/// Navigations the chrome webview refused.
+pub static CHROME_NAV_REFUSED: AtomicUsize = AtomicUsize::new(0);
+/// Set once the chrome UI has finished loading.
+pub static CHROME_LOADED: AtomicUsize = AtomicUsize::new(0);
+
+// Every command: guard first, then check its own arguments.
+// Commands are async so they run off the main thread (add_child waits for it).
+
+#[tauri::command]
+async fn list_tabs(webview: Webview) -> Result<tabs::Snapshot, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(tabs::snapshot(webview.app_handle()))
+}
+
+#[tauri::command]
+async fn new_tab(webview: Webview, url: Option<String>) -> Result<u32, String> {
+    ipc_guard::guard(&webview)?;
+    match url {
+        Some(s) => tabs::open(webview.app_handle(), nav::parse_input(&s)?),
+        None => tabs::open_home(webview.app_handle()),
+    }
+}
+
+#[tauri::command]
+async fn reopen_closed_tab(webview: Webview) -> Result<u32, String> {
+    ipc_guard::guard(&webview)?;
+    tabs::reopen(webview.app_handle())
+}
+
+/// Every chrome command that names a tab: the caller must be the chrome (ipc_guard), and the id must
+/// not be a hidden page, open or closed (tabs::chrome_tab).
+fn tab_guard(webview: &Webview, id: u32) -> Result<(), String> {
+    ipc_guard::guard(webview)?;
+    tabs::chrome_tab(webview.app_handle(), id)
+}
+
+/// The same for the two commands the popover webview also uses (the rule log's list and Allow).
+fn tab_guard_ui(webview: &Webview, id: u32) -> Result<(), String> {
+    ipc_guard::guard_ui(webview)?;
+    tabs::chrome_tab(webview.app_handle(), id)
+}
+
+#[tauri::command]
+async fn close_tab(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::close(webview.app_handle(), id)
+}
+
+#[tauri::command]
+async fn switch_tab(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::switch(webview.app_handle(), id)
+}
+
+#[tauri::command]
+async fn navigate(webview: Webview, id: u32, input: String) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::navigate(webview.app_handle(), id, nav::parse_input(&input)?)
+}
+
+#[tauri::command]
+async fn go_back(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::back(webview.app_handle(), id)
+}
+
+#[tauri::command]
+async fn go_forward(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::forward(webview.app_handle(), id)
+}
+
+#[tauri::command]
+async fn reload(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::reload(webview.app_handle(), id)
+}
+
+#[tauri::command]
+async fn reset_zoom(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::zoom_reset(webview.app_handle(), id)
+}
+
+// History, bookmarks and suggestions. Text limits are checked here, ids must be positive.
+
+fn check_id(id: i64) -> Result<(), String> {
+    if id > 0 {
+        Ok(())
+    } else {
+        Err("bad id".into())
+    }
+}
+
+fn check_query(query: &str) -> Result<(), String> {
+    if query.chars().count() > history::MAX_QUERY {
+        Err("search text too long".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn suggest(webview: Webview, query: String) -> Result<Vec<suggest::Suggestion>, String> {
+    ipc_guard::guard(&webview)?;
+    check_query(&query)?;
+    suggest::run(webview.app_handle(), &query)
+}
+
+#[tauri::command]
+async fn list_history(webview: Webview, query: Option<String>) -> Result<Vec<history::Entry>, String> {
+    ipc_guard::guard(&webview)?;
+    let query = query.unwrap_or_default();
+    check_query(&query)?;
+    webview.state::<db::Db>().run(|c| history::list(c, &query))
+}
+
+#[tauri::command]
+async fn delete_history(webview: Webview, id: i64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    check_id(id)?;
+    history::delete_entry(webview.app_handle(), id)
+}
+
+#[tauri::command]
+async fn clear_history(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    history::clear_all(webview.app_handle())
+}
+
+#[tauri::command]
+async fn add_bookmark(webview: Webview, url: String, title: String) -> Result<i64, String> {
+    ipc_guard::guard(&webview)?;
+    if url.len() > nav::MAX_INPUT || title.chars().count() > bookmarks::MAX_TITLE {
+        return Err("address or title too long".into());
+    }
+    let parsed = tauri::Url::parse(&url).map_err(|_| "not a web address".to_string())?;
+    tabs::check_target(webview.app_handle(), &parsed)?;
+    // Page titles may hold control or bidi characters: dropped here, so `valid` (the same check sync
+    // uses for incoming items) passes for any real page.
+    let title = bookmarks::clean_title(if title.trim().is_empty() { &url } else { &title });
+    bookmarks::valid(&url, &title)?;
+    let id = webview.state::<db::Db>().run(|c| bookmarks::add(c, &url, &title, db::now_ms()))?;
+    sync_app::changed(webview.app_handle());
+    Ok(id)
+}
+
+#[tauri::command]
+async fn remove_bookmark(webview: Webview, id: i64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    check_id(id)?;
+    webview.state::<db::Db>().run(|c| bookmarks::remove(c, id))?;
+    sync_app::changed(webview.app_handle());
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_bookmarks(webview: Webview) -> Result<Vec<bookmarks::Bookmark>, String> {
+    ipc_guard::guard(&webview)?;
+    webview.state::<db::Db>().run(bookmarks::list)
+}
+
+/// The pages visited most, for the home screen.
+#[tauri::command]
+async fn most_visited(webview: Webview) -> Result<Vec<history::Entry>, String> {
+    ipc_guard::guard(&webview)?;
+    webview.state::<db::Db>().run(|c| history::top(c, 8))
+}
+
+/// Tabs closed lately (up to 10, newest first), for the home screen.
+#[tauri::command]
+async fn list_recently_closed(webview: Webview) -> Result<Vec<tabs::Recent>, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(tabs::recent(webview.app_handle()))
+}
+
+/// Reopen one of them as a new active tab, by the id `list_recently_closed` gave.
+#[tauri::command]
+async fn reopen_recent(webview: Webview, id: u32) -> Result<u32, String> {
+    ipc_guard::guard(&webview)?;
+    tabs::reopen_recent(webview.app_handle(), id)
+}
+
+/// First name of the signed-in macOS user, for the greeting. None if it cannot be read.
+#[tauri::command]
+async fn user_first_name(webview: Webview) -> Result<Option<String>, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(home::user_first_name())
+}
+
+#[tauri::command]
+async fn get_home_background(webview: Webview) -> Result<home::Background, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(home::get(&webview.state::<db::DataDir>().0))
+}
+
+#[tauri::command]
+async fn set_home_background(webview: Webview, mode: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    home::set_mode(&webview.state::<db::DataDir>().0, &mode)
+}
+
+/// The user's own photo, sent as raw bytes. Rust checks the type and size, then saves it.
+#[tauri::command]
+async fn set_home_photo(webview: Webview, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("expected the image bytes".into()) };
+    home::save_photo(&webview.state::<db::DataDir>().0, bytes)
+}
+
+/// Why history and bookmarks cannot be saved (database failed to open), or nothing.
+#[tauri::command]
+async fn storage_status(webview: Webview) -> Result<Option<String>, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(webview.state::<db::Db>().failure())
+}
+
+/// How many tabs the "Restore tabs" bar offers (0: no bar).
+#[tauri::command]
+async fn session_offer(webview: Webview) -> Result<usize, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(session::offered(webview.app_handle()))
+}
+
+#[tauri::command]
+async fn restore_session(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    session::restore_offer(webview.app_handle())
+}
+
+#[tauri::command]
+async fn dismiss_session(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    session::dismiss_offer(webview.app_handle());
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_downloads(webview: Webview) -> Result<Vec<downloads::Download>, String> {
+    ipc_guard::guard_ui(&webview)?;
+    webview.state::<db::Db>().run(downloads::list)
+}
+
+/// Show a download in Finder, by its id in our own downloads table (never by a path).
+#[tauri::command]
+async fn show_download(webview: Webview, id: i64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    check_id(id)?;
+    downloads::reveal(webview.app_handle(), id)
+}
+
+/// A site's shield mode (off, light or full) for the shield button. Site names are checked
+/// in filters.rs; anything that is not a plain host name is refused.
+#[tauri::command]
+async fn get_site_mode(webview: Webview, host: String) -> Result<String, String> {
+    ipc_guard::guard(&webview)?;
+    shield::get_site_mode(webview.app_handle(), &host)
+}
+
+/// Save a site's mode. The lists are rebuilt in the background, then tabs on that site reload.
+#[tauri::command]
+async fn set_site_mode(webview: Webview, host: String, mode: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    shield::set_site_mode(webview.app_handle(), &host, &mode)
+}
+
+/// What Iron did on a tab's page, as logged by Rust (see rulelog.rs).
+#[tauri::command]
+async fn rule_log(webview: Webview, tab: u32) -> Result<Vec<rulelog::Entry>, String> {
+    tab_guard_ui(&webview, tab)?;
+    Ok(rulelog::list(tab))
+}
+
+/// "Allow on this site" for one log entry: switch the tab's top site to shield mode Off (the same
+/// state the shield menu shows, so it can be undone there). The site is Rust's own record of the
+/// tab's committed page, never anything the caller sends.
+#[tauri::command]
+async fn allow_rule(webview: Webview, tab: u32, entry: u64) -> Result<(), String> {
+    tab_guard_ui(&webview, tab)?;
+    if !rulelog::can_allow(tab, entry) {
+        return Err("that entry is gone".into());
+    }
+    let app = webview.app_handle();
+    let host = shield::top_host(app, &format!("tab-{tab}")).ok_or("that page has no site")?;
+    shield::set_site_mode(app, &host, "off")
+}
+
+/// The "Video stuck?" bar's button: reload the tab once with the shield off for that load. Rust
+/// checks there is a pending stall for this tab and its video (see watchdog.rs); the page cannot ask.
+#[tauri::command]
+async fn watchdog_reload(webview: Webview, tab: u32) -> Result<(), String> {
+    tab_guard(&webview, tab)?;
+    watchdog::reload(webview.app_handle(), tab)
+}
+
+/// The bar's dismiss: hide it for this video.
+#[tauri::command]
+async fn watchdog_dismiss(webview: Webview, tab: u32) -> Result<(), String> {
+    tab_guard(&webview, tab)?;
+    watchdog::dismiss(webview.app_handle(), tab)
+}
+
+/// Ask Claude about the page in tab `tab` (it must be the active tab). This call is the user's click
+/// in the sidebar: only here is the page text read. With `act` ("Let Claude act") Claude gets Iron's
+/// agent tools instead of the page text, and the tab is shared with it. The answer streams on
+/// `on_event` as text pieces, then one done or error (see claude.rs). Returns the job's id.
+#[tauri::command]
+async fn claude_ask(webview: Webview, tab: u32, question: String, act: bool, on_event: tauri::ipc::Channel<claude::Event>) -> Result<u64, String> {
+    tab_guard(&webview, tab)?;
+    let app = webview.app_handle().clone();
+    // ask() waits for the page text (or the share) and the spawn, so it runs on a blocking thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        claude::ask_job(&app, tab, &question, act, move |e| {
+            let _ = on_event.send(e);
+        })
+    })
+    .await
+    .map_err(|_| claude::FAILED.to_string())?
+}
+
+/// Is an answer running: which job, whether it is an agent job, and its tab (id, title, address,
+/// document). The chrome reads this to show a job it did not start (after a reload).
+#[tauri::command]
+async fn claude_status(webview: Webview) -> Result<claude::Status, String> {
+    ipc_guard::guard(&webview)?;
+    let st = claude::status(webview.app_handle());
+    #[cfg(feature = "selftest")]
+    claude::test::status_delay().await;
+    Ok(st)
+}
+
+/// Stop the running answer, if there is one. Its whole process group is killed. With `job` it stops
+/// only that job (the Stop button names the job it shows).
+#[tauri::command]
+async fn claude_cancel(webview: Webview, job: Option<u64>) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    match job {
+        Some(id) => claude::cancel_job(id),
+        None => claude::cancel(),
+    };
+    Ok(())
+}
+
+/// The agent switch ("Let Claude Control Iron"). It is off at every launch; off is the kill switch.
+#[tauri::command]
+async fn agent_set(webview: Webview, on: bool) -> Result<agent::Status, String> {
+    // Taken first: a Stop after this call came in wins over it.
+    let seen = agent::stops();
+    ipc_guard::guard(&webview)?;
+    agent::set(webview.app_handle(), on, seen)
+}
+
+#[tauri::command]
+async fn agent_status(webview: Webview) -> Result<agent::Status, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(agent::status())
+}
+
+/// "Stop Claude": shut every agent connection and remove the socket. Never blocks.
+#[tauri::command]
+async fn agent_stop(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    agent::kill(webview.app_handle());
+    Ok(())
+}
+
+/// The confirm bar's Deny. An allow is never a call: it is Ali's real mouse click on the button,
+/// which Rust takes from mac.rs's event monitor (see confirm.rs). Allow choices here are refused.
+#[tauri::command]
+async fn agent_answer(webview: Webview, id: u64, choice: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    confirm::answer(id, &choice)
+}
+
+/// Where the confirm bar's buttons are and where its origin row ends, in CSS pixels, each time it
+/// shows or moves, with the confirm id and emit number (`seq`) it shows and its own report number
+/// (`n`, so an older report arriving late is dropped). Rust keeps only each
+/// button's x and width; the row they sit on is Rust's own.
+#[tauri::command]
+async fn agent_bar(webview: Webview, id: u64, seq: u64, n: u64, buttons: Vec<confirm::Button>, origin: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    if buttons.len() > 4 {
+        return Err("Bad bar size.".into());
+    }
+    confirm::set_buttons(id, seq, n, &buttons, origin)
+}
+
+/// The agent activity log (memory only), oldest first.
+#[tauri::command]
+async fn agent_log(webview: Webview) -> Result<Vec<agent_tools::Entry>, String> {
+    ipc_guard::guard_ui(&webview)?;
+    Ok(agent_tools::entries())
+}
+
+/// The sign-ins lent to hidden pages, with time left (memory only, never a cookie). Chrome or popover.
+#[tauri::command]
+async fn agent_borrows(webview: Webview) -> Result<Vec<hidden::Lent>, String> {
+    ipc_guard::guard_ui(&webview)?;
+    Ok(hidden::borrows())
+}
+
+/// Ali's Revoke for lent sign-in `id`: its pages stop and close and its store is wiped before this
+/// returns. Chrome or popover.
+#[tauri::command]
+async fn agent_revoke(webview: Webview, id: u64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    hidden::revoke(webview.app_handle(), id)
+}
+
+/// Open the native menu for tab `id` ("Share with Claude") at (x, y) in the window.
+#[tauri::command]
+async fn tab_menu(webview: Webview, id: u32, x: f64, y: f64) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    menu::tab_popup(webview.app_handle(), id, x, y)
+}
+
+/// Open the native shield menu for the active tab's site at (x, y) in the window.
+#[tauri::command]
+async fn shield_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    menu::shield_popup(webview.app_handle(), x, y)
+}
+
+/// Room the chrome needs under the address bar, in pixels (see tabs::set_overlay).
+#[tauri::command]
+async fn set_overlay(webview: Webview, px: u32, left: u32, top: u32) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    tabs::set_overlay(webview.app_handle(), px, left, top)
+}
+
+/// Open the popover (overlay.rs) over the page. Chrome only: it says what to show and where, and gets
+/// back the number of this opening (a close notice for an older one is ignored).
+#[tauri::command]
+async fn overlay_show(webview: Webview, spec: overlay::Spec) -> Result<u64, String> {
+    ipc_guard::guard(&webview)?;
+    overlay::show(webview.app_handle(), spec)
+}
+
+/// Put the popover away. Chrome only.
+#[tauri::command]
+async fn overlay_hide(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    overlay::hide(webview.app_handle());
+    Ok(())
+}
+
+/// What the popover webview should show now (it asks once when it loads). Popover only.
+#[tauri::command]
+async fn overlay_state(webview: Webview) -> Result<Option<serde_json::Value>, String> {
+    ipc_guard::guard_overlay(&webview)?;
+    Ok(overlay::state())
+}
+
+/// The popover's height in pixels once it has laid out; Rust sizes the view to fit and shows it.
+#[tauri::command]
+async fn overlay_size(webview: Webview, h: f64) -> Result<(), String> {
+    ipc_guard::guard_overlay(&webview)?;
+    overlay::size(webview.app_handle(), h)
+}
+
+/// The popover closes itself (Escape, a button, a click outside it). `refocus`: the chrome should
+/// give the keyboard back to the popover's button. `gen` is the opening it was showing. Popover only.
+#[tauri::command]
+async fn overlay_close(webview: Webview, refocus: bool, gen: u64) -> Result<(), String> {
+    ipc_guard::guard_overlay(&webview)?;
+    overlay::close(webview.app_handle(), refocus, gen);
+    Ok(())
+}
+
+/// The pairing code bar's Connect: the 6 digits Ali typed. Rust checks them (exactly 6 ASCII
+/// digits, for the bar that is open and waiting) and overwrites its copy. Chrome or popover. Never logged.
+#[tauri::command]
+async fn pw_pair_code(webview: Webview, id: u64, mut code: String) -> Result<(), String> {
+    let r = ipc_guard::guard_ui(&webview).and_then(|()| confirm::pair_code(id, &code));
+    passwords::wipe_string(&mut code);
+    r
+}
+
+/// The pairing code bar's Cancel: the helper stops. Chrome or popover.
+#[tauri::command]
+async fn pw_pair_cancel(webview: Webview, id: u64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    confirm::pair_cancel(id)
+}
+
+/// The key button: Iron's native key menu for the active tab (its ASCII host, Fill Password, Lock
+/// Passwords). Opening it runs nothing on the page; only a click on Fill Password starts a fill.
+#[tauri::command]
+async fn pw_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    #[cfg(target_os = "macos")]
+    return menu::pw_popup(webview.app_handle(), x, y);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        Err("Not available on Windows yet.".into())
+    }
+}
+
+/// The picker's choice (several logins for the site): the index of the username Ali clicked.
+/// Chrome or popover. Rust holds the names; the caller only ever sends a number back.
+#[tauri::command]
+async fn pw_pick(webview: Webview, id: u64, index: u32) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    #[cfg(target_os = "macos")]
+    return mac::fill::pick_answer(id, Some(index as usize));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (id, index);
+        Err("Not available on Windows yet.".into())
+    }
+}
+
+/// The picker's Cancel. Chrome or popover.
+#[tauri::command]
+async fn pw_pick_cancel(webview: Webview, id: u64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    #[cfg(target_os = "macos")]
+    return mac::fill::pick_answer(id, None);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        Err("Not available on Windows yet.".into())
+    }
+}
+
+/// The save bar's Save (Phase 6 step 2): send that login to Apple's helper, which asks Ali with its
+/// own dialog or Touch ID. Chrome or popover. Rust holds the login; the caller only sends the bar's id.
+#[tauri::command]
+async fn pw_save(webview: Webview, id: u64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    #[cfg(target_os = "macos")]
+    return mac::save::answer(webview.app_handle(), id, true);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        Err("Not available on Windows yet.".into())
+    }
+}
+
+/// The save bar's Not now (or the bar dismissed): the login Iron held is wiped. Chrome or popover.
+#[tauri::command]
+async fn pw_save_no(webview: Webview, id: u64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    #[cfg(target_os = "macos")]
+    return mac::save::answer(webview.app_handle(), id, false);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        Err("Not available on Windows yet.".into())
+    }
+}
+
+/// Find text in the active page (the find bar). Chrome only. True if there is a match.
+#[tauri::command]
+async fn find(webview: Webview, text: String, backwards: bool) -> Result<bool, String> {
+    ipc_guard::guard(&webview)?;
+    tabs::find(webview.app_handle(), &text, backwards)
+}
+
+/// The find bar closed: clear the highlight and give the keyboard back to the page. Chrome only.
+#[tauri::command]
+async fn find_close(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    tabs::find_close(webview.app_handle())
+}
+
+/// Is a paired helper running (the key button's dot)? Chrome only.
+#[tauri::command]
+async fn pw_status(webview: Webview) -> Result<bool, String> {
+    ipc_guard::guard(&webview)?;
+    #[cfg(target_os = "macos")]
+    return Ok(mac::apw::is_paired());
+    #[cfg(not(target_os = "macos"))]
+    Ok(false)
+}
+
+/// "Lock passwords": stop the helper now (the key menu calls it from step 4). Chrome only.
+#[tauri::command]
+async fn pw_lock(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    // A stop can wait up to 2 s for Chrome to exit, so it runs on a thread of its own.
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(mac::apw::lock);
+    Ok(())
+}
+
+// The data root: the first profile's folder, which also holds profiles.json and profiles/ (profiles.rs).
+// The selftest build can point it elsewhere with --data-dir, and a plain --selftest uses a fresh temp
+// folder, so tests never touch real data.
+fn data_root(app: &tauri::AppHandle, selftest: bool) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    #[cfg(feature = "selftest")]
+    {
+        let mut args = std::env::args();
+        if let Some(path) = args.by_ref().skip_while(|a| a != "--data-dir").nth(1) {
+            return Ok(path.into());
+        }
+        if selftest {
+            return Ok(std::env::temp_dir().join(format!("iron-selftest-{}", std::process::id())));
+        }
+    }
+    let _ = selftest;
+    Ok(app.path().app_data_dir()?)
+}
+
+// The downloads folder, or None (downloads off). A selftest or probe run uses a folder inside
+// its data folder, so tests never write to the real ~/Downloads.
+fn downloads_dir(app: &tauri::AppHandle, data: &std::path::Path, hidden: bool) -> Option<std::path::PathBuf> {
+    #[cfg(feature = "selftest")]
+    if hidden {
+        let dir = data.join("downloads");
+        return db::make_private_dir(&dir).and_then(|()| dir.canonicalize()).map_err(|e| eprintln!("downloads: {e}")).ok();
+    }
+    let _ = (data, hidden);
+    downloads::resolve_dir(app).map_err(|e| eprintln!("downloads are off: {e}")).ok()
+}
+
+fn main() {
+    // A selftest build started under the name `claude` is the selftest's stand-in for Claude Code.
+    #[cfg(feature = "selftest")]
+    if selftest::fake_claude() {
+        return;
+    }
+    #[cfg(all(feature = "selftest", target_os = "macos"))]
+    if fake_chrome::run_if_named() {
+        return;
+    }
+    // The sync crash test's child: runs the engine on a data dir and aborts at one boundary.
+    #[cfg(all(feature = "selftest", target_os = "macos"))]
+    if let Some(code) = selftest::sync_group::crash_child() {
+        std::process::exit(code);
+    }
+    // Only builds with the "selftest" feature know this flag.
+    let selftest = cfg!(feature = "selftest") && std::env::args().any(|a| a == "--selftest");
+    // --crash-probe: a hidden run that prints its session state (see app/scripts/crash-restore-test.sh).
+    let probe = cfg!(feature = "selftest") && std::env::args().any(|a| a == "--crash-probe");
+    // --probe <url>: a hidden run that loads one page and prints a report (see selftest::url_probe).
+    let urlprobe = cfg!(feature = "selftest") && std::env::args().any(|a| a == "--probe");
+    // --shots <folder> --url <page>: a short visible, unfocused run that takes screenshots of the
+    // popovers over a page (see selftest::shots). Needs --data-dir. No network, like the hidden runs.
+    let shots = cfg!(feature = "selftest") && std::env::args().any(|a| a == "--shots");
+    let hidden = selftest || probe || urlprobe || shots;
+
+    #[allow(unused_mut)]
+    let mut app = tauri::Builder::default()
+        .manage(tabs::Tabs::default())
+        .invoke_handler(tauri::generate_handler![
+            list_tabs, new_tab, reopen_closed_tab, close_tab, switch_tab, navigate, go_back, go_forward, reload, reset_zoom,
+            suggest, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
+            storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
+            most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,
+            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close,
+            overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, sync_app::sync_check, sync_app::sync_check_apply
+        ])
+        .menu(menu::build)
+        // A tab's WebContent process died: the tab shows "This page stopped" with Reload.
+        .on_web_content_process_terminate(|w| tabs::crashed(w.app_handle(), w.label()))
+        .on_menu_event(menu::on_event)
+        .on_window_event(|w, e| {
+            if matches!(e, WindowEvent::Resized(_)) {
+                let _ = tabs::layout(w.app_handle());
+            }
+            // Iron became active: a sync run, if sync is on (one flag check if it is off).
+            if matches!(e, WindowEvent::Focused(true)) {
+                sync_app::active(w.app_handle());
+            }
+        })
+        .setup(move |app| {
+            let root = data_root(app.handle(), selftest || urlprobe)?;
+            db::make_private_dir(&root)?;
+            profiles::NO_RELAUNCH.store(hidden, Ordering::SeqCst);
+            // One Iron per data root, whatever the profile: the root lock comes before profiles.json is
+            // read, and stays for the life of the process (profiles.rs `lock_root`). Then the profile;
+            // `pick` checks its folder and opens the first profile, with a note, if it can't be used.
+            // Every per-profile thing below (open.sock, db, downloads, shield, dark, sleep, user scripts,
+            // the password helper, the session) keys off `dir`.
+            let root_lock = match profiles::lock_root(&root) {
+                Ok(l) => l,
+                Err(profiles::LockError::Busy) => {
+                    // A second Iron: pass its links (command line, or an "Opened" event) to the running
+                    // one and exit (links.rs). It makes no window, reads only profiles.json (to find the
+                    // running profile's socket) and writes nothing.
+                    eprintln!("Iron is already running");
+                    #[cfg(target_os = "macos")]
+                    app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
+                    links::become_secondary(&profiles::forward_dir(&root));
+                    links::secondary_run();
+                    return Ok(());
+                }
+                Err(profiles::LockError::Slow) => {
+                    // A switch's relaunch, and the Iron it replaces is still closing: say so, never forward.
+                    let text = "The Iron window that was closing for the profile switch did not quit within a minute. Quit it (or wait), then open Iron again.";
+                    eprintln!("profiles: {text}");
+                    #[cfg(target_os = "macos")]
+                    if !hidden {
+                        let _ = mac::cookies::alert(app.handle(), "Iron could not switch profiles", text, &[]);
+                    }
+                    std::process::exit(1);
+                }
+                Err(profiles::LockError::Other(e)) => return Err(format!("Iron's data folder can't be locked: {e}").into()),
+            };
+            app.manage(profiles::Locks(root_lock));
+            let picked = profiles::pick(&root);
+            profiles::commit(&picked);
+            // At once, so a second Iron started a moment later finds the socket (links.rs).
+            links::start(app.handle(), &picked.dir);
+            let dir = picked.dir.clone();
+            app.manage(db::Db::open_or_failed(&profiles::part_dir("db", &dir)));
+            let staging = downloads::staging_dir(&dir).map_err(|e| eprintln!("downloads: no staging folder: {e}")).ok();
+            app.manage(downloads::Downloads::new(downloads_dir(app.handle(), &dir, hidden), staging));
+            downloads::recover(app.handle());
+            // The agent switch is off at every launch, so a socket left by a crash goes.
+            agent::remove_stale(&dir);
+            // Job folders left by a crash go too (off the main thread: it reads a folder).
+            std::thread::spawn(claude::remove_stale);
+            // And Brave cookie copies left by an import that died.
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(brave::remove_stale);
+            app.manage(db::DataDir(dir.clone()));
+            #[cfg(feature = "selftest")]
+            if urlprobe {
+                selftest::probe_seed_lists(&dir);
+            }
+            // Before any tab exists, so the first page already has the dark script.
+            dark::start(app.handle(), &dir);
+            // Tab sleeping: off unless Ali turned it on (View > Sleep Background Tabs).
+            #[cfg(target_os = "macos")]
+            sleep::start(app.handle(), &dir);
+            // The user scripts and CSS folder (none installed: nothing is added to any tab).
+            #[cfg(target_os = "macos")]
+            userscripts::start(app.handle(), &dir);
+            rulelog::init(app.handle());
+            agent_tools::init(app.handle());
+            hidden::start(app.handle());
+            watchdog::init(app.handle());
+            // The password helper: sleep and screen lock stop it; a crash's leftover is swept.
+            #[cfg(target_os = "macos")]
+            mac::apw::init(app.handle());
+            // Lists, rule compile and scriptlets. Hidden test runs never use the network.
+            shield::start(app.handle(), &dir, !hidden);
+            app.manage(session::Store::new(dir));
+            // --selftest runs while Ali uses the Mac: hidden window, never focused.
+            let win = WindowBuilder::new(app, "main")
+                .title("Iron")
+                .inner_size(1280.0, 800.0)
+                .min_inner_size(640.0, 400.0)
+                .title_bar_style(TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .visible(!hidden || shots)
+                .focused(!hidden)
+                .build()?;
+            let origins = ipc_guard::app_origins(app.handle());
+            // The chrome may only ever show our own files. A remote page here would get IPC.
+            let chrome = WebviewBuilder::new(ipc_guard::CHROME, WebviewUrl::App("index.html".into()))
+                .on_navigation(move |url| {
+                    let ok = ipc_guard::is_app_origin(url, &origins);
+                    if !ok {
+                        CHROME_NAV_REFUSED.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ok
+                })
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .on_permission_request(|_, _| PermissionResponse::Deny)
+                .on_page_load(|_, p| {
+                    if matches!(p.event(), PageLoadEvent::Finished) {
+                        CHROME_LOADED.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            win.add_child(chrome, LogicalPosition::new(0.0, 0.0), LogicalSize::new(1280.0, 800.0))?;
+            tabs::layout(app.handle())?;
+            #[cfg(target_os = "macos")]
+            menu::sync_profiles(app.handle());
+            // A switch relaunches from the old Iron (`open -n`, profiles.rs `relaunch`): bring the window forward.
+            if picked.switched && !hidden {
+                let _ = win.set_focus();
+            }
+            let handle = app.handle().clone();
+            #[cfg(feature = "selftest")]
+            if selftest {
+                selftest::spawn(handle);
+                return Ok(());
+            }
+            #[cfg(feature = "selftest")]
+            if urlprobe {
+                std::thread::spawn(move || selftest::url_probe(handle));
+                return Ok(());
+            }
+            #[cfg(all(feature = "selftest", target_os = "macos"))]
+            if shots {
+                std::thread::spawn(move || selftest::shots(handle));
+                return Ok(());
+            }
+            #[cfg(feature = "selftest")]
+            if probe {
+                std::thread::spawn(move || selftest::probe(handle));
+                return Ok(());
+            }
+            // Off the main thread: tab operations wait for it (see tabs.rs).
+            std::thread::spawn(move || {
+                session::start(&handle, None);
+                #[cfg(target_os = "macos")]
+                menu::sync_sleep(&handle);
+                // Links that came in before this point (a cold launch from Mail) open now, after the restore.
+                links::ready(&handle);
+                profiles::after_start(&handle);
+                // Sync: nothing unless Ali turned it on (File > Sync).
+                sync_app::start(&handle);
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Iron");
+    // Prohibited: no Dock icon, no menu bar, and the app can never become active.
+    #[cfg(target_os = "macos")]
+    if hidden {
+        // --shots needs its window on screen: Accessory has no Dock icon and never takes the focus either.
+        app.set_activation_policy(if shots { tauri::ActivationPolicy::Accessory } else { tauri::ActivationPolicy::Prohibited });
+    }
+    app.run(|app, event| {
+        // Links from other apps (Mail, Slack): queued only, opened by a worker (links.rs).
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = event {
+            links::opened(app, urls);
+            return;
+        }
+        // A clean quit saves the tabs and removes running.flag (a crash leaves it behind).
+        if matches!(event, tauri::RunEvent::Exit) {
+            #[cfg(target_os = "macos")]
+            mac::apw::quit();
+            agent::stop();
+            claude::cancel();
+            history::drain(std::time::Duration::from_secs(2));
+            session::on_exit(app);
+            // A profile switch: everything is saved; start the next Iron, which waits for this process
+            // to exit (`--after-pid`, profiles.rs `on_exit`).
+            profiles::on_exit();
+        }
+    });
+}

@@ -1,0 +1,7 @@
+[package]
+name = "apw-native-spike"
+version = "0.0.1"
+edition = "2021"
+
+# No dependencies: the probe needs only std (process, pipes, threads).
+[dependencies]

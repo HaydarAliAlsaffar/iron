@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-check-apply"
+description = "Enables the sync_check_apply command without any pre-configured scope."
+commands.allow = ["sync_check_apply"]
+
+[[permission]]
+identifier = "deny-sync-check-apply"
+description = "Denies the sync_check_apply command without any pre-configured scope."
+commands.deny = ["sync_check_apply"]

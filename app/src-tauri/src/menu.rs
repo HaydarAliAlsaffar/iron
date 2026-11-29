@@ -1,0 +1,757 @@
+// The native menu bar. Menu shortcuts work while a tab has focus, which page-level JS
+// in the chrome cannot do. Every shortcut lives in one table (SHORTCUTS) that builds the
+// menu; the selftest checks that table against a second list written from STUDY.md.
+// On Windows CmdOrCtrl means Ctrl.
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use tauri::menu::{CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Url, Wry};
+
+use crate::ipc_guard::CHROME;
+
+/// (id, menu text, accelerator, enabled)
+pub type Shortcut = (&'static str, &'static str, &'static str, bool);
+
+pub const SHORTCUTS: &[Shortcut] = &[
+    ("new_tab", "New Tab", "CmdOrCtrl+T", true),
+    ("reopen_tab", "Reopen Closed Tab", "CmdOrCtrl+Shift+T", true),
+    ("close_tab", "Close Tab", "CmdOrCtrl+W", true),
+    ("focus_address", "Open Location", "CmdOrCtrl+L", true),
+    ("reload", "Reload", "CmdOrCtrl+R", true),
+    ("zoom_in", "Zoom In", "CmdOrCtrl+=", true),
+    ("zoom_out", "Zoom Out", "CmdOrCtrl+-", true),
+    ("zoom_reset", "Actual Size", "CmdOrCtrl+0", true),
+    ("back", "Back", "CmdOrCtrl+Left", true),
+    ("forward", "Forward", "CmdOrCtrl+Right", true),
+    ("next_tab", "Next Tab", "CmdOrCtrl+Shift+]", true),
+    ("prev_tab", "Previous Tab", "CmdOrCtrl+Shift+[", true),
+    ("next_tab_alt", "Next Tab", "CmdOrCtrl+Alt+Right", true),
+    ("prev_tab_alt", "Previous Tab", "CmdOrCtrl+Alt+Left", true),
+    ("next_tab_ctrl", "Next Tab", "Ctrl+PageDown", true),
+    ("prev_tab_ctrl", "Previous Tab", "Ctrl+PageUp", true),
+    ("tab_1", "Tab 1", "CmdOrCtrl+1", true),
+    ("tab_2", "Tab 2", "CmdOrCtrl+2", true),
+    ("tab_3", "Tab 3", "CmdOrCtrl+3", true),
+    ("tab_4", "Tab 4", "CmdOrCtrl+4", true),
+    ("tab_5", "Tab 5", "CmdOrCtrl+5", true),
+    ("tab_6", "Tab 6", "CmdOrCtrl+6", true),
+    ("tab_7", "Tab 7", "CmdOrCtrl+7", true),
+    ("tab_8", "Tab 8", "CmdOrCtrl+8", true),
+    ("tab_last", "Last Tab", "CmdOrCtrl+9", true),
+    // Inspect stays disabled until developer tools exist.
+    ("downloads", "Downloads", "CmdOrCtrl+Alt+L", true),
+    // Phase 7 item 2.
+    ("find", "Find\u{2026}", "CmdOrCtrl+F", true),
+    ("find_next", "Find Next", "CmdOrCtrl+G", true),
+    ("find_prev", "Find Previous", "CmdOrCtrl+Shift+G", true),
+    ("print", "Print\u{2026}", "CmdOrCtrl+P", true),
+    ("bookmark", "Bookmark This Page", "CmdOrCtrl+D", true),
+    ("history", "Show History", "CmdOrCtrl+Y", true),
+    ("sidebar", "Toggle Sidebar", "CmdOrCtrl+Shift+L", true),
+    ("inspect", "Inspect", "CmdOrCtrl+Alt+C", false),
+];
+
+const DARK_PAGES: &str = "dark_pages";
+/// View > Sleep Background Tabs (sleep.rs). Off by default.
+#[cfg(target_os = "macos")]
+pub const SLEEP_TABS: &str = "sleep_tabs";
+/// The Edit menu's password items.
+const PW_FILL: &str = "pw_fill";
+const PW_LOCK: &str = "pw_lock_all";
+/// The File menu's user script items (userscripts.rs).
+#[cfg(target_os = "macos")]
+const USER_RELOAD: &str = "user_reload";
+#[cfg(target_os = "macos")]
+const USER_FOLDER: &str = "user_folder";
+/// File > Profile (profiles.rs). The submenu is filled after the pick (`sync_profiles`).
+const PROFILE_MENU: &str = "profile_menu";
+pub const PROFILE_USE: &str = "profile_use:";
+pub const PROFILE_NEW: &str = "profile_new";
+pub const PROFILE_DELETE: &str = "profile_del:";
+/// File > Sync (sync_app.rs). Filled by `fill_sync` whenever the status changes.
+const SYNC_MENU: &str = "sync_menu";
+
+fn item(app: &AppHandle, id: &str) -> tauri::Result<MenuItem<Wry>> {
+    let (id, text, accel, enabled) = *SHORTCUTS.iter().find(|s| s.0 == id).expect("id is in SHORTCUTS");
+    MenuItem::with_id(app, id, text, enabled, Some(accel))
+}
+
+fn submenu(app: &AppHandle, title: &str, ids: &[&str]) -> tauri::Result<Submenu<Wry>> {
+    let items = ids.iter().map(|id| item(app, id)).collect::<tauri::Result<Vec<_>>>()?;
+    let refs: Vec<&dyn IsMenuItem<Wry>> = items.iter().map(|i| i as &dyn IsMenuItem<Wry>).collect();
+    Submenu::with_items(app, title, true, &refs)
+}
+
+pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    let sep = || PredefinedMenuItem::separator(app);
+    let app_menu = Submenu::with_items(
+        app,
+        "Iron",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, None)?,
+            &sep()?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &sep()?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+    // Cut, copy, paste and the rest go to whatever has focus: a tab or the address bar.
+    let edit = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &sep()?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+    // Passwords (Phase 5 step 4). No shortcut, and no page, chrome script or Claude event can press
+    // a native menu item. Other Mac apps can (App Shortcuts, Accessibility tools), so the menu is
+    // only where a fill starts: Touch ID is the real gate. Fill acts on the active tab.
+    #[cfg(target_os = "macos")]
+    {
+        edit.append(&sep()?)?;
+        edit.append(&MenuItem::with_id(app, PW_FILL, "Fill Password", true, None::<&str>)?)?;
+        edit.append(&MenuItem::with_id(app, PW_LOCK, "Lock Passwords", true, None::<&str>)?)?;
+    }
+    edit.append(&sep()?)?;
+    for id in ["find", "find_next", "find_prev"] {
+        edit.append(&item(app, id)?)?;
+    }
+    let view = submenu(app, "View", &["reload", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "inspect"])?;
+    // shortcut: Mac only, add WebView2 when Phase 2c starts
+    if cfg!(target_os = "macos") {
+        view.append(&sep()?)?;
+        view.append(&CheckMenuItem::with_id(app, DARK_PAGES, "Dark Pages", true, crate::dark::is_on(), None::<&str>)?)?;
+        view.append(&CheckMenuItem::with_id(app, SLEEP_TABS, "Sleep Background Tabs", true, crate::sleep::is_on(), None::<&str>)?)?;
+    }
+    // Off at every launch. "Stop Claude" is the kill switch.
+    let agent = Submenu::with_items(
+        app,
+        "Agent",
+        true,
+        &[
+            &CheckMenuItem::with_id(app, crate::agent::MENU_ON, "Let Claude Control Iron", true, crate::agent::is_on(), None::<&str>)?,
+            // Saved. No shortcut, so only Ali's click reaches it (no command or tool can).
+            &CheckMenuItem::with_id(app, crate::grants::ANYSITE_MENU, "Let Claude Visit Any Site", true, crate::grants::anysite(), None::<&str>)?,
+            &MenuItem::with_id(app, crate::agent::MENU_STOP, "Stop Claude", true, None::<&str>)?,
+        ],
+    )?;
+    let window = Submenu::with_items(app, "Window", true, &[&PredefinedMenuItem::minimize(app, None)?])?;
+    let file = submenu(app, "File", &["new_tab", "reopen_tab", "close_tab", "focus_address", "bookmark", "print"])?;
+    // Only Ali's own click reaches this item: no command or agent tool can start an import.
+    #[cfg(target_os = "macos")]
+    {
+        file.append(&sep()?)?;
+        file.append(&MenuItem::with_id(app, crate::brave::MENU_ID, "Import from Brave\u{2026}", true, None::<&str>)?)?;
+        // Only Ali's click reaches these two (no shortcut, no command, no agent tool).
+        file.append(&MenuItem::with_id(app, USER_RELOAD, "Reload User Scripts", true, None::<&str>)?)?;
+        file.append(&MenuItem::with_id(app, USER_FOLDER, "Open User Scripts Folder", true, None::<&str>)?)?;
+        // Only Ali's click reaches these (no shortcut, no command, no agent tool).
+        file.append(&sep()?)?;
+        file.append(&Submenu::with_id(app, PROFILE_MENU, "Profile", true)?)?;
+        file.append(&Submenu::with_id(app, SYNC_MENU, "Sync", true)?)?;
+    }
+    Menu::with_items(
+        app,
+        &[
+            &app_menu,
+            &file,
+            &edit,
+            &view,
+            &submenu(app, "History", &["back", "forward", "history"])?,
+            &submenu(
+                app,
+                "Tabs",
+                &[
+                    "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
+                    "tab_6", "tab_7", "tab_8", "tab_last",
+                ],
+            )?,
+            &agent,
+            &window,
+        ],
+    )
+}
+
+/// Put the Let Claude Visit Any Site check mark in step with the switch.
+pub fn sync_anysite(app: &AppHandle) {
+    if let Some(c) = check_item(app, crate::grants::ANYSITE_MENU) {
+        let _ = c.set_checked(crate::grants::anysite());
+    }
+}
+
+/// Put the Sleep Background Tabs check mark in step with the saved choice (read after the menu was built).
+#[cfg(target_os = "macos")]
+pub fn sync_sleep(app: &AppHandle) {
+    if let Some(c) = check_item(app, SLEEP_TABS) {
+        let _ = c.set_checked(crate::sleep::is_on());
+    }
+}
+
+/// Fill File > Profile from profiles.json: a check item per profile (the running one checked), New
+/// Profile, and Delete Profile with every profile but the first and the running one.
+#[cfg(target_os = "macos")]
+pub fn sync_profiles(app: &AppHandle) {
+    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(PROFILE_MENU)?.as_submenu().cloned())) else { return };
+    let fill = || -> tauri::Result<()> {
+        for old in sub.items()? {
+            sub.remove(&old)?;
+        }
+        let list = crate::profiles::menu_list();
+        for (id, name, on) in &list {
+            sub.append(&CheckMenuItem::with_id(app, format!("{PROFILE_USE}{id}"), name, true, *on, None::<&str>)?)?;
+        }
+        sub.append(&PredefinedMenuItem::separator(app)?)?;
+        sub.append(&MenuItem::with_id(app, PROFILE_NEW, "New Profile\u{2026}", true, None::<&str>)?)?;
+        let del: Vec<MenuItem<Wry>> = list
+            .iter()
+            .filter(|(id, _, on)| !on && id != crate::profiles::FIRST)
+            .map(|(id, name, _)| MenuItem::with_id(app, format!("{PROFILE_DELETE}{id}"), format!("{name}\u{2026}"), true, None::<&str>))
+            .collect::<tauri::Result<_>>()?;
+        let refs: Vec<&dyn IsMenuItem<Wry>> = del.iter().map(|i| i as &dyn IsMenuItem<Wry>).collect();
+        sub.append(&Submenu::with_items(app, "Delete Profile", !del.is_empty(), &refs)?)?;
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        eprintln!("menu: profiles: {e}");
+    }
+}
+
+/// Fill File > Sync: the status line, the state code (when on), then the actions.
+#[cfg(target_os = "macos")]
+pub fn fill_sync(app: &AppHandle, status: &str, code: Option<&str>, on: bool, checking: bool) {
+    use crate::sync_app::{MENU_CHECK, MENU_COMPACT, MENU_NOW, MENU_OFF, MENU_ON};
+    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(SYNC_MENU)?.as_submenu().cloned())) else { return };
+    let fill = || -> tauri::Result<()> {
+        for old in sub.items()? {
+            sub.remove(&old)?;
+        }
+        sub.append(&MenuItem::with_id(app, "sync_status", status, false, None::<&str>)?)?;
+        if let Some(c) = code {
+            sub.append(&MenuItem::with_id(app, "sync_code", format!("State code: {c}"), false, None::<&str>)?)?;
+        }
+        sub.append(&PredefinedMenuItem::separator(app)?)?;
+        sub.append(&MenuItem::with_id(app, MENU_NOW, "Sync Now", on && !checking, None::<&str>)?)?;
+        sub.append(&MenuItem::with_id(app, MENU_CHECK, "Sync Needs a Check\u{2026}", on && checking, None::<&str>)?)?;
+        sub.append(&MenuItem::with_id(app, MENU_COMPACT, "Compact Sync Folder\u{2026}", on && !checking, None::<&str>)?)?;
+        sub.append(&PredefinedMenuItem::separator(app)?)?;
+        if on {
+            sub.append(&MenuItem::with_id(app, MENU_OFF, "Turn Off Sync", true, None::<&str>)?)?;
+        } else {
+            sub.append(&MenuItem::with_id(app, MENU_ON, "Turn On Sync\u{2026}", true, None::<&str>)?)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        eprintln!("menu: sync: {e}");
+    }
+}
+
+/// The texts in File > Sync, in order (selftest).
+#[cfg(all(feature = "selftest", target_os = "macos"))]
+pub fn sync_items(app: &AppHandle) -> Vec<(String, bool)> {
+    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(SYNC_MENU)?.as_submenu().cloned())) else { return vec![] };
+    sub.items().unwrap_or_default().iter().filter_map(|k| k.as_menuitem().and_then(|m| Some((m.text().ok()?, m.is_enabled().ok()?)))).collect()
+}
+
+/// The names in File > Profile, in order (selftest).
+#[cfg(all(feature = "selftest", target_os = "macos"))]
+pub fn profile_items(app: &AppHandle) -> Vec<String> {
+    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(PROFILE_MENU)?.as_submenu().cloned())) else { return vec![] };
+    sub.items().unwrap_or_default().iter().filter_map(|k| k.as_check_menuitem().and_then(|c| Some(format!("{}{}", if c.is_checked().ok()? { "*" } else { "" }, c.text().ok()?)))).collect()
+}
+
+/// A check item by id inside one of the bar's menus. (tauri's `Menu::get` looks at the top level only.)
+pub fn check_item(app: &AppHandle, id: &str) -> Option<CheckMenuItem<Wry>> {
+    let items = app.menu()?.items().ok()?;
+    items.iter().find_map(|k| k.as_submenu()?.get(id)?.as_check_menuitem().cloned())
+}
+
+static QUEUE: OnceLock<SyncSender<String>> = OnceLock::new();
+/// Most menu actions waiting for the worker. Extra presses are dropped.
+const QUEUE_MAX: usize = 64;
+
+/// Menu clicks arrive on the main thread, and tab work waits for it. So clicks go to one
+/// worker thread through a bounded queue: actions run one at a time, in order, and a
+/// held-down key cannot pile up threads.
+pub fn on_event(app: &AppHandle, event: MenuEvent) {
+    let id = event.id().as_ref();
+    if direct(app, id) {
+        return;
+    }
+    // The kill switch runs right here, so a busy queue can never hold it up. It never blocks, and
+    // menu calls on the main thread run inline.
+    if id == crate::agent::MENU_STOP {
+        crate::agent::kill(app);
+        return;
+    }
+    // The agent toggle carries what the click asks for (the native item has already flipped itself)
+    // and the Stop count now, so a toggle still queued when a Stop comes can never restart the server.
+    let queued = if id == crate::agent::MENU_ON {
+        let want = check_item(app, crate::agent::MENU_ON).and_then(|c| c.is_checked().ok()).unwrap_or(false);
+        format!("{}:{}:{}", crate::agent::MENU_ON, u8::from(want), crate::agent::stops())
+    } else if id == crate::grants::ANYSITE_MENU {
+        // The same for Let Claude Visit Any Site: what the click asks for, read from the mark now.
+        let want = check_item(app, id).and_then(|c| c.is_checked().ok()).unwrap_or(false);
+        format!("{id}:{}", u8::from(want))
+    } else {
+        id.to_string()
+    };
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = sync_channel::<String>(QUEUE_MAX);
+        let app = app.clone();
+        std::thread::spawn(move || {
+            for id in rx {
+                if let Err(e) = run(&app, &id) {
+                    eprintln!("menu {id}: {e}");
+                }
+            }
+        });
+        tx
+    });
+    match tx.try_send(queued) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => crate::crumbs::note("menu", &format!("queue full, dropped {id}")),
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => crate::crumbs::note("menu", &format!("queue gone, dropped {id}")),
+    }
+}
+
+/// Menu items that run right here instead of through the queue, so a busy or stuck queue can never
+/// swallow them. True if `id` was one. (The selftest calls this with the real ids.)
+pub fn direct(app: &AppHandle, id: &str) -> bool {
+    // Import from Brave starts its own thread at once and never blocks the main thread.
+    #[cfg(target_os = "macos")]
+    if id == crate::brave::MENU_ID {
+        crate::crumbs::note("menu", "import from Brave clicked");
+        crate::brave::start(app);
+        return true;
+    }
+    // Reload reads a few small files: off the main thread. The folder item only opens Finder.
+    #[cfg(target_os = "macos")]
+    if id == USER_RELOAD || id == USER_FOLDER {
+        let (app, reload) = (app.clone(), id == USER_RELOAD);
+        std::thread::spawn(move || if reload { crate::userscripts::reload(&app) } else { crate::userscripts::open_folder() });
+        return true;
+    }
+    // Profile items show alerts that wait for Ali: a thread of their own.
+    #[cfg(target_os = "macos")]
+    if id.starts_with(PROFILE_USE) || id == PROFILE_NEW || id.starts_with(PROFILE_DELETE) {
+        let (app, id) = (app.clone(), id.to_string());
+        std::thread::spawn(move || crate::profiles::on_menu(&app, &id));
+        return true;
+    }
+    // File > Sync: alerts and an open panel that wait for Ali, so a thread of its own.
+    #[cfg(target_os = "macos")]
+    if matches!(id, crate::sync_app::MENU_ON | crate::sync_app::MENU_OFF | crate::sync_app::MENU_NOW | crate::sync_app::MENU_CHECK | crate::sync_app::MENU_COMPACT) {
+        let (app, id) = (app.clone(), id.to_string());
+        std::thread::spawn(move || crate::sync_app::on_menu(&app, &id));
+        return true;
+    }
+    let _ = (app, id);
+    false
+}
+
+/// The latest shield popup: (sequence number, tab id, host). Taken from the tab list in Rust
+/// when the menu opens, never sent by the chrome. Item ids carry the sequence number, so a
+/// click queued from an older popup never applies to a newer one.
+static SHIELD_POPUP: Mutex<Option<(u64, u32, String)>> = Mutex::new(None);
+static SHIELD_SEQ: AtomicU64 = AtomicU64::new(0);
+const SHIELD_MODES: [(&str, &str); 3] = [
+    ("off", "Off (no blocking)"),
+    ("light", "Light (ads and trackers)"),
+    ("full", "Full (plus hiding and scripts)"),
+];
+
+/// The mode in a "shield:<seq>:<mode>" id, if the id is well formed, is for popup `latest` and
+/// names a known mode.
+fn shield_choice(id: &str, latest: u64) -> Option<&str> {
+    let (seq, mode) = id.strip_prefix("shield:")?.split_once(':')?;
+    (seq.parse::<u64>().ok()? == latest && SHIELD_MODES.iter().any(|(m, _)| *m == mode)).then_some(mode)
+}
+
+/// The choice in a "dark:<seq>:on|off" id (what the click sets), under the same checks as `shield_choice`.
+fn dark_choice(id: &str, latest: u64) -> Option<bool> {
+    let (seq, to) = id.strip_prefix("dark:")?.split_once(':')?;
+    if seq.parse::<u64>().ok()? != latest {
+        return None;
+    }
+    match to {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// (wanted state, Stop count at the click) from the rest of an "agent_menu_on:<0|1>:<stops>" id.
+fn agent_choice(rest: &str) -> Option<(bool, u64)> {
+    let (want, seen) = rest.split_once(':')?;
+    let want = match want {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    Some((want, seen.parse().ok()?))
+}
+
+/// The latest tab popup: (sequence number, tab id). Like the shield popup: the item id carries the
+/// sequence number, so a click queued from an older popup never applies to a newer one.
+static TAB_POPUP: Mutex<Option<(u64, u32)>> = Mutex::new(None);
+static TAB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// (tab, share on or off) in a "share:<seq>:<tab>:<on|off>" id, if it is well formed and is for popup `latest`.
+fn share_choice(id: &str, latest: u64) -> Option<(u32, bool)> {
+    let mut p = id.strip_prefix("share:")?.split(':');
+    let (seq, tab, to) = (p.next()?, p.next()?, p.next()?);
+    if p.next().is_some() || seq.parse::<u64>().ok()? != latest {
+        return None;
+    }
+    let on = match to {
+        "on" => true,
+        "off" => false,
+        _ => return None,
+    };
+    Some((tab.parse().ok()?, on))
+}
+
+/// Pop up the menu of tab `id` at (x, y) logical px in the main window. One item: share the tab with
+/// Claude, or stop sharing it (the id says which, from the tab list in Rust, never from the chrome).
+pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("bad position".into());
+    }
+    let win = app.get_window("main").ok_or("no window")?;
+    let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
+    let tab = crate::tabs::snapshot(app).tabs.into_iter().find(|t| t.id == id).ok_or("no such tab")?;
+    let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let (to, text) = if tab.agent { ("off", "Stop Sharing with Claude") } else { ("on", "Share with Claude") };
+    let item = MenuItem::with_id(app, format!("share:{seq}:{id}:{to}"), text, !tab.home && !tab.lazy && !tab.sealed, None::<&str>).map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(app, &[&item]).map_err(|e| e.to_string())?;
+    *TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id));
+    menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
+}
+
+/// True for a "rulelog:<seq>" id from popup `latest`.
+fn log_choice(id: &str, latest: u64) -> bool {
+    id.strip_prefix("rulelog:").and_then(|n| n.parse::<u64>().ok()) == Some(latest)
+}
+
+/// The active tab and the http(s) host it shows right now.
+fn active_site(app: &AppHandle) -> Option<(u32, String)> {
+    let snap = crate::tabs::snapshot(app);
+    let t = snap.tabs.iter().find(|t| Some(t.id) == snap.active)?;
+    let u = Url::parse(&t.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    Some((t.id, u.host_str()?.to_ascii_lowercase()))
+}
+
+/// Pop up the shield menu at (x, y) logical px in the main window. It is a native menu, so it
+/// floats over the page. The choice comes back through `on_event` as "shield:<seq>:<mode>".
+pub fn shield_popup(app: &AppHandle, x: f64, y: f64) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("bad position".into());
+    }
+    let win = app.get_window("main").ok_or("no window")?;
+    let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
+    let (tab, host) = active_site(app).ok_or("no site to protect")?;
+    let seq = SHIELD_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let current = crate::shield::get_site_mode(app, &host)?;
+    let title = MenuItem::with_id(app, "shield:title", format!("Blocking on {host}"), false, None::<&str>).map_err(|e| e.to_string())?;
+    let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let items = SHIELD_MODES
+        .iter()
+        .map(|(m, text)| CheckMenuItem::with_id(app, format!("shield:{seq}:{m}"), text, true, *m == current, None::<&str>))
+        .collect::<tauri::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    let mut refs: Vec<&dyn IsMenuItem<Wry>> = vec![&title, &sep];
+    refs.extend(items.iter().map(|i| i as &dyn IsMenuItem<Wry>));
+    // The id says what a click does: it flips the current state. (Mac only until Phase 2c.)
+    let dark_on = !crate::dark::is_off(&host);
+    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let dark = CheckMenuItem::with_id(app, format!("dark:{seq}:{}", if dark_on { "off" } else { "on" }), "Dark Mode on This Site", true, dark_on, None::<&str>).map_err(|e| e.to_string())?;
+    if cfg!(target_os = "macos") {
+        refs.extend([&sep2 as &dyn IsMenuItem<Wry>, &dark]);
+    }
+    let sep3 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let log = MenuItem::with_id(app, format!("rulelog:{seq}"), "What Iron did on this page\u{2026}", true, None::<&str>).map_err(|e| e.to_string())?;
+    refs.extend([&sep3 as &dyn IsMenuItem<Wry>, &log]);
+    let menu = Menu::with_items(app, &refs).map_err(|e| e.to_string())?;
+    *SHIELD_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, tab, host));
+    menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
+}
+
+/// The latest key menu: (sequence number, tab id, origin it showed). Taken from the tab list in Rust
+/// when the menu opens, never sent by the chrome. A click from an older menu does nothing.
+#[cfg(target_os = "macos")]
+static PW_POPUP: Mutex<Option<(u64, u32, String)>> = Mutex::new(None);
+#[cfg(target_os = "macos")]
+static PW_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// "fill" or "lock" in a "pw:<seq>:<what>" id, if it is well formed and is for key menu `latest`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pw_choice(id: &str, latest: u64) -> Option<&str> {
+    let (seq, what) = id.strip_prefix("pw:")?.split_once(':')?;
+    (seq.parse::<u64>().ok()? == latest && matches!(what, "fill" | "lock")).then_some(what)
+}
+
+/// What the key menu is for: the active tab and its exact https origin, remembered as the latest
+/// key menu. Err (shown by the chrome) if the page gets no fill. (The selftest calls it too.)
+#[cfg(target_os = "macos")]
+pub fn pw_target(app: &AppHandle) -> Result<(u64, u32, String), String> {
+    let snap = crate::tabs::snapshot(app);
+    let t = snap.tabs.iter().find(|t| Some(t.id) == snap.active).ok_or(crate::tabs::FILL_NOT_HERE)?;
+    let origin = crate::passwords::origin(&t.url)?;
+    let seq = PW_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let got = (seq, t.id, origin.as_str().to_string());
+    *PW_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(got.clone());
+    Ok(got)
+}
+
+/// Pop up the key menu at (x, y) logical px in the main window: the destination in ASCII (punycode)
+/// form before anything is fetched, Fill Password, the product limit in plain words, and Lock
+/// Passwords. Native, so it floats over the page and only Ali can click it.
+#[cfg(target_os = "macos")]
+pub fn pw_popup(app: &AppHandle, x: f64, y: f64) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("bad position".into());
+    }
+    let win = app.get_window("main").ok_or("no window")?;
+    let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
+    let (seq, _, origin) = pw_target(app)?;
+    let host = origin.split_once("://").map_or("", |(_, h)| h);
+    let e = |r: tauri::Result<MenuItem<Wry>>| r.map_err(|e| e.to_string());
+    let title = e(MenuItem::with_id(app, "pw:title", format!("Passwords for {host}"), false, None::<&str>))?;
+    let fill = e(MenuItem::with_id(app, format!("pw:{seq}:fill"), "Fill Password", true, None::<&str>))?;
+    let limit = e(MenuItem::with_id(app, "pw:limit", "The site can read what Iron fills.", false, None::<&str>))?;
+    let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let lock = e(MenuItem::with_id(app, format!("pw:{seq}:lock"), "Lock Passwords", crate::mac::apw::is_paired(), None::<&str>))?;
+    let menu = Menu::with_items(app, &[&title, &fill, &limit, &sep, &lock]).map_err(|e| e.to_string())?;
+    menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
+}
+
+pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
+    use crate::tabs;
+    #[cfg(target_os = "macos")]
+    {
+        if id.starts_with("pw:") {
+            // Only the latest key menu, for the tab and origin it showed (fill.rs checks them again).
+            let latest = PW_POPUP.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some((seq, tab, origin)) = latest else { return Ok(()) };
+            match pw_choice(id, seq) {
+                Some("fill") => crate::mac::fill::start(app, Some(tab), Some(origin)),
+                Some(_) => drop(std::thread::spawn(crate::mac::apw::lock)),
+                None => {}
+            }
+            return Ok(());
+        }
+        if id == PW_FILL {
+            crate::mac::fill::start(app, None, None);
+            return Ok(());
+        }
+        if id == PW_LOCK {
+            // A stop can wait up to 2 s for Chrome to exit.
+            drop(std::thread::spawn(crate::mac::apw::lock));
+            return Ok(());
+        }
+    }
+    if let Some(rest) = id.strip_prefix(crate::agent::MENU_ON).and_then(|r| r.strip_prefix(':')) {
+        let Some((want, seen)) = agent_choice(rest) else { return Ok(()) };
+        return crate::agent::set(app, want, seen).map(|_| ());
+    }
+    if id.starts_with("share:") {
+        // Only the latest popup, and only for the tab it was opened on.
+        let latest = TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some((seq, popup_tab)) = latest else { return Ok(()) };
+        return match share_choice(id, seq) {
+            Some((tab, on)) if tab == popup_tab => {
+                let r = tabs::share(app, tab, on);
+                if r.is_ok() {
+                    crate::agent_tools::note(if on { "shared a tab" } else { "stopped sharing a tab" }, "", &format!("tab {tab}"));
+                }
+                r
+            }
+            _ => Ok(()),
+        };
+    }
+    if id.starts_with("shield:") || id.starts_with("dark:") || id.starts_with("rulelog:") {
+        // Apply only if this is the latest popup and the user still views the same tab and site.
+        let mut slot = SHIELD_POPUP.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((seq, tab, host)) = slot.clone() else { return Ok(()) };
+        let (mode, dark) = (shield_choice(id, seq), dark_choice(id, seq));
+        if log_choice(id, seq) && active_site(app) == Some((tab, host.clone())) {
+            *slot = None;
+            drop(slot);
+            return app.emit_to(CHROME, "show-rulelog", ()).map_err(|e| e.to_string());
+        }
+        if (mode.is_none() && dark.is_none()) || active_site(app) != Some((tab, host.clone())) {
+            return Ok(());
+        }
+        *slot = None;
+        drop(slot);
+        if let Some(on) = dark {
+            crate::dark::set_site(app, &host, on)?;
+            crate::shield::reload_site(app, &host);
+            return Ok(());
+        }
+        return crate::shield::set_site_mode(app, &host, mode.unwrap_or("full"));
+    }
+    if let Some(want) = id.strip_prefix(crate::grants::ANYSITE_MENU).and_then(|r| r.strip_prefix(':')) {
+        let on = match want {
+            "1" => true,
+            "0" => false,
+            _ => return Ok(()),
+        };
+        let r = crate::grants::set_anysite(app, on);
+        sync_anysite(app);
+        crate::agent_tools::note(if crate::grants::anysite() { "turned on Let Claude Visit Any Site" } else { "turned off Let Claude Visit Any Site" }, "", "");
+        return r;
+    }
+    match id {
+        DARK_PAGES => {
+            let r = crate::dark::set_enabled(app, !crate::dark::is_on());
+            // The native item flips itself on click: put it back in step with the real state.
+            if let Some(c) = check_item(app, DARK_PAGES) {
+                let _ = c.set_checked(crate::dark::is_on());
+            }
+            r
+        }
+        #[cfg(target_os = "macos")]
+        SLEEP_TABS => {
+            let r = crate::sleep::set(app, !crate::sleep::is_on());
+            // The native item flips itself on click: put it back in step with the real state.
+            sync_sleep(app);
+            r
+        }
+        "new_tab" => {
+            tabs::open_home(app)?;
+            focus_address(app)
+        }
+        "reopen_tab" => tabs::reopen(app).map(|_| ()),
+        "close_tab" => tabs::close_active(app),
+        "focus_address" => focus_address(app),
+        "downloads" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
+        // These four are only asks to the chrome, which owns the sidebar, the bookmark star and the find bar.
+        "bookmark" => app.emit_to(CHROME, "toggle-bookmark", ()).map_err(|e| e.to_string()),
+        "history" => app.emit_to(CHROME, "show-history", ()).map_err(|e| e.to_string()),
+        "sidebar" => app.emit_to(CHROME, "toggle-sidebar", ()).map_err(|e| e.to_string()),
+        "find" => show_find(app),
+        "find_next" | "find_prev" => {
+            let last = tabs::last_find();
+            if last.is_empty() {
+                return show_find(app);
+            }
+            let found = tabs::find(app, &last, id == "find_prev").unwrap_or(false);
+            app.emit_to(CHROME, "find-result", found).map_err(|e| e.to_string())
+        }
+        "print" => tabs::print(app),
+        "reload" => tabs::on_active(app, tabs::reload),
+        "zoom_in" => tabs::on_active(app, tabs::zoom_in),
+        "zoom_out" => tabs::on_active(app, tabs::zoom_out),
+        "zoom_reset" => tabs::on_active(app, tabs::zoom_reset),
+        "back" => tabs::on_active(app, tabs::back),
+        "forward" => tabs::on_active(app, tabs::forward),
+        "next_tab" | "next_tab_alt" | "next_tab_ctrl" => tabs::step(app, 1),
+        "prev_tab" | "prev_tab_alt" | "prev_tab_ctrl" => tabs::step(app, -1),
+        "tab_last" => tabs::nth(app, None),
+        _ => match id.strip_prefix("tab_").and_then(|n| n.parse::<usize>().ok()) {
+            Some(n) if (1..=8).contains(&n) => tabs::nth(app, Some(n - 1)),
+            _ => Ok(()), // disabled items (inspect)
+        },
+    }
+}
+
+// Give keyboard focus to the chrome, then tell its UI to show the find bar.
+fn show_find(app: &AppHandle) -> Result<(), String> {
+    if let Some(c) = app.get_webview(CHROME) {
+        c.set_focus().map_err(|e| e.to_string())?;
+    }
+    app.emit_to(CHROME, "show-find", ()).map_err(|e| e.to_string())
+}
+
+// Give keyboard focus to the chrome, then tell its UI to select the address bar.
+fn focus_address(app: &AppHandle) -> Result<(), String> {
+    if let Some(c) = app.get_webview(CHROME) {
+        c.set_focus().map_err(|e| e.to_string())?;
+    }
+    app.emit_to(CHROME, "focus-address", ()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{agent_choice, dark_choice, log_choice, pw_choice, share_choice, shield_choice, SHORTCUTS};
+
+    #[test]
+    fn pw_ids_are_checked() {
+        assert_eq!(pw_choice("pw:7:fill", 7), Some("fill"));
+        assert_eq!(pw_choice("pw:7:lock", 7), Some("lock"));
+        assert_eq!(pw_choice("pw:6:fill", 7), None); // stale menu
+        for bad in ["pw:7:fill:1", "pw:7", "pw:7:", "pw:x:fill", "pw::fill", "pw:title", "pw:limit", "pw:7:submit", "pw_fill", ""] {
+            assert_eq!(pw_choice(bad, 7), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn agent_ids_are_checked() {
+        assert_eq!(agent_choice("1:7"), Some((true, 7)));
+        assert_eq!(agent_choice("0:0"), Some((false, 0)));
+        for bad in ["", "1", "1:", "2:7", "1:x", "1:-1", ":7", "1:7:8"] {
+            assert_eq!(agent_choice(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn dark_ids_are_checked() {
+        assert_eq!(dark_choice("dark:7:on", 7), Some(true));
+        assert_eq!(dark_choice("dark:7:off", 7), Some(false));
+        assert_eq!(dark_choice("dark:6:on", 7), None); // stale popup
+        for bad in ["dark:7:maybe", "dark:7", "dark:x:on", "dark::on", "shield:7:on", "dark_pages", ""] {
+            assert_eq!(dark_choice(bad, 7), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn share_ids_are_checked() {
+        assert_eq!(share_choice("share:7:3:on", 7), Some((3, true)));
+        assert_eq!(share_choice("share:7:3:off", 7), Some((3, false)));
+        assert_eq!(share_choice("share:6:3:on", 7), None); // stale popup
+        for bad in ["share:7:3", "share:7:3:maybe", "share:7:x:on", "share:7::on", "share:7:3:on:1", "share:x:3:on", "share:7:-1:on", "shield:7:3:on", ""] {
+            assert_eq!(share_choice(bad, 7), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn log_ids_are_checked() {
+        assert!(log_choice("rulelog:7", 7));
+        for bad in ["rulelog:6", "rulelog:", "rulelog:x", "rulelog:7:on", "shield:7:full", ""] {
+            assert!(!log_choice(bad, 7), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shield_ids_are_checked() {
+        assert_eq!(shield_choice("shield:7:light", 7), Some("light"));
+        assert_eq!(shield_choice("shield:6:light", 7), None); // stale popup
+        assert_eq!(shield_choice("shield:7:nuke", 7), None); // unknown mode
+        for bad in ["shield:light", "shield:x:off", "shield:7", "shield:7:", "shield:title", "off", ""] {
+            assert_eq!(shield_choice(bad, 7), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ids_and_accelerators_are_unique() {
+        for (i, a) in SHORTCUTS.iter().enumerate() {
+            for b in &SHORTCUTS[i + 1..] {
+                assert!(a.0 != b.0 && a.2 != b.2, "{a:?} {b:?}");
+            }
+        }
+    }
+}

@@ -1,0 +1,949 @@
+// Downloads: a safe file name, a private staging folder, quarantine, then a no-clobber move
+// into the downloads folder, and the rows in the downloads table.
+//
+// Every name and URL here comes from a hostile page or server. WebKit writes only into
+// `staging` (0700, inside the app data folder). A file reaches the downloads folder only
+// after it carries com.apple.quarantine, and it never replaces anything there.
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, Runtime, Url};
+
+use crate::ipc_guard::{self, CHROME};
+
+/// Longest cleaned name in bytes (before a " (2)" number is added).
+const MAX_NAME: usize = 200;
+/// Longest extension kept when a long name is cut.
+const MAX_EXT: usize = 16;
+/// " (2)" up to this number, then the download is refused.
+const MAX_NUMBER: u32 = 999;
+/// Running downloads plus files left in staging. Stops a page from filling the disk with files.
+/// shortcut: no byte cap, because wry sends no progress events (one huge response can still
+/// fill the disk); upgrade with a WKDownload progress observer.
+const MAX_FILES: usize = 100;
+/// A real click or key press allows one download in the tab that was active at that moment,
+/// if it starts within this time (the server may take a while to answer).
+const GESTURE_WINDOW: Duration = Duration::from_secs(30);
+/// Tabs with an unused click remembered at most (one click per tab).
+const MAX_CREDITS: usize = 32;
+/// Ghosts kept at most (see `Ledger`). Only ghosts of addresses that are not running are dropped.
+const MAX_GHOSTS: u32 = 100;
+/// Rows the downloads view shows.
+const MAX_LIST: i64 = 500;
+
+/// WebKit refuses to write a destination that already exists (checked by the selftest), so
+/// the reserved staging file is removed again just before WebKit gets the path. Staging is
+/// private to us, and the name stays held in `running` until the download ends.
+const KEEP_PLACEHOLDER: bool = false;
+/// The selftest flips this once to see what WebKit does with a pre-created file.
+#[cfg(feature = "selftest")]
+pub static KEEP_PLACEHOLDER_FOR_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// show_download calls that would have opened Finder (the selftest never opens it).
+#[cfg(feature = "selftest")]
+pub static REVEALED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Finished downloads that WebKit had already quarantined (selftest info).
+#[cfg(feature = "selftest")]
+pub static WEBKIT_QUARANTINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Downloads refused for having no unused click or key press, and for a URL that is already
+/// downloading (selftest counters).
+pub static REFUSED_NO_GESTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Downloads refused because the tab is in the agent group (selftest counter).
+pub static REFUSED_AGENT_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static REFUSED_SAME_URL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// From the macOS SDK headers (sys/fcntl.h, sys/errno.h); Linux uses the same EXDEV. No libc
+// crate here. create_new already fails on any existing path, symlinks included; O_NOFOLLOW
+// is a second lock on the last path part.
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(unix)]
+const EXDEV: i32 = 18;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Running {
+    url: String,
+    id: i64,
+    /// Where WebKit writes, in staging.
+    staged: PathBuf,
+    /// The cleaned name it gets in the downloads folder.
+    name: String,
+}
+
+struct Credit {
+    event: u64,
+    tab: u32,
+    at: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    SameUrl,
+    Background,
+    NoGesture,
+}
+
+/// Who may start a download, and which download a "finished" report belongs to. Plain data,
+/// no app handle, so it has unit tests.
+///
+/// wry reports the end of a download by URL only, and also reports every refused download
+/// as a failed download of its URL. So: one URL downloads once at a time, and every refusal
+/// adds a "ghost" for its URL. A failure report first uses up a ghost of its URL. A ghost
+/// never succeeds, so a success always belongs to the running download, and two failures
+/// (ghost and real) leave the real one failed in either order.
+#[derive(Default)]
+pub struct Ledger {
+    running: Vec<Running>,
+    ghosts: std::collections::HashMap<String, u32>,
+    credits: Vec<Credit>,
+}
+
+impl Ledger {
+    /// A real click or key press in a page, while `tab` was the active tab. A tab holds at
+    /// most one unused click: the newest replaces an older one.
+    pub fn gesture(&mut self, event: u64, tab: u32, at: Instant) {
+        if self.credits.iter().any(|c| c.event == event) {
+            return;
+        }
+        self.credits.retain(|c| c.tab != tab && at.saturating_duration_since(c.at) < GESTURE_WINDOW);
+        if self.credits.len() >= MAX_CREDITS {
+            self.credits.remove(0);
+        }
+        self.credits.push(Credit { event, tab, at });
+    }
+
+    /// A page committed in `tab`: clicks from before it are not good for a download any more.
+    /// Redirects and attachment responses do not commit, so a real download link still works.
+    pub fn committed(&mut self, tab: u32) {
+        self.credits.retain(|c| c.tab != tab);
+    }
+
+    /// May `tab` start a download of `url` now? Uses up one click or key press for that tab.
+    /// `any_gesture` is the selftest's stand-in for a real click (never set in a normal build).
+    pub fn admit(&mut self, url: &str, tab: u32, active: Option<u32>, now: Instant, any_gesture: bool) -> Result<(), Refusal> {
+        if self.running.iter().any(|r| r.url == url) {
+            return Err(Refusal::SameUrl);
+        }
+        if active != Some(tab) {
+            return Err(Refusal::Background);
+        }
+        if any_gesture {
+            return Ok(());
+        }
+        let at = self.credits.iter().position(|c| c.tab == tab && now.saturating_duration_since(c.at) < GESTURE_WINDOW);
+        let at = at.ok_or(Refusal::NoGesture)?;
+        self.credits.remove(at);
+        Ok(())
+    }
+
+    /// A download of `url` was refused, for any reason: its failure report will come.
+    pub fn refused(&mut self, url: &str) {
+        *self.ghosts.entry(url.to_string()).or_default() += 1;
+        while self.ghosts.values().sum::<u32>() > MAX_GHOSTS {
+            let spare = self.ghosts.keys().find(|u| !self.running.iter().any(|r| &r.url == *u)).cloned();
+            match spare {
+                Some(u) => self.ghosts.remove(&u),
+                None => break,
+            };
+        }
+    }
+
+    pub fn begin(&mut self, r: Running) {
+        self.running.push(r);
+    }
+
+    /// A finished report for `url`. Returns the running download it ends, if any.
+    pub fn finish(&mut self, url: &str, success: bool) -> Option<Running> {
+        if !success {
+            if let Some(n) = self.ghosts.get_mut(url) {
+                *n -= 1;
+                if *n == 0 {
+                    self.ghosts.remove(url);
+                }
+                return None;
+            }
+        }
+        let at = self.running.iter().position(|r| r.url == url)?;
+        Some(self.running.remove(at))
+    }
+
+    fn holds(&self, staged: &Path) -> bool {
+        self.running.iter().any(|r| r.staged == staged)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn ghost_total(&self) -> u32 {
+        self.ghosts.values().sum()
+    }
+}
+
+/// App state: the downloads folder and the private staging folder (if either is missing,
+/// downloads are off), and the running downloads.
+pub struct Downloads {
+    dirs: Option<(PathBuf, PathBuf)>,
+    inner: Mutex<Ledger>,
+}
+
+impl Downloads {
+    pub fn new(dir: Option<PathBuf>, staging: Option<PathBuf>) -> Self {
+        Self { dirs: dir.zip(staging), inner: Mutex::default() }
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn dir(&self) -> Option<&Path> {
+        self.dirs.as_ref().map(|d| d.0.as_path())
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn staging(&self) -> Option<&Path> {
+        self.dirs.as_ref().map(|d| d.1.as_path())
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn ghost_total(&self) -> u32 {
+        self.ledger().ghost_total()
+    }
+
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Is a download running? A sleeping tab would cancel it, so no tab sleeps meanwhile.
+pub fn busy<R: Runtime>(app: &AppHandle<R>) -> bool {
+    !app.state::<Downloads>().ledger().running.is_empty()
+}
+
+fn tab_id(label: &str) -> Option<u32> {
+    label.strip_prefix("tab-")?.parse().ok()
+}
+
+/// A real click or key press (from mac.rs's event monitor, on the main thread). It counts for
+/// the tab that is active at this moment.
+pub fn record_gesture(app: &AppHandle, event: u64) {
+    // Also: the page may hold typing now, so it does not sleep (tabs.rs `gestured`).
+    crate::tabs::gestured(app);
+    if let Some(tab) = crate::tabs::active_id(app) {
+        app.state::<Downloads>().ledger().gesture(event, tab, Instant::now());
+    }
+}
+
+/// A page committed in a tab (main frame).
+pub fn committed(app: &AppHandle, label: &str) {
+    if let Some(tab) = tab_id(label) {
+        app.state::<Downloads>().ledger().committed(tab);
+    }
+}
+
+/// The user's downloads folder from Tauri's path API, fully resolved. A symlinked
+/// ~/Downloads is allowed (people move it to another disk); see docs/DECISIONS.md.
+pub fn resolve_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?.canonicalize().map_err(|e| e.to_string())?;
+    if dir.is_dir() {
+        Ok(dir)
+    } else {
+        Err("downloads folder is not a folder".into())
+    }
+}
+
+/// The private staging folder inside the app data folder (0700), fully resolved.
+pub fn staging_dir(data: &Path) -> io::Result<PathBuf> {
+    let dir = data.join("downloads-staging");
+    crate::db::make_private_dir(&dir)?;
+    dir.canonicalize()
+}
+
+/// At start, on the main thread: rows left "running" by a crash become "failed", staging is
+/// emptied (only our own regular files are in it), and the click and key watch starts.
+pub fn recover(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.clone();
+        let press = app.clone();
+        crate::mac::watch_gestures(move |event| record_gesture(&handle, event), crate::confirm::chrome_mouse, move || {
+            // Off the event monitor: closing a popover sends messages to the UI thread. The opening it
+            // saw goes along, so a late press cannot close a popover opened since.
+            let (app, gen) = (press.clone(), crate::overlay::generation());
+            std::thread::spawn(move || crate::overlay::page_pressed(&app, gen));
+        });
+        // The chrome webview is built after this in setup: take its view once it exists.
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            for _ in 0..600 {
+                if let Some(c) = handle.get_webview(CHROME) {
+                    let _ = c.with_webview(|pw| crate::mac::set_chrome_view(pw.inner()));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("downloads: no chrome webview, clicks never count");
+        });
+    }
+    let _ = app.state::<crate::db::Db>().run(|c| c.execute("UPDATE downloads SET state = 'failed' WHERE state = 'running'", []));
+    let Some((_, staging)) = &app.state::<Downloads>().dirs else { return };
+    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+// Invisible characters that can disguise a name: every format (Cf), line and paragraph
+// separator (Zl, Zp) from Unicode 15, plus the joiner, fillers and variation selectors.
+// U+202E, for one, makes "evil\u{202E}txt.exe" look like "evilexe.txt".
+fn hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}' | '\u{034F}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}' | '\u{0890}'..='\u{0891}' | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+fn trim_edges(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
+// Cut to at most `n` bytes without splitting a character.
+fn cut(s: &str, n: usize) -> &str {
+    let mut end = n.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// A name that is safe as one file in the downloads folder: no path separators, no leading
+/// dots, no control or bidi characters, no Windows reserved name, no dots or spaces at the
+/// ends, at most 200 bytes (the extension is kept when the name is cut). Empty: "download".
+pub fn clean_name(raw: &str) -> String {
+    let mapped: String = raw
+        .chars()
+        .filter(|&c| !hidden_char(c))
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    let mut name = trim_edges(&mapped).to_string();
+    if name.len() > MAX_NAME {
+        name = match name.rsplit_once('.') {
+            Some((base, ext)) if !ext.is_empty() && ext.len() <= MAX_EXT && !base.is_empty() => {
+                format!("{}.{ext}", trim_edges(cut(base, MAX_NAME - ext.len() - 1)))
+            }
+            _ => trim_edges(cut(&name, MAX_NAME)).to_string(),
+        };
+    }
+    if name.is_empty() || name.starts_with('.') {
+        return "download".into();
+    }
+    // CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an extension, any case.
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// "a.txt" -> "a (2).txt", "a" -> "a (2)". 1 is the name itself.
+fn numbered(name: &str, n: u32) -> String {
+    if n == 1 {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((base, ext)) if !base.is_empty() => format!("{base} ({n}).{ext}"),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+/// Create `name` in `dir` with an exclusive create that never follows a symlink. If it is
+/// taken (a file, a folder or a symlink), try "name (2)", "name (3)"... `skip` names paths
+/// that are held by a running download. Returns the new, empty file and its path.
+pub fn reserve(dir: &Path, name: &str, skip: impl Fn(&Path) -> bool) -> io::Result<(PathBuf, File)> {
+    for n in 1..=MAX_NUMBER {
+        let path = dir.join(numbered(name, n));
+        if skip(&path) {
+            continue;
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644).custom_flags(O_NOFOLLOW);
+        }
+        match options.open(&path) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name"))
+}
+
+/// The file at `path` is a regular file (not a symlink) directly inside `dir`. Returns its size.
+pub fn verify(dir: &Path, path: &Path) -> io::Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?.canonicalize()?;
+    if !meta.file_type().is_file() || parent != dir {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file in the expected folder"));
+    }
+    Ok(meta.len())
+}
+
+/// Move a finished, quarantined file from staging into `dir` under `name` (or "name (2)"...),
+/// never replacing anything: a hard link fails if the name exists. Across disks (EXDEV) it
+/// copies into a new file instead, made with the same no-follow exclusive create, and that
+/// file gets quarantine before any content is written. `link: false` forces the copy (tests).
+pub fn publish(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Result<PathBuf> {
+    if link {
+        for n in 1..=MAX_NUMBER {
+            let target = dir.join(numbered(name, n));
+            match std::fs::hard_link(staged, &target) {
+                Ok(()) => {
+                    // The file is published; a staging link that will not go is cleaned at next start.
+                    if let Err(e) = std::fs::remove_file(staged) {
+                        eprintln!("download: staging link not removed: {e}");
+                    }
+                    return Ok(target);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if cross_device(&e) => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let (target, mut out) = reserve(dir, name, |_| false)?;
+    let copied = (|| {
+        #[cfg(target_os = "macos")]
+        crate::mac::ensure_quarantine(&target).map_err(io::Error::other)?;
+        io::copy(&mut File::open(staged)?, &mut out)?;
+        out.sync_all()
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&target);
+        return Err(e);
+    }
+    std::fs::remove_file(staged)?;
+    Ok(target)
+}
+
+fn cross_device(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    return e.raw_os_error() == Some(EXDEV);
+    // shortcut: Windows cross-volume links (ERROR_NOT_SAME_DEVICE) are not handled; 2c.
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+// Database rows. `path` is the staging file while running, the published file when done.
+fn insert(c: &Connection, url: &str, path: &Path, at_ms: i64) -> rusqlite::Result<i64> {
+    c.execute(
+        "INSERT INTO downloads (url, path, state, bytes, started_ms) VALUES (?1, ?2, 'running', 0, ?3)",
+        params![url, path.to_string_lossy(), at_ms],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+fn finish_row(c: &Connection, id: i64, state: &str, path: &Path, bytes: u64, at_ms: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE downloads SET state = ?2, path = ?3, bytes = ?4, finished_ms = ?5 WHERE id = ?1",
+        params![id, state, path.to_string_lossy(), bytes as i64, at_ms],
+    )
+}
+
+fn row_of(c: &Connection, id: i64) -> rusqlite::Result<Option<(String, String)>> {
+    let mut stmt = c.prepare("SELECT path, state FROM downloads WHERE id = ?1")?;
+    let mut rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.next().transpose()
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Download {
+    pub id: i64,
+    pub url: String,
+    pub name: String,
+    pub state: String,
+    pub bytes: i64,
+    pub started_ms: i64,
+    pub finished_ms: Option<i64>,
+}
+
+/// Newest first, at most 500.
+pub fn list(c: &Connection) -> rusqlite::Result<Vec<Download>> {
+    let mut stmt = c.prepare("SELECT id, url, path, state, bytes, started_ms, finished_ms FROM downloads ORDER BY started_ms DESC, id DESC LIMIT ?1")?;
+    let rows = stmt.query_map([MAX_LIST], |r| {
+        let path: String = r.get(2)?;
+        let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok(Download { id: r.get(0)?, url: r.get(1)?, name, state: r.get(3)?, bytes: r.get(4)?, started_ms: r.get(5)?, finished_ms: r.get(6)? })
+    })?;
+    rows.collect()
+}
+
+fn changed<R: Runtime>(app: &AppHandle<R>) {
+    crate::ipc_guard::emit_ui(app, "downloads-changed", ());
+}
+
+/// Tab `label` wants to download `url`. Picks and reserves the staging file and sets
+/// `destination` to it. False refuses the download. Runs on the main thread, so it only does
+/// a few file and database calls. `destination` comes in as wry's guess (downloads folder
+/// plus the suggested name); only its last part is used, and only after cleaning.
+pub fn requested(app: &AppHandle, label: &str, url: &Url, destination: &mut PathBuf) -> bool {
+    match start(app, label, url, destination) {
+        Ok(path) => {
+            *destination = path;
+            changed(app);
+            true
+        }
+        Err(e) => {
+            eprintln!("download refused: {e}");
+            // wry reports this refusal as a failed download of the URL: never let it end another.
+            app.state::<Downloads>().ledger().refused(url.as_str());
+            false
+        }
+    }
+}
+
+fn start(app: &AppHandle, label: &str, url: &Url, destination: &Path) -> Result<PathBuf, String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !crate::tabs::web_target(url, &ipc_guard::app_origins(app)) || url.as_str().len() > crate::nav::MAX_INPUT {
+        return Err("only http and https web addresses".into());
+    }
+    let state = app.state::<Downloads>();
+    let (_, staging) = state.dirs.as_ref().ok_or("downloads folder not available")?;
+    let name = clean_name(&destination.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let tab = tab_id(label).ok_or("not a tab")?;
+    // Claude's tabs never download, whatever clicks came before: a download is Ali's own choice.
+    if crate::tabs::is_agent(app, tab) {
+        REFUSED_AGENT_TAB.fetch_add(1, SeqCst);
+        return Err("tabs shared with Claude cannot download".into());
+    }
+    let active = crate::tabs::active_id(app);
+    #[cfg(feature = "selftest")]
+    let any_gesture = crate::tabs::GESTURE_FOR_TESTS.load(SeqCst);
+    #[cfg(not(feature = "selftest"))]
+    let any_gesture = false;
+    // One lock over every check, reserve and register, so two downloads never share a name.
+    let mut inner = state.ledger();
+    match inner.admit(url.as_str(), tab, active, Instant::now(), any_gesture) {
+        Ok(()) => {}
+        Err(Refusal::SameUrl) => {
+            REFUSED_SAME_URL.fetch_add(1, SeqCst);
+            return Err("this address is already downloading".into());
+        }
+        Err(Refusal::Background) => return Err("only the tab you are looking at may download".into()),
+        Err(Refusal::NoGesture) => {
+            REFUSED_NO_GESTURE.fetch_add(1, SeqCst);
+            return Err("no click or key press started this download".into());
+        }
+    }
+    let staged_files = std::fs::read_dir(staging).map(|d| d.count()).unwrap_or(MAX_FILES);
+    if inner.running.len() + staged_files >= MAX_FILES {
+        return Err("too many downloads".into());
+    }
+    let (path, file) = reserve(staging, &name, |p| inner.holds(p)).map_err(|e| e.to_string())?;
+    drop(file);
+    if !keep_placeholder() {
+        // Only our own empty file is removed; anything else stays and the download is refused.
+        if verify(staging, &path).ok() != Some(0) || std::fs::remove_file(&path).is_err() {
+            return Err("reserved file changed".into());
+        }
+    }
+    let id = match app.state::<crate::db::Db>().run(|c| insert(c, url.as_str(), &path, crate::db::now_ms())) {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+    };
+    inner.begin(Running { url: url.as_str().to_string(), id, staged: path.clone(), name });
+    Ok(path)
+}
+
+fn keep_placeholder() -> bool {
+    #[cfg(feature = "selftest")]
+    if KEEP_PLACEHOLDER_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
+        return !KEEP_PLACEHOLDER;
+    }
+    KEEP_PLACEHOLDER
+}
+
+/// A download ended. wry gives only the URL (no path on the Mac); `Ledger` says which
+/// running download, if any, this report belongs to.
+pub fn finished<R: Runtime>(app: &AppHandle<R>, url: &Url, success: bool) {
+    let state = app.state::<Downloads>();
+    let running = state.ledger().finish(url.as_str(), success);
+    let (Some(r), Some((dir, staging))) = (running, state.dirs.clone()) else { return };
+    let app = app.clone();
+    // File checks, quarantine and the move happen off the main thread.
+    std::thread::spawn(move || {
+        let (state, path, bytes) = settle(&dir, &staging, &r, success);
+        let _ = app.state::<crate::db::Db>().run(|c| finish_row(c, r.id, state, &path, bytes, crate::db::now_ms()));
+        changed(&app);
+    });
+}
+
+// What a finished download ends as, where its file is, and its size.
+fn settle(dir: &Path, staging: &Path, r: &Running, success: bool) -> (&'static str, PathBuf, u64) {
+    let staged = r.staged.clone();
+    let checked = verify(staging, &staged);
+    if !success {
+        if checked.is_ok() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        return ("failed", staged, 0);
+    }
+    let bytes = match checked {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("download: finished file failed the check: {e}");
+            return ("blocked", staged, 0);
+        }
+    };
+    // Fail closed: a file that cannot be quarantined stays in staging and is never shown.
+    if let Err(e) = quarantine(&staged) {
+        eprintln!("download: quarantine not set: {e}");
+        return ("no-quarantine", staged, bytes);
+    }
+    match publish(&staged, dir, &r.name, true) {
+        Ok(path) => ("done", path, bytes),
+        Err(e) => {
+            eprintln!("download: could not move into the downloads folder: {e}");
+            let _ = std::fs::remove_file(&staged);
+            ("failed", staged, 0)
+        }
+    }
+}
+
+fn quarantine(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _already = crate::mac::ensure_quarantine(path)?;
+        #[cfg(feature = "selftest")]
+        if _already {
+            WEBKIT_QUARANTINED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    // shortcut: no Mark of the Web (Zone.Identifier) yet, so other systems never publish; 2c.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err("no quarantine on this system yet".into())
+    }
+}
+
+/// Show a download in Finder. Only finished rows from our own table, by id, and only if the
+/// file is still a regular file in the downloads folder.
+pub fn reveal<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<(), String> {
+    let (path, state) = app.state::<crate::db::Db>().run(|c| row_of(c, id))?.ok_or("no such download")?;
+    if state != "done" {
+        return Err("this download is not finished".into());
+    }
+    let path = PathBuf::from(path);
+    let (dir, _) = app.state::<Downloads>().dirs.clone().ok_or("downloads folder not available")?;
+    verify(&dir, &path).map_err(|_| "the file is gone or was moved".to_string())?;
+    #[cfg(feature = "selftest")]
+    {
+        REVEALED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    #[cfg(all(not(feature = "selftest"), target_os = "macos"))]
+    return app.run_on_main_thread(move || crate::mac::reveal(&path)).map_err(|e| e.to_string());
+    // shortcut: no reveal on Windows yet (2c uses explorer /select through an argument list).
+    #[cfg(all(not(feature = "selftest"), not(target_os = "macos")))]
+    {
+        let _ = path;
+        Err("not supported on this system yet".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("iron-dl-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir(&p).unwrap();
+            Self(p.canonicalize().unwrap())
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn free(_: &Path) -> bool {
+        false
+    }
+
+    // The path of a new reservation.
+    fn r(dir: &Path, name: &str, skip: impl Fn(&Path) -> bool) -> io::Result<PathBuf> {
+        reserve(dir, name, skip).map(|(p, _)| p)
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        for (raw, want) in [
+            ("../../x", "_.._x"),
+            ("../../evil.command", "_.._evil.command"),
+            ("", "download"),
+            ("...", "download"),
+            ("   ", "download"),
+            (".hidden", "hidden"),
+            ("..bashrc", "bashrc"),
+            ("a\\b:c", "a_b_c"),
+            ("CON", "_CON"),
+            ("con.txt", "_con.txt"),
+            ("Lpt9.log", "_Lpt9.log"),
+            ("COM0", "COM0"),
+            ("CONSOLE.txt", "CONSOLE.txt"),
+            ("name. . ", "name"),
+            ("evil\u{202E}txt.exe", "eviltxt.exe"),
+            ("a\u{2066}b\u{200F}c\u{FEFF}", "abc"),
+            ("tab\there\nnew\0", "tabherenew"),
+            ("soft\u{00AD}hy\u{034F}phen", "softhyphen"),
+            ("mon\u{180E}go\u{2028}li\u{2029}an", "mongolian"),
+            ("w\u{2060}o\u{2061}r\u{2062}d\u{2063}s\u{2064}", "words"),
+            ("an\u{FFF9}no\u{FFFA}ta\u{FFFB}te", "annotate"),
+            ("tag\u{E0001}\u{E0041}\u{E007F}s", "tags"),
+            ("vs\u{FE00}\u{FE0F}\u{E0100}\u{E01EF}.txt", "vs.txt"),
+            ("fill\u{3164}er", "filler"),
+            ("مرحبا.pdf", "مرحبا.pdf"),
+            ("日本語 ファイル.zip", "日本語 ファイル.zip"),
+        ] {
+            assert_eq!(clean_name(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn long_names_keep_the_extension() {
+        let n = clean_name(&format!("{}.pdf", "a".repeat(300)));
+        assert_eq!(n.len(), 200);
+        assert!(n.ends_with("a.pdf"));
+        let n = clean_name(&"b".repeat(300));
+        assert_eq!(n, "b".repeat(200));
+        // Multi-byte letters are never split.
+        let n = clean_name(&format!("{}.txt", "é".repeat(300)));
+        assert!(n.len() <= 200 && n.ends_with(".txt"), "{}", n.len());
+        // A very long "extension" is not kept on its own.
+        let n = clean_name(&format!("x.{}", "c".repeat(300)));
+        assert_eq!(n.len(), 200);
+    }
+
+    #[test]
+    fn collisions_are_numbered() {
+        let d = TempDir::new();
+        let a = r(&d.0, "a.txt", free).unwrap();
+        let b = r(&d.0, "a.txt", free).unwrap();
+        let c = r(&d.0, "a.txt", free).unwrap();
+        assert_eq!([a, b, c].map(|p| p.file_name().unwrap().to_string_lossy().into_owned()), ["a.txt", "a (2).txt", "a (3).txt"]);
+        assert_eq!(r(&d.0, "noext", free).unwrap().file_name().unwrap(), "noext");
+        assert_eq!(r(&d.0, "noext", free).unwrap().file_name().unwrap(), "noext (2)");
+        // A name held by a running download is skipped even though no file is there.
+        let held = d.0.join("held.bin");
+        assert_eq!(r(&d.0, "held.bin", |p| p == held).unwrap().file_name().unwrap(), "held (2).bin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_at_target_is_not_followed() {
+        let d = TempDir::new();
+        let outside = TempDir::new();
+        let target = outside.0.join("victim.txt");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, d.0.join("x.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.0.join("missing"), d.0.join("dangling.txt")).unwrap();
+        let p = r(&d.0, "x.txt", free).unwrap();
+        assert_eq!(p, d.0.join("x (2).txt"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert_eq!(r(&d.0, "dangling.txt", free).unwrap(), d.0.join("dangling (2).txt"));
+        assert!(!outside.0.join("missing").exists(), "a dangling link must not be created through");
+        assert!(verify(&d.0, &d.0.join("x.txt")).is_err(), "a symlink fails the finish check");
+        assert_eq!(verify(&d.0, &p).unwrap(), 0);
+        assert!(verify(&d.0, &target).is_err(), "a file outside the folder fails the finish check");
+    }
+
+    #[test]
+    fn concurrent_reservations_get_different_files() {
+        let d = TempDir::new();
+        let dir = d.0.clone();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || reserve(&dir, "same.zip", free).unwrap().0)
+            })
+            .collect();
+        let mut got: Vec<PathBuf> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        got.sort();
+        got.dedup();
+        assert_eq!(got.len(), 8);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 8);
+    }
+
+    // WebKit quarantines on its own today; this checks our fallback really writes the flag.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quarantine_fallback_sets_the_flag() {
+        let d = TempDir::new();
+        let f = d.0.join("q.command");
+        std::fs::write(&f, "x").unwrap();
+        let read = || std::process::Command::new("/usr/bin/xattr").args(["-p", "com.apple.quarantine"]).arg(&f).output().unwrap();
+        assert!(!read().status.success(), "starts without the flag");
+        assert_eq!(crate::mac::ensure_quarantine(&f), Ok(false), "we set it");
+        let out = read();
+        // macOS fills the agent name from the app bundle, so a bare test binary leaves it empty.
+        assert!(out.status.success() && !out.stdout.trim_ascii().is_empty(), "{out:?}");
+        assert_eq!(crate::mac::ensure_quarantine(&f), Ok(true), "already set is left alone");
+    }
+
+    // Publishing never replaces a file or follows a symlink in the downloads folder, and the
+    // copy path (another disk) gives the same result with quarantine set before the content.
+    #[cfg(unix)]
+    #[test]
+    fn publish_never_clobbers() {
+        for link in [true, false] {
+            let (staging, dir, outside) = (TempDir::new(), TempDir::new(), TempDir::new());
+            std::fs::write(dir.0.join("f.txt"), "theirs").unwrap();
+            std::fs::write(outside.0.join("victim"), "keep").unwrap();
+            std::os::unix::fs::symlink(outside.0.join("victim"), dir.0.join("f (2).txt")).unwrap();
+            let staged = staging.0.join("f.txt");
+            std::fs::write(&staged, "ours").unwrap();
+            let got = publish(&staged, &dir.0, "f.txt", link).unwrap();
+            assert_eq!(got, dir.0.join("f (3).txt"), "link={link}");
+            assert_eq!(std::fs::read_to_string(&got).unwrap(), "ours");
+            assert_eq!(std::fs::read_to_string(dir.0.join("f.txt")).unwrap(), "theirs");
+            assert_eq!(std::fs::read_to_string(outside.0.join("victim")).unwrap(), "keep");
+            assert!(!staged.exists(), "staging copy removed (link={link})");
+            assert_eq!(verify(&dir.0, &got).unwrap(), 4);
+            #[cfg(target_os = "macos")]
+            if !link {
+                assert_eq!(crate::mac::ensure_quarantine(&got), Ok(true), "copy carries quarantine");
+            }
+        }
+    }
+
+    fn run(url: &str, id: i64) -> Running {
+        Running { url: url.into(), id, staged: PathBuf::from(format!("/s/{id}")), name: format!("f{id}") }
+    }
+
+    #[test]
+    fn ghost_first_and_real_first() {
+        let t0 = Instant::now();
+        for real_first in [false, true] {
+            let mut l = Ledger::default();
+            l.gesture(1, 7, t0);
+            assert_eq!(l.admit("u", 7, Some(7), t0, false), Ok(()));
+            l.begin(run("u", 1));
+            assert_eq!(l.admit("u", 7, Some(7), t0, true), Err(Refusal::SameUrl));
+            l.refused("u");
+            // Two failure reports (ghost and real) in either order: exactly one ends the real one.
+            let a = l.finish("u", false);
+            let b = l.finish("u", false);
+            assert!(a.is_none() && b == Some(run("u", 1)), "real_first={real_first}");
+            assert!(l.running.is_empty() && l.ghosts.is_empty());
+        }
+        // A ghost never eats a success.
+        let mut l = Ledger::default();
+        l.begin(run("u", 1));
+        l.refused("u");
+        assert_eq!(l.finish("u", true), Some(run("u", 1)));
+        assert_eq!(l.finish("u", false), None, "the ghost's own report");
+        assert!(l.ghosts.is_empty());
+    }
+
+    #[test]
+    fn ghosts_of_running_urls_are_never_dropped() {
+        let mut l = Ledger::default();
+        l.begin(run("live", 1));
+        for _ in 0..101 {
+            l.refused("live");
+        }
+        assert_eq!(l.ghosts["live"], 101);
+        // Other refusals: ghosts of addresses that are not running go first when over the cap.
+        for n in 0..50 {
+            l.refused(&format!("other{n}"));
+        }
+        assert_eq!(l.ghosts["live"], 101);
+        assert!(l.ghosts.keys().all(|u| u == "live"));
+        for _ in 0..101 {
+            assert_eq!(l.finish("live", false), None);
+        }
+        assert_eq!(l.finish("live", false), Some(run("live", 1)));
+    }
+
+    #[test]
+    fn non_same_url_refusals_leave_a_ghost() {
+        let t0 = Instant::now();
+        let mut l = Ledger::default();
+        assert_eq!(l.admit("a", 1, Some(1), t0, false), Err(Refusal::NoGesture));
+        l.refused("a");
+        // Later the same address really downloads; the old refusal's report fails first.
+        l.gesture(9, 1, t0);
+        assert_eq!(l.admit("a", 1, Some(1), t0, false), Ok(()));
+        l.begin(run("a", 2));
+        assert_eq!(l.finish("a", false), None);
+        assert_eq!(l.finish("a", true), Some(run("a", 2)));
+    }
+
+    #[test]
+    fn credits_are_used_once_cleared_on_commit_and_tab_bound() {
+        let t0 = Instant::now();
+        let mut l = Ledger::default();
+        l.gesture(1, 3, t0);
+        l.gesture(1, 3, t0); // the same event twice is one credit
+        assert_eq!(l.admit("x", 3, Some(3), t0, false), Ok(()));
+        assert_eq!(l.admit("y", 3, Some(3), t0, false), Err(Refusal::NoGesture), "used once");
+        l.gesture(2, 3, t0);
+        l.committed(3);
+        assert_eq!(l.admit("y", 3, Some(3), t0, false), Err(Refusal::NoGesture), "cleared on commit");
+        l.gesture(3, 3, t0);
+        assert_eq!(l.admit("y", 4, Some(4), t0, false), Err(Refusal::NoGesture), "another tab's click");
+        assert_eq!(l.admit("y", 3, Some(4), t0, false), Err(Refusal::Background), "background tab");
+        assert_eq!(l.admit("y", 3, None, t0, true), Err(Refusal::Background), "test gesture still needs the active tab");
+        assert_eq!(l.admit("y", 3, Some(3), t0 + GESTURE_WINDOW, false), Err(Refusal::NoGesture), "too old");
+        assert_eq!(l.admit("y", 3, Some(3), t0 + Duration::from_secs(29), false), Ok(()));
+    }
+
+    #[test]
+    fn one_credit_per_tab_newest_wins() {
+        let t0 = Instant::now();
+        let mut l = Ledger::default();
+        for n in 0..10 {
+            l.gesture(n, 5, t0 + Duration::from_secs(n * 2));
+        }
+        l.gesture(100, 6, t0);
+        assert_eq!(l.credits.iter().filter(|c| c.tab == 5).count(), 1, "ten clicks are one credit");
+        // The newest (18 s) is kept, so it is still good at 40 s, when the first would be too old.
+        assert_eq!(l.admit("a", 5, Some(5), t0 + Duration::from_secs(40), false), Ok(()));
+        assert_eq!(l.admit("b", 5, Some(5), t0 + Duration::from_secs(40), false), Err(Refusal::NoGesture));
+        assert_eq!(l.admit("c", 6, Some(6), t0, false), Ok(()), "another tab's credit is its own");
+    }
+
+    #[test]
+    fn rows_round_trip() {
+        let c = crate::db::open(":memory:").unwrap();
+        let id = insert(&c, "https://e.test/f", Path::new("/d/f.bin"), 5).unwrap();
+        finish_row(&c, id, "done", Path::new("/d/f.bin"), 42, 9).unwrap();
+        assert_eq!(row_of(&c, id).unwrap(), Some(("/d/f.bin".into(), "done".into())));
+        assert_eq!(row_of(&c, id + 100).unwrap(), None);
+        let rows = list(&c).unwrap();
+        assert_eq!(rows, vec![Download { id, url: "https://e.test/f".into(), name: "f.bin".into(), state: "done".into(), bytes: 42, started_ms: 5, finished_ms: Some(9) }]);
+    }
+}

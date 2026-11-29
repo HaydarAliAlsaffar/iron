@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-agent-borrows"
+description = "Enables the agent_borrows command without any pre-configured scope."
+commands.allow = ["agent_borrows"]
+
+[[permission]]
+identifier = "deny-agent-borrows"
+description = "Denies the agent_borrows command without any pre-configured scope."
+commands.deny = ["agent_borrows"]

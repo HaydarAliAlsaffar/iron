@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-watchdog-reload"
+description = "Enables the watchdog_reload command without any pre-configured scope."
+commands.allow = ["watchdog_reload"]
+
+[[permission]]
+identifier = "deny-watchdog-reload"
+description = "Denies the watchdog_reload command without any pre-configured scope."
+commands.deny = ["watchdog_reload"]

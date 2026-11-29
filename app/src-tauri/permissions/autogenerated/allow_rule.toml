@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-allow-rule"
+description = "Enables the allow_rule command without any pre-configured scope."
+commands.allow = ["allow_rule"]
+
+[[permission]]
+identifier = "deny-allow-rule"
+description = "Denies the allow_rule command without any pre-configured scope."
+commands.deny = ["allow_rule"]

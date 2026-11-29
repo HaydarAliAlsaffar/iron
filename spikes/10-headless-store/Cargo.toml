@@ -1,0 +1,17 @@
+[package]
+name = "headless-store-spike"
+version = "0.0.1"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = "=2.7.6"
+
+[dependencies]
+# Same versions as app/src-tauri/Cargo.toml. WKPreferences is the one feature the app does not have yet (step 1 adds it).
+tauri = { version = "=2.12.7", features = ["unstable"] }
+serde_json = "1"
+objc2 = { version = "=0.6.5", features = ["exception"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSPathUtilities", "NSDate", "NSObject", "NSString", "NSURL", "NSDictionary", "NSArray", "NSError", "NSData", "NSValue", "NSGeometry", "NSHTTPCookie", "NSKeyValueCoding"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKUserScript", "WKContentRuleList", "WKContentRuleListStore", "objc2-app-kit", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKFrameInfo", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKWebsiteDataStore", "WKHTTPCookieStore", "WKPreferences", "block2"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSView", "NSWindow", "NSImage", "NSImageRep", "NSBitmapImageRep", "block2"] }
+block2 = "=0.6.2"

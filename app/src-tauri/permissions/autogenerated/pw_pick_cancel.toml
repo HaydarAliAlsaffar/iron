@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pw-pick-cancel"
+description = "Enables the pw_pick_cancel command without any pre-configured scope."
+commands.allow = ["pw_pick_cancel"]
+
+[[permission]]
+identifier = "deny-pw-pick-cancel"
+description = "Denies the pw_pick_cancel command without any pre-configured scope."
+commands.deny = ["pw_pick_cancel"]

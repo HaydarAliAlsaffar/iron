@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pw-menu"
+description = "Enables the pw_menu command without any pre-configured scope."
+commands.allow = ["pw_menu"]
+
+[[permission]]
+identifier = "deny-pw-menu"
+description = "Denies the pw_menu command without any pre-configured scope."
+commands.deny = ["pw_menu"]

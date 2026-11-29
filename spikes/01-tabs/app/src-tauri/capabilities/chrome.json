@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "chrome",
+  "description": "Only the local chrome webview gets IPC. Tab webviews get nothing.",
+  "windows": ["main"],
+  "webviews": ["chrome"],
+  "permissions": ["core:default"]
+}

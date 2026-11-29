@@ -1,0 +1,429 @@
+// Iron's agent script (Phase 3 step 4). It runs only in the private world "iron-bridge", and only
+// when Claude calls read_page or scroll (mac/channel.rs `agent_run`). Normal page loads never run
+// it. The page cannot see this world: the ids below live in a WeakMap here, never in the page's
+// DOM or window. Rust treats every string in the answer as untrusted page content.
+// NAV is the page's navigation number. OP is "read" or "scroll". A is the arguments object.
+// The answer is one JSON string (Rust's cap is on its length).
+(function (NAV, OP, A) {
+  // State of this page in this world. A new page (new NAV) starts fresh, so old ids are gone.
+  var S = window.__ironAgent;
+  if (!S || S.nav !== NAV) S = window.__ironAgent = { nav: NAV, ids: new WeakMap(), refs: new Map(), next: 1 };
+  var LIMIT = 3000, t0 = performance.now(); // ms. The walks stop on their own, well under Rust's 5 s.
+  function late() { return performance.now() - t0 > LIMIT; }
+  // Strings are cut, then made well formed (a lone surrogate would break Rust's JSON parser).
+  function W(s, n) { return String(s == null ? "" : s).slice(0, n).toWellFormed(); }
+  // checkVisibility drops text and controls hidden by CSS (display, visibility, opacity, content-visibility).
+  function shown(el) {
+    try { return typeof el.checkVisibility !== "function" || el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }); } catch (e) { return true; }
+  }
+
+  // The secret-field rule, the same as agent_tools.rs `is_secret_field` (Rust sends its word lists in
+  // A.sw and A.sp, so there is one list). Used here only to keep secret controls out of the text,
+  // the names and the screenshot; Rust still hides their values.
+  var SW = A.sw || [], SP = A.sp || [];
+  // The same split as risk.rs `words`: humps, and between letters and digits ("CVC2" is cvc, 2).
+  function words(s) { return String(s || "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([a-zA-Z])([0-9])/g, "$1 $2").replace(/([0-9])([a-zA-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean); }
+  function secretRule(type, ac, name, id) {
+    if (/^password$/i.test(type)) return true;
+    if (String(ac || "").toLowerCase().split(/\s+/).some(function (t) { return t.indexOf("cc-") === 0 || t === "one-time-code" || /-password$/.test(t); })) return true;
+    return [name, id].some(function (n) {
+      var w = words(n), j = w.join("");
+      return w.some(function (x) { return SW.indexOf(x) >= 0; }) || SP.some(function (p) { return j.indexOf(p) >= 0; });
+    });
+  }
+  // A form control (field, select, editable box) that looks secret. Its whole subtree is kept out of
+  // the page text and out of every name, so a card number in an editable box or a selected option
+  // of an expiry select never reaches Claude.
+  function secretCtl(el) {
+    var t = el.localName;
+    if (t !== "input" && t !== "textarea" && t !== "select" && !el.hasAttribute("contenteditable") && !/^(textbox|combobox|searchbox|spinbutton)$/.test(el.getAttribute("role") || "")) return false;
+    return secretRule(t === "input" ? el.type : "", el.getAttribute("autocomplete"), el.getAttribute("name"), el.id);
+  }
+
+  // Is this element, or anything above it, a secret control? (An option in a secret select, a
+  // button or label text inside a secret editable box.)
+  function inSecret(el) {
+    for (var e = el; e; e = e.parentElement) if (secretCtl(e)) return true;
+    return false;
+  }
+
+  // The same bounded walk as channel.js "text" (not innerText, which builds the whole text first),
+  // plus the CSS-hidden skip. Stops at max characters, 50,000 visited nodes, or the time limit.
+  function pageText(max) {
+    var BUDGET = 50000, seen = 0, out = "", STOP = {};
+    var SKIP = { script: 1, style: 1, noscript: 1, template: 1, svg: 1, iframe: 1, object: 1, head: 1, textarea: 1 };
+    var BLOCK = { p: 1, div: 1, li: 1, tr: 1, br: 1, h1: 1, h2: 1, h3: 1, h4: 1, h5: 1, h6: 1, section: 1, article: 1, blockquote: 1, pre: 1, table: 1, ul: 1, ol: 1 };
+    var root = document.body || document.documentElement;
+    if (!root) return { text: "", trunc: false };
+    var tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) {
+        if (++seen > BUDGET || ((seen & 255) === 0 && late())) throw STOP;
+        if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
+        if (SKIP[n.localName] || n.hidden || n.getAttribute("aria-hidden") === "true" || secretCtl(n)) return NodeFilter.FILTER_REJECT;
+        return shown(n) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    var trunc = false;
+    try {
+      for (var n = tw.nextNode(); n; n = tw.nextNode()) {
+        if (out.length >= max) { trunc = true; break; }
+        // Only the part we can use is read, so a 50 MB text node is never copied whole.
+        if (n.nodeType === 3) out += n.substringData(0, Math.min(n.length, 3 * (max - out.length))).replace(/\s+/g, " ");
+        else if (BLOCK[n.localName]) out += "\n";
+      }
+    } catch (e) {
+      if (e !== STOP) throw e;
+      trunc = true;
+    }
+    return { text: W(out, max), trunc: trunc };
+  }
+
+  // A short text of an element (labels, button text): at most 120 nodes, max characters, never from
+  // a secret control (nor from one inside it).
+  function textOf(el, max) {
+    if (inSecret(el.nodeType === 1 ? el : el.parentElement)) return "";
+    var tw = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) { return n.nodeType === 1 && secretCtl(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; },
+    }), out = "", k = 0;
+    for (var n = tw.nextNode(); n && k++ < 120 && out.length < max; n = tw.nextNode()) if (n.nodeType === 3) out += n.substringData(0, 400) + " ";
+    return out.replace(/\s+/g, " ").trim().slice(0, max);
+  }
+
+  var ROLES = { button: 1, link: 1, checkbox: 1, radio: 1, tab: 1, menuitem: 1, switch: 1, option: 1, combobox: 1, textbox: 1, searchbox: 1, slider: 1, spinbutton: 1 };
+  var INPUT = { checkbox: "checkbox", radio: "radio", range: "slider", number: "spinbutton", search: "searchbox", button: "button", submit: "button", reset: "button", image: "button", file: "button" };
+  var SEL = "a[href],button,input:not([type=hidden]),select,textarea,summary,[role],[contenteditable]";
+
+  function roleOf(el) {
+    var r = (el.getAttribute("role") || "").trim().toLowerCase().split(/\s+/)[0];
+    if (ROLES[r]) return r;
+    switch (el.localName) {
+      case "a": return el.hasAttribute("href") ? "link" : "";
+      case "button": case "summary": return "button";
+      case "select": return "combobox";
+      case "textarea": return "textbox";
+      case "input": return INPUT[el.type] || "textbox";
+    }
+    var ce = el.getAttribute("contenteditable");
+    return ce !== null && ce.toLowerCase() !== "false" ? "textbox" : "";
+  }
+
+  function nameOf(el) {
+    var s = el.getAttribute("aria-label");
+    if (!s) {
+      var by = el.getAttribute("aria-labelledby");
+      if (by) s = by.split(/\s+/).slice(0, 5).map(function (id) { var e = document.getElementById(id); return e ? textOf(e, 100) : ""; }).join(" ");
+    }
+    if (!s && el.labels && el.labels.length) s = textOf(el.labels[0], 100);
+    if (!s && el.localName === "input") s = /^(button|submit|reset)$/.test(el.type) ? el.value : el.type === "image" ? el.alt : "";
+    // Never the text of a field (a textarea's text, a select's options, an editable box): that is its value.
+    if (!s && !/^(textarea|select|input)$/.test(el.localName) && !el.isContentEditable) s = textOf(el, 100);
+    if (!s) s = el.getAttribute("title") || el.getAttribute("placeholder") || el.getAttribute("alt") || "";
+    return W(String(s).trim(), 100);
+  }
+
+  // The raw value of a field. Rust decides if it is secret and hides it; it never reaches Claude as is.
+  function valueOf(el) {
+    var t = el.localName;
+    if (t === "textarea") return W(el.value, 200);
+    if (t === "select") return el.selectedOptions && el.selectedOptions[0] ? W(el.selectedOptions[0].text, 200) : "";
+    if (t === "input") return /^(checkbox|radio|button|submit|reset|image|file)$/.test(el.type) ? "" : W(el.value, 200);
+    return el.isContentEditable ? W(textOf(el, 200), 200) : "";
+  }
+
+  // Ids are numbers that are never reused on a page. At most about 5,000 are alive: past that the
+  // maps start over (old ids then say "gone"), with no scan.
+  function idOf(el) {
+    var id = S.ids.get(el);
+    if (!id) {
+      id = S.next++;
+      S.ids.set(el, id);
+      S.refs.set(id, new WeakRef(el));
+    }
+    return id;
+  }
+
+  // Controls in document order. `view`: only those on screen. A tree walk with hard limits: 50,000
+  // nodes visited, 5,000 candidates, `limit` results, 3 seconds. Nothing is collected up front.
+  function controls(limit, view) {
+    var root = document.body || document.documentElement, out = [], vw = innerWidth, vh = innerHeight;
+    if (!root) return out;
+    if (S.refs.size > 4700) { S.ids = new WeakMap(); S.refs = new Map(); }
+    t0 = performance.now();
+    var tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT), seen = 0, cand = 0, secretRoot = null;
+    for (var el = tw.nextNode(); el && out.length < limit && seen++ < 50000 && cand < 5000; el = tw.nextNode()) {
+      if ((seen & 255) === 0 && late()) break;
+      // Everything inside a secret control is skipped (the control itself is listed, its value hidden).
+      if (secretRoot && secretRoot.contains(el)) continue;
+      secretRoot = null;
+      if (secretCtl(el)) secretRoot = el;
+      if (!el.matches(SEL)) continue;
+      cand++;
+      var role = roleOf(el);
+      if (!role || !shown(el)) continue;
+      var b = el.getBoundingClientRect();
+      if (b.width <= 0 && b.height <= 0) continue;
+      var inView = b.bottom > 0 && b.right > 0 && b.top < vh && b.left < vw;
+      if (view && !inView) continue;
+      var t = el.localName, checked = null;
+      if (t === "input" && (el.type === "checkbox" || el.type === "radio")) checked = !!el.checked;
+      else if (el.hasAttribute("aria-checked")) checked = el.getAttribute("aria-checked") === "true";
+      out.push({
+        i: idOf(el), r: role, n: nameOf(el), v: valueOf(el),
+        t: t === "input" ? W(el.type, 20) : "", a: W(el.getAttribute("autocomplete"), 40),
+        nm: W(el.getAttribute("name"), 60), d: W(el.id, 60),
+        h: t === "a" && typeof el.href === "string" ? W(el.href, 2000) : "",
+        x: el.disabled === true || el.getAttribute("aria-disabled") === "true", c: checked, w: inView,
+      });
+    }
+    return out;
+  }
+
+  // The on-screen boxes of secret fields that hold something, for the screenshot (Rust paints them
+  // over). ok is false if there are too many fields to be sure (the screenshot is then refused).
+  // Fields inside other sites' frames cannot be seen from here: a known limit.
+  function rects() {
+    var out = [], ok = true, vw = innerWidth, vh = innerHeight;
+    t0 = performance.now();
+    // One bounded walk over every element, with the same classifier as the text and the names
+    // (fields, selects, editable boxes and the textbox-like roles). Over 300,000 elements, or
+    // over time: not sure, so ok is false.
+    var tw = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT), seen = 0;
+    for (var el = tw.currentNode; el; el = tw.nextNode()) {
+      if (++seen > 300000 || ((seen & 255) === 0 && late())) { ok = false; break; }
+      if (!secretCtl(el)) continue;
+      var t = el.localName;
+      var has = t === "select" || (t === "input" ? !/^(button|submit|reset|image|checkbox|radio|file|hidden)$/.test(el.type) && el.value !== "" : t === "textarea" ? el.value !== "" : !!el.firstChild);
+      if (!has || !shown(el)) continue;
+      var b = el.getBoundingClientRect();
+      if (b.width <= 0 || b.height <= 0 || b.bottom <= 0 || b.right <= 0 || b.top >= vh || b.left >= vw) continue;
+      if (out.length >= 200) { ok = false; break; }
+      out.push([b.left, b.top, b.width, b.height]);
+    }
+    return { ok: ok, w: vw, h: vh, r: out };
+  }
+
+  function frames() {
+    var f = document.querySelectorAll("iframe,frame"), seen = {}, out = [];
+    for (var i = 0; i < f.length && i < 200 && out.length < 20; i++) {
+      try {
+        var u = new URL(f[i].getAttribute("src") || "", location.href);
+        if (/^https?:$/.test(u.protocol) && !seen[u.host]) { seen[u.host] = 1; out.push(W(u.host, 100)); }
+      } catch (e) {}
+    }
+    return out;
+  }
+
+  function focus() {
+    var f = document.activeElement;
+    return (f && S.ids.get(f)) || null;
+  }
+
+  var scroll = function () { return { y: Math.round(scrollY), h: document.documentElement.scrollHeight, vh: innerHeight }; };
+
+  // ---- step 5: risk facts for click and type, and the state after ----
+  // Rust decides from these (risk.rs); nothing here goes to Claude except the name in "covered".
+  // Form properties can be clobbered by the page (<input name="action"> replaces form.action), so
+  // forms are read only through Element.prototype methods, which are this world's own.
+  var EP = Element.prototype;
+  function attr(el, n) { return EP.getAttribute.call(el, n) || ""; }
+  function inForm(f, sel) { return EP.querySelectorAll.call(f, sel); }
+  function abs(u) { try { var x = new URL(u, location.href); return /^https?:$/.test(x.protocol) ? W(x.href, 2000) : ""; } catch (e) { return ""; } }
+  function hostOf(u) { try { var x = new URL(u, location.href); return /^https?:$/.test(x.protocol) ? x.hostname : ""; } catch (e) { return ""; } }
+  // The payment provider hosts (Rust's list in A.pay) among the page's frames, scripts and loaded
+  // resources. Only matches come back, so a page with many hosts cannot push one out.
+  function pageHosts() {
+    var pay = A.pay || [], seen = {}, out = [];
+    function add(h) {
+      if (!h || seen[h]) return;
+      seen[h] = 1;
+      for (var k = 0; k < pay.length; k++) if (h === pay[k] || h.slice(-pay[k].length - 1) === "." + pay[k]) { out.push(W(h, 100)); return; }
+    }
+    var f = document.querySelectorAll("iframe[src],frame[src],script[src]");
+    for (var i = 0; i < f.length && i < 5000 && out.length < 20; i++) add(hostOf(f[i].getAttribute("src")));
+    var r = performance.getEntriesByType("resource");
+    for (var j = 0; j < r.length && j < 5000 && out.length < 20; j++) add(hostOf(r[j].name));
+    return out;
+  }
+  function filled(el) {
+    var t = el.localName;
+    if (t === "input") return /^(checkbox|radio)$/.test(el.type) ? el.checked : !/^(button|submit|reset|image|hidden|file)$/.test(el.type) && el.value !== "";
+    if (t === "textarea") return el.value !== "";
+    if (t === "select") return el.selectedIndex > 0;
+    return el.isContentEditable && !!(el.textContent || "").trim();
+  }
+  // What a field is labelled: its label elements, aria-label, aria-labelledby, placeholder, title,
+  // and the text just before it when there is no label element.
+  function labelOf(el) {
+    var out = [attr(el, "aria-label"), attr(el, "placeholder"), attr(el, "title")];
+    var by = attr(el, "aria-labelledby");
+    if (by) by.split(/\s+/).slice(0, 5).forEach(function (id) { var e = document.getElementById(id); if (e) out.push(textOf(e, 100)); });
+    var ls = el.labels;
+    for (var i = 0; ls && i < ls.length && i < 3; i++) out.push(textOf(ls[i], 100));
+    var p = el.previousElementSibling;
+    if (p && !(ls && ls.length)) out.push(textOf(p, 60));
+    return W(out.filter(Boolean).join(" "), 200);
+  }
+  // A field as Rust's rules see it: never its value, only whether it holds something. `l`: its label
+  // (the target and its form's fields only).
+  function fieldOf(el, l) {
+    return { t: el.localName === "input" ? W(String(el.type).toLowerCase(), 20) : el.localName, a: W(attr(el, "autocomplete"), 60), nm: W(attr(el, "name"), 60), d: W(el.id, 60), im: W(attr(el, "inputmode"), 20), l: l ? labelOf(el) : "", f: filled(el) };
+  }
+  // Form properties through this world's own HTMLFormElement getters: a page's <input name=method>
+  // cannot stand in for them.
+  var FP = HTMLFormElement.prototype;
+  function formGet(f, n) { try { var d = Object.getOwnPropertyDescriptor(FP, n); return d && d.get ? d.get.call(f) : null; } catch (e) { return null; } }
+  function submitter(e) {
+    var t = e.localName, ty = String(e.type || "").toLowerCase();
+    return (t === "button" && ty === "submit") || (t === "input" && (ty === "submit" || ty === "image"));
+  }
+  // The button Enter presses: the form's first submit button, in the form's own order.
+  function defaultButton(f) {
+    var els = formGet(f, "elements");
+    for (var i = 0; els && i < els.length && i < 1000; i++) if (submitter(els[i])) return els[i];
+    return null;
+  }
+  function tokensOf(el) {
+    var out = [el.id, attr(el, "class"), attr(el, "name")];
+    for (var i = 0; i < el.attributes.length && i < 40; i++) {
+      var a = el.attributes[i];
+      if (a.name.indexOf("data-") === 0) out.push(a.name.slice(5), String(a.value).slice(0, 100));
+    }
+    return W(out.filter(Boolean).join(" "), 600);
+  }
+  function iconsOf(el) {
+    var out = [attr(el, "title")], q = inForm(el, "img[alt],svg title,[aria-label],[title]");
+    for (var i = 0; i < q.length && i < 10; i++) {
+      var e = q[i];
+      out.push(e.localName === "title" ? e.textContent : e.getAttribute("aria-label") || e.getAttribute("alt") || e.getAttribute("title"));
+    }
+    return W(out.filter(Boolean).join(" "), 200);
+  }
+  function isText(el) {
+    var t = el.localName;
+    if (t === "input") return !/^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/.test(el.type);
+    return t === "textarea" || el.isContentEditable;
+  }
+  // The box of an element, its center, and what is on top at the center.
+  function where(el) {
+    var b = el.getBoundingClientRect(), vw = innerWidth, vh = innerHeight;
+    var cx = b.left + b.width / 2, cy = b.top + b.height / 2;
+    var o = { x: b.left, y: b.top, w: b.width, h: b.height, cx: cx, cy: cy, vw: vw, vh: vh };
+    if (!shown(el) || b.width <= 0 || b.height <= 0) { o.hidden = true; return o; }
+    if (cx < 0 || cy < 0 || cx >= vw || cy >= vh) { o.hidden = true; return o; }
+    var hit = document.elementFromPoint(cx, cy);
+    if (!hit || (hit !== el && !el.contains(hit) && hit.control !== el)) o.covered = hit ? (nameOf(hit) || hit.localName) : "";
+    return o;
+  }
+  function facts(el) {
+    var t = el.localName, form = el.form || el.closest("form");
+    var submit = !!form && submitter(el);
+    var action = "", method = "", over = "", fields = [], compose = false, sub = "";
+    if (form) {
+      // A submit button's formaction and formmethod win; Enter uses the default button's.
+      var src = submit ? el : defaultButton(form);
+      if (src && !submit) sub = W([nameOf(src), src.localName === "input" ? src.value : "", tokensOf(src)].join(" "), 300);
+      action = abs((src && attr(src, "formaction").trim()) || formGet(form, "action") || location.href);
+      method = String((src && attr(src, "formmethod").trim()) || formGet(form, "method") || "get").trim().toLowerCase();
+      // The form's own controls, from this world's getter: fields outside it with form="id" count.
+      var ctl = formGet(form, "elements") || [];
+      for (var i = 0; i < ctl.length && i < 1000; i++) {
+        var c = ctl[i], cn = c.localName, ct = String(c.type || "").toLowerCase();
+        if (cn === "input" && ct === "hidden") { if (!over && attr(c, "name") === "_method") over = String(c.value).trim().toLowerCase(); continue; }
+        if (c !== el && fields.length < 50 && (cn === "textarea" || cn === "select" || (cn === "input" && !/^(button|submit|reset|image)$/.test(ct)))) fields.push(fieldOf(c, true));
+      }
+      // Editable boxes are not form controls: the ones inside it.
+      var eb = inForm(form, "[contenteditable]");
+      for (var q = 0; q < eb.length && fields.length < 50; q++) if (eb[q] !== el) fields.push(fieldOf(eb[q], true));
+    }
+    // The target's form, dialog or section: its text (an amount near a total) and a filled text box.
+    var box = form || el.closest("dialog,[role=dialog],section,article,aside,main") || el.parentElement;
+    if (box) {
+      var eds = inForm(box, "textarea,[contenteditable]");
+      for (var j = 0; j < eds.length && j < 50 && !compose; j++) compose = eds[j] !== el && filled(eds[j]);
+    }
+    var pf = [], ins = document.getElementsByTagName("input");
+    for (var k = 0; k < ins.length && pf.length < 300; k++) if (ins[k].type !== "hidden") pf.push(fieldOf(ins[k]));
+    var ce = el.isContentEditable === true;
+    return {
+      tag: t, me: fieldOf(el, true), role: roleOf(el), name: nameOf(el), icons: iconsOf(el),
+      value: t === "input" && /^(button|submit|reset)$/.test(el.type) ? W(el.value, 100) : "",
+      tokens: tokensOf(el), href: t === "a" ? abs(attr(el, "href")) : "",
+      editable: t === "textarea" || ce, field: t === "select" || (t === "input" && !/^(button|submit|reset|image)$/.test(el.type)) || t === "textarea" || ce,
+      submit: submit, in_form: !!form, action: action, method: method, override_method: W(over, 20), submitter: sub,
+      fields: fields, compose: compose, nearby: box ? textOf(box, 2000) : "",
+      hosts: pageHosts(), apple_pay: !!document.querySelector("apple-pay-button,.apple-pay-button,[class*=apple-pay],[data-apple-pay]"),
+      page_fields: pf,
+    };
+  }
+  // Watch the page for changes from now on (the "changed: dom" in the state after an action).
+  function watch() {
+    if (S.mo) S.mo.disconnect();
+    S.dirty = false;
+    S.last = performance.now();
+    S.mo = new MutationObserver(function () { S.dirty = true; S.last = performance.now(); });
+    S.mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    // A busy page must not pay for this for long: it stops on its own after 15 s.
+    var mo = S.mo;
+    setTimeout(function () { mo.disconnect(); }, 15000);
+  }
+
+  if (OP === "facts") {
+    var fref = S.refs.get(A.id), fel = fref && fref.deref();
+    if (!fel || !fel.isConnected) return JSON.stringify({ gone: true });
+    if (A.scroll) fel.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    var w = where(fel), text = isText(fel);
+    // Right before typing: the cursor goes into the field, with its old text selected (it is replaced).
+    if (A.prep && !w.hidden && w.covered === undefined && text) {
+      fel.focus({ preventScroll: true });
+      if (A.prep === "focus") {
+        if (typeof fel.select === "function") fel.select();
+        else { var rg = document.createRange(); rg.selectNodeContents(fel); var sel = getSelection(); sel.removeAllRanges(); sel.addRange(rg); }
+      }
+      var focused = document.activeElement === fel;
+      // Looked at again after the focus, which page script may answer by changing things.
+      w = where(fel);
+      w.focused = focused;
+    }
+    w.text = text;
+    w.facts = facts(fel);
+    if (A.watch) watch();
+    return JSON.stringify(w);
+  }
+  if (OP === "state") {
+    var st = { dirty: !!S.dirty, quiet: S.last ? Math.round(performance.now() - S.last) : 100000, focus: focus(), els: A.els ? controls(60, true) : [], s: scroll() };
+    if (A.end && S.mo) { S.mo.disconnect(); S.mo = null; }
+    return JSON.stringify(st);
+  }
+
+  // A hidden page's settle check (Rust polls it; no page timer is waited on). It counts DOM changes
+  // from the first call on and the resources fetched so far. A.end stops the watching.
+  if (OP === "settle") {
+    if (!S.sm) {
+      S.muts = 0;
+      S.sm = new MutationObserver(function (r) { S.muts += r.length; });
+      S.sm.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      var sm = S.sm;
+      setTimeout(function () { sm.disconnect(); }, 15000); // a busy page must not pay for this for long
+    }
+    var sres = JSON.stringify({ res: performance.getEntriesByType("resource").length, muts: S.muts, done: document.readyState === "complete" });
+    if (A.end && S.sm) { S.sm.disconnect(); S.sm = null; }
+    return sres;
+  }
+  if (OP === "read") {
+    var tx = pageText(A.max);
+    var els = A.elements ? controls(250, false) : [];
+    return JSON.stringify({ text: tx.text, trunc: tx.trunc, els: els, frames: frames(), focus: focus(), s: scroll() });
+  }
+  if (OP === "rects") return JSON.stringify(rects());
+  if (OP === "scroll") {
+    if (A.id) {
+      var ref = S.refs.get(A.id), el = ref && ref.deref();
+      if (!el || !el.isConnected) return JSON.stringify({ gone: true });
+      el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    } else {
+      window.scrollBy({ top: A.dy, left: 0, behavior: "instant" });
+    }
+    return JSON.stringify({ els: controls(60, true), focus: focus(), s: scroll() });
+  }
+  return JSON.stringify({ bad: true });
+})

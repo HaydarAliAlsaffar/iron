@@ -1,0 +1,27 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "The popover webview (overlay.rs): Iron's own UI, on the app origin only. It gets just what the popovers need: its own four commands, the lists the rule log and downloads show, the password pairing, picker and save bar answers, and event listening. No tab, navigation, history, Claude or agent-switch command. Tab webviews get no capability at all.",
+  "webviews": ["overlay"],
+  "local": true,
+  "permissions": [
+    "allow-overlay-state",
+    "allow-overlay-size",
+    "allow-overlay-close",
+    "allow-list-downloads",
+    "allow-show-download",
+    "allow-rule-log",
+    "allow-allow-rule",
+    "allow-agent-log",
+    "allow-agent-borrows",
+    "allow-agent-revoke",
+    "allow-pw-pair-code",
+    "allow-pw-pair-cancel",
+    "allow-pw-pick",
+    "allow-pw-pick-cancel",
+    "allow-pw-save",
+    "allow-pw-save-no",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

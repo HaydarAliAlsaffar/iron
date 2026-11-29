@@ -1,0 +1,12 @@
+   1 Brave Browser
+   4 Brave Browser Helper (Aperitif Renderer)
+   5 Brave Browser Helper (Aperitif)
+   1 Google Chrome
+   5 Google Chrome Helper (Aperitif)
+   1 SafariBookmarksSyncAgent
+   5 chrome_crashpad_handler
+   1 com.apple.Safari.SafeBrowsing.Service
+   4 com.apple.SafariPlatformSupport.Helper
+   2 com.apple.WebKit.GPU
+   2 com.apple.WebKit.Networking
+   1 com.apple.WebKit.WebContent.EnhancedSecurity

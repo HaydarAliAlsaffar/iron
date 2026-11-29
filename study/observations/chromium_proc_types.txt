@@ -1,0 +1,8 @@
+   4 --type=gpu-process
+  12 --type=renderer
+  26 --type=utility
+   3 --utility-sub-type=audio.mojom.AudioService
+   4 --utility-sub-type=network.mojom.NetworkService
+  14 --utility-sub-type=node.mojom.NodeService
+   2 --utility-sub-type=storage.mojom.StorageService
+   3 --utility-sub-type=video_capture.mojom.VideoCaptureService

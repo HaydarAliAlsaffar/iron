@@ -1,0 +1,121 @@
+<script lang="ts">
+  // Ask Claude about the page in the active tab. The page text is read by Rust only when you press
+  // Ask. The answer comes from Rust on a Channel, piece by piece, and is shown as plain text only
+  // (never HTML or Markdown): Claude's answer can repeat page text, and page text is untrusted.
+  // The run lives in claudeTask.svelte.ts, not here, so closing the pane does not lose it: the
+  // chrome shows a pill for it and this pane shows it again when it opens.
+  // An answer belongs to one tab and one document: App.svelte tells the task (claudeTask.svelte.ts)
+  // about every tab or page change, also while this pane is closed, and the task drops the answer.
+  // "Let Claude act" (off each time the pane opens) picks agent mode for the next question: Claude
+  // gets Iron's agent tools instead of the page text, the tab is shared with it, and Iron asks before
+  // risky steps in its own confirm bar. Its run belongs to the task, not the page, so a tab switch or
+  // a new page does not stop or clear it.
+  import { onMount } from 'svelte';
+  import { task, ask as send, stop, sync } from './claudeTask.svelte';
+
+  let { tab, url, doc, title }: { tab: number | null; url: string; doc: number; title: string } = $props();
+  let question = $state('');
+  let act = $state(false);
+
+  onMount(() => {
+    sync();
+  });
+
+  let log: HTMLDivElement | undefined = $state();
+
+  function ask() {
+    if (task.busy || tab === null || !question.trim()) return;
+    send({ tab, url, doc, title, question, act });
+    question = '';
+  }
+
+  function keys(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      ask();
+    }
+  }
+
+  // Keep the newest words in view as they stream in, unless Ali scrolled up to read.
+  let pinned = true;
+  $effect(() => {
+    void task.answer, task.history.length, task.question;
+    if (log && pinned) log.scrollTop = log.scrollHeight;
+  });
+</script>
+
+<div class="pane claude">
+  <div class="log" bind:this={log} onscroll={() => log && (pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 24)} aria-live="polite" aria-busy={task.busy}>
+    {#each task.history as t}
+      {#if t.q}<div class="me">{t.q}</div>{/if}
+      {#if t.a}<div class="reply">{t.a}</div>{/if}
+      {#if t.note}<p class="note">{t.note}</p>{/if}
+    {/each}
+    {#if task.question}<div class="me">{task.question}</div>{/if}
+    {#if task.answer || task.busy}<div class="reply answer">{task.answer}</div>{/if}
+    {#if task.busy || task.pill !== 'none'}
+      <p class="state" role="status"><span class="dot" class:off={!task.busy}></span><span class="st">{task.busy ? (task.acting ? 'Working in' : 'Reading') : task.pill === 'done' ? 'Finished in' : 'Stopped in'} {task.title || 'the tab'}</span></p>
+    {/if}
+    {#if task.note}<p class="note" role="status">{task.note}</p>{/if}
+    {#if !task.history.length && !task.question && !task.answer && !task.busy && !task.note}
+      <div class="empty">
+        <p>Ask about this page</p>
+        <p class="hint">Or turn on Let Claude act and say what to do.</p>
+      </div>
+    {:else if task.answer || task.history.length}
+      <span class="hint">Answers can repeat what the page says.</span>
+    {/if}
+  </div>
+  <div class="box" class:acting={act}>
+    <textarea aria-label="Message" placeholder={act ? 'What should Claude do in this tab?' : 'Ask about this page'} rows="2" maxlength="2000" spellcheck="true" bind:value={question} onkeydown={keys}></textarea>
+    {#if task.busy}
+      <button class="send" aria-label="Stop" title="Stop" onclick={stop}><span class="sq"></span></button>
+    {:else}
+      <button class="send" aria-label={act ? 'Ask Claude to do it' : 'Ask'} title={act ? 'Ask Claude to do it' : 'Ask'} disabled={tab === null || !question.trim()} onclick={ask}>
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    {/if}
+  </div>
+  <div class="under">
+    <label class="mode">
+      <input type="checkbox" role="switch" bind:checked={act} disabled={task.busy} />
+      <span>Let Claude act</span>
+    </label>
+    <span class="hint">{act ? 'Clicks and types here. Asks first on risky steps.' : 'Sends this page’s text to Claude.'}</span>
+  </div>
+</div>
+
+<style>
+  .claude { gap: 8px; }
+  .log { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 4px 2px 8px; }
+  .me { align-self: flex-end; max-width: 85%; padding: 8px 12px; border-radius: 14px; background: var(--field); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; user-select: text; cursor: text; }
+  .reply { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; user-select: text; cursor: text; padding: 0 2px; }
+  .box { flex: none; display: flex; align-items: flex-end; gap: 6px; padding: 6px 6px 6px 10px; border-radius: 12px; background: var(--field); box-shadow: inset 0 0 0 1px var(--hairline); transition: box-shadow 0.15s ease-out; }
+  .box:focus-within { box-shadow: inset 0 0 0 1px var(--accent); }
+  textarea { flex: 1; min-width: 0; resize: none; font: inherit; color: inherit; padding: 4px 0; border: 0; background: none; outline: none; max-height: 140px; }
+  textarea::placeholder { color: var(--text-2); }
+  .send { flex: none; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; background: var(--text); color: var(--page); }
+  .send:disabled { background: var(--hairline); color: var(--text-2); }
+  .send:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .sq { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+  .under { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px; min-width: 0; }
+  .under .hint { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mode { flex: none; display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .mode input { appearance: none; position: relative; width: 28px; height: 16px; margin: 0; border-radius: 8px; background: var(--hairline); transition: background-color 0.15s ease-out; }
+  .mode input::after { content: ''; position: absolute; left: 2px; top: 2px; width: 12px; height: 12px; border-radius: 6px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); transition: transform 0.15s ease-out; }
+  .mode input:checked { background: var(--accent); }
+  .mode input:checked::after { transform: translateX(12px); }
+  .mode input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .mode input:disabled { opacity: 0.35; }
+  .hint { margin: 0 2px; font-size: 11px; color: var(--text-2); }
+  .state { display: flex; align-items: center; gap: 6px; margin: 0 2px; font-size: 12px; color: var(--text-2); min-width: 0; }
+  .st { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .note { margin: 0 2px; font-size: 12px; color: var(--text-2); }
+  .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; text-align: center; color: var(--text-2); }
+  .empty p { margin: 0; }
+  .empty .hint { font-size: 12px; }
+  .dot { flex: none; width: 6px; height: 6px; border-radius: 3px; background: var(--accent); animation: pulse 1s ease-in-out infinite; }
+  .dot.off { animation: none; background: var(--text-2); }
+  @keyframes pulse { 50% { opacity: 0.25; } }
+  @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+</style>

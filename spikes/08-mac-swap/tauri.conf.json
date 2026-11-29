@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "mac-swap-spike",
+  "version": "0.0.1",
+  "identifier": "dev.spike.macswap",
+  "build": { "frontendDist": "./web" },
+  "app": { "windows": [] },
+  "bundle": { "active": false, "icon": ["icons/icon.png"] }
+}

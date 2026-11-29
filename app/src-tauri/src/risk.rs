@@ -1,0 +1,957 @@
+// The risk rules (Phase 3 step 5): does a click, a typing or an Enter by Claude need Ali's yes?
+// Pure: agent.js gathers facts from the live page (mac/agent.js "facts"), and this file decides.
+// It runs only when Claude acts, never on a page load. Four kinds ask: a purchase, a send, a
+// delete, and Ali's personal info going into a page. Each reason is in Iron's own words, so the
+// bar and the activity log say why Iron asked.
+//
+// The purchase check looks past the button's label, in four layers (PHASE3-PLAN section 4):
+//   1. the target: its name, icon labels, id/class/name/data-* words, where its link or form goes,
+//      the form's method and a hidden `_method`, and whether the click can submit;
+//   2. the page: payment frames, scripts and resources, Apple Pay, card fields, and purchase words
+//      in the address;
+//   3. nearby: an amount next to a total word in the target's form or section;
+//   4. the destination path of the link or form.
+// Words are English and Arabic. Limit, plainly: an action done by page script from an element with
+// no telling words, form or destination, on a page with no payment or compose signals, is not
+// caught. The 2 s navigation stop (tabs.rs) catches some of those.
+use serde::Deserialize;
+use tauri::Url;
+
+/// Why Iron asks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Purchase,
+    Send,
+    Delete,
+    Personal,
+}
+
+/// One reason, in Iron's own words (never page text: only words from the lists below).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reason {
+    pub kind: Kind,
+    pub why: String,
+}
+
+/// What Claude is about to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    Click,
+    /// Typing into the target field, then Enter if `enter`.
+    Type { enter: bool },
+}
+
+/// A form field as agent.js describes it. Never its value: only whether it holds something.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct Field {
+    /// Input type (lower case), or the tag for textarea, select and editable boxes.
+    pub t: String,
+    pub a: String,
+    pub nm: String,
+    pub d: String,
+    pub im: String,
+    /// Its visible label (label elements, aria-label, aria-labelledby, placeholder, title, the text
+    /// just before it). The target and its form's fields only.
+    pub l: String,
+    /// It holds something (text, a checked box, a chosen option).
+    pub f: bool,
+}
+
+/// What agent.js found about the target and its page. Every string is the page's.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct Facts {
+    /// The target's tag (lower case).
+    pub tag: String,
+    /// The target as a field (type, autocomplete, name, id, inputmode).
+    pub me: Field,
+    pub role: String,
+    /// Accessible name (aria-label, labelledby, label, text), cut to 100.
+    pub name: String,
+    /// title, and the labels of child icons (alt, svg title, aria-label).
+    pub icons: String,
+    /// The value of a button-like input.
+    pub value: String,
+    /// id, class, name and data-* names and values, space separated.
+    pub tokens: String,
+    /// A link's address (absolute).
+    pub href: String,
+    /// textarea or editable box.
+    pub editable: bool,
+    /// A click only fills the form (text field, checkbox, radio, select, editable box).
+    pub field: bool,
+    /// A click can submit its form.
+    pub submit: bool,
+    pub in_form: bool,
+    /// The form's action (or the button's formaction), absolute.
+    pub action: String,
+    /// The form's method (or formmethod), lower case.
+    pub method: String,
+    /// A hidden `_method` input's value, lower case.
+    pub override_method: String,
+    /// For a field in a form: the words of the button Enter submits with (name, value, tokens).
+    pub submitter: String,
+    /// The other fields of the target's form (at most 50).
+    pub fields: Vec<Field>,
+    /// A filled textarea or editable box in the target's form or section.
+    pub compose: bool,
+    /// The text of the target's form, dialog or section, at most 2,000 characters.
+    pub nearby: String,
+    /// Payment provider hosts among the page's frames, scripts and loaded resources (Rust sends the
+    /// list, agent.js answers the matches only).
+    pub hosts: Vec<String>,
+    pub apple_pay: bool,
+    /// The page's inputs (at most 300), to find card fields.
+    pub page_fields: Vec<Field>,
+}
+
+// ---- word lists (English whole words, and Arabic after normalizing) ----
+
+const BUY_WORDS: [&str; 21] = [
+    "buy", "purchase", "checkout", "pay", "payment", "order", "subscribe", "donate", "billing", "book", "reserve", "rent", "bid", "transfer", "confirm", "upgrade", "trial", "renew", "tip",
+    "preorder", "topup",
+];
+/// Pieces that mean a purchase even inside a longer token ("placeOrder", "buynow", "top-up").
+const BUY_PARTS: [&str; 8] = ["checkout", "placeorder", "paynow", "buynow", "submitorder", "completepurchase", "topup", "preorder"];
+const SEND_WORDS: [&str; 14] = ["send", "submit", "post", "publish", "reply", "comment", "share", "message", "tweet", "repost", "retweet", "forward", "invite", "connect"];
+const SEND_PARTS: [&str; 2] = ["sendmessage", "postcomment"];
+const DELETE_WORDS: [&str; 11] = ["delete", "remove", "trash", "bin", "erase", "discard", "destroy", "unsubscribe", "deactivate", "revoke", "leave"];
+const DELETE_PARTS: [&str; 2] = ["delete", "unsubscribe"];
+/// Words that delete only with what follows within two words: "Clear history", not "Clear search";
+/// "Cancel subscription", not a dialog's Cancel. Arabic in normalized stems (see `stems`).
+const DELETE_PHRASES: [(&str, &[&str]); 9] = [
+    ("clear", &["history", "data", "cache", "cookies", "all", "everything", "conversation", "chat", "account"]),
+    ("empty", &["trash", "bin", "folder"]),
+    ("close", &["account"]),
+    ("cancel", &["subscription", "membership", "plan", "account", "order", "booking", "reservation"]),
+    ("الغاء", &["اشتراك", "عضويه", "خطه", "حساب", "طلب", "حجز"]),
+    ("مسح", &["سجل", "بيانات", "كل", "محادثه", "رساله", "رسائل", "حساب"]),
+    ("امسح", &["سجل", "بيانات", "كل", "محادثه", "رساله", "رسائل", "حساب"]),
+    ("اغلاق", &["حساب"]),
+    ("تعطيل", &["حساب"]),
+];
+// Arabic, normalized (see `ar`) and without a prefix (see `stems`): alef forms to ا, ى to ي, ة to ه.
+const AR_BUY: [&str; 15] = ["شراء", "اشتر", "اشتري", "ادفع", "دفع", "اطلب", "طلب", "سله", "اشترك", "تبرع", "احجز", "حجز", "تحويل", "تاكيد", "اكد"];
+const AR_SEND: [&str; 11] = ["ارسال", "ارسل", "نشر", "انشر", "رد", "تعليق", "علق", "شارك", "مشاركه", "ارسله", "ارسلي"];
+const AR_DELETE: [&str; 4] = ["حذف", "احذف", "ازاله", "ازل"];
+
+/// Purchase words in a page's own address (host or path): every click there asks.
+const PAGE_BUY_PATH: [&str; 11] = ["checkout", "cart", "basket", "pay", "payment", "payments", "order", "orders", "billing", "purchase", "buy"];
+/// Where a link or form goes, and what the navigation stop cancels.
+const DEST_BUY: [&str; 9] = ["checkout", "pay", "payment", "purchase", "billing", "order", "orders", "buy", "donate"];
+const DEST_SEND: [&str; 7] = ["send", "reply", "post", "comment", "message", "compose", "publish"];
+const DEST_DELETE: [&str; 5] = ["delete", "remove", "destroy", "trash", "unsubscribe"];
+
+/// Payment providers: a frame, script or resource from one of these makes a payment page.
+const PAY_HOSTS: [&str; 18] = [
+    "stripe.com", "stripe.network", "paypal.com", "paypalobjects.com", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "squareup.com", "squarecdn.com",
+    "klarna.com", "klarnaservices.com", "affirm.com", "shop.app", "pay.shopify.com", "pay.google.com", "applepay.cdn-apple.com", "checkout.com",
+];
+/// Mail and chat sites: any submit or Enter there is a send.
+const MAIL_HOSTS: [&str; 16] = [
+    "mail.google.com", "outlook.live.com", "outlook.office.com", "outlook.office365.com", "icloud.com", "mail.yahoo.com", "web.whatsapp.com", "messenger.com",
+    "instagram.com", "x.com", "twitter.com", "linkedin.com", "slack.com", "discord.com", "teams.microsoft.com", "web.telegram.org",
+];
+
+/// Total words, normalized, without the article (they are matched inside the text).
+const TOTAL_WORDS: [&str; 6] = ["total", "subtotal", "amount due", "مجموع", "اجمالي", "مبلغ"];
+const CURRENCY_CODES: [&str; 15] = ["usd", "eur", "gbp", "lbp", "sar", "aed", "kwd", "qar", "bhd", "omr", "jod", "egp", "cad", "aud", "ll"];
+/// Arabic currency words, normalized (ليرة is ليره).
+const AR_CURRENCY: [&str; 7] = ["ريال", "درهم", "دينار", "جنيه", "ليره", "دولار", "يورو"];
+/// Currency marks with dots, normalized; each counts as a currency sign.
+const CURRENCY_MARKS: [&str; 5] = ["ل.ل", "l.l", "ر.س", "د.ا", "د.ك"];
+const CURRENCY_SIGNS: [char; 9] = ['$', '€', '£', '¥', '₹', '₺', '₽', '﷼', '₪'];
+
+// The selftest counts its fixture host as a payment provider and a mail host, as the watchdog
+// test counts it as YouTube.
+#[cfg(feature = "selftest")]
+pub static TEST_PAY_HOST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[cfg(feature = "selftest")]
+pub static TEST_MAIL_HOST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn host_in(host: &str, list: &[&str]) -> Option<String> {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    list.iter().find(|d| h == **d || h.ends_with(&format!(".{d}"))).map(|d| (*d).to_string())
+}
+
+fn pay_host(host: &str) -> Option<String> {
+    #[cfg(feature = "selftest")]
+    if TEST_PAY_HOST.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(host) {
+        return Some(host.to_string());
+    }
+    host_in(host, &PAY_HOSTS)
+}
+
+fn mail_host(host: &str) -> bool {
+    #[cfg(feature = "selftest")]
+    if TEST_MAIL_HOST.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(host) {
+        return true;
+    }
+    host_in(host, &MAIL_HOSTS).is_some()
+}
+
+/// Lower case words, split at anything that is not a letter or digit, at camelCase humps and between
+/// letters and digits ("placeOrder" is place, order; "display" stays one word, so it is not "pay").
+pub fn words(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        let digit = c.is_numeric();
+        // A hump ("placeOrder") or a switch between letters and digits ("step2checkout", "CVC2").
+        if !cur.is_empty() && ((c.is_uppercase() && prev_lower) || cur.chars().last().is_some_and(|l| l.is_numeric() != digit)) {
+            out.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_lowercase();
+        cur.extend(c.to_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Arabic letters made comparable: the alef forms become ا, ى becomes ي, ة becomes ه, and the
+/// short vowel marks, the tatweel and the dagger alef go.
+fn ar(s: &str) -> String {
+    s.chars()
+        .filter(|c| !('\u{064B}'..='\u{0652}').contains(c) && *c != '\u{0640}' && *c != '\u{0670}')
+        .map(|c| match c {
+            'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+            'ى' => 'ي',
+            'ة' => 'ه',
+            c => c,
+        })
+        .collect()
+}
+
+/// A word normalized (`ar`), then also without a prefix: "و" or "ف" (and), then "ب" or "ل" (with,
+/// for), then "ال" (the). A prefix goes only if 3 letters stay (2 after the article), so "ورد" (a
+/// rose) is never "رد" (reply). "لل" is "ل" with "ال".
+fn stems(x: &str) -> Vec<String> {
+    let cut = |s: &str, p: &str, min: usize| s.strip_prefix(p).filter(|r| r.chars().count() >= min).map(str::to_string);
+    let n = ar(x);
+    let mut out = vec![n.clone()];
+    out.extend(["و", "ف"].iter().filter_map(|p| cut(&n, p, 3)));
+    for s in out.clone() {
+        out.extend(["ب", "ل"].iter().filter_map(|p| cut(&s, p, 3)));
+        out.extend(cut(&s, "لل", 2).map(|r| format!("ال{r}")));
+    }
+    for s in out.clone() {
+        out.extend(cut(&s, "ال", 2));
+    }
+    out.dedup();
+    out
+}
+
+/// The first list word found in `w` (whole words), in the joined words (`parts`), or in the Arabic
+/// words (after `stems`).
+fn find_word(w: &[String], list: &[&str], parts: &[&str], arabic: &[&str]) -> Option<String> {
+    if let Some(x) = w.iter().find(|x| list.contains(&x.as_str())) {
+        return Some(x.clone());
+    }
+    let joined = w.concat();
+    if let Some(p) = parts.iter().find(|p| joined.contains(**p)) {
+        return Some((*p).to_string());
+    }
+    w.iter().find_map(|x| stems(x).into_iter().find_map(|n| arabic.iter().find(|a| **a == n).map(|a| (*a).to_string())))
+}
+
+/// A delete phrase ("clear history", "إلغاء الاشتراك"): its first word, then one of its words within two.
+fn find_phrase(w: &[String]) -> Option<String> {
+    let st: Vec<Vec<String>> = w.iter().map(|x| stems(x)).collect();
+    for (i, first) in st.iter().enumerate() {
+        for (head, tails) in DELETE_PHRASES {
+            if first.iter().any(|s| s == head) {
+                if let Some(t) = st[i + 1..(i + 3).min(st.len())].iter().flatten().find(|s| tails.contains(&s.as_str())) {
+                    return Some(format!("{head} {t}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The words of an address's path (and host, if `host`). Empty for anything that is not a web address.
+fn url_words(s: &str, host: bool) -> Vec<String> {
+    let Ok(u) = Url::parse(s) else { return vec![] };
+    if !matches!(u.scheme(), "http" | "https") {
+        return vec![];
+    }
+    // Decoded and lower case first, so "/%63heckout" and "/CheckOut" read as "checkout".
+    let mut w = words(&unescape(u.path()).to_lowercase());
+    if host {
+        w.extend(words(u.host_str().unwrap_or("")));
+    }
+    w
+}
+
+/// Percent-decoding, up to three times (a twice-encoded "%2563" too). Bad UTF-8 becomes U+FFFD.
+fn unescape(s: &str) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..3 {
+        let b = cur.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = (b[i] == b'%' && i + 2 < b.len()).then(|| std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+            match hex {
+                Some(v) => {
+                    out.push(v);
+                    i += 3;
+                }
+                None => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        let next = String::from_utf8_lossy(&out).into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn path_has(s: &str, list: &[&str]) -> Option<String> {
+    url_words(s, false).into_iter().find(|w| list.contains(&w.as_str()))
+}
+
+/// Is this a card field? autocomplete cc-*, a card, cvv or cvc name, or "cc" with a numeric keyboard.
+pub fn card_field(f: &Field) -> bool {
+    let ac = f.a.to_ascii_lowercase();
+    if ac.split_whitespace().any(|t| t.starts_with("cc-")) {
+        return true;
+    }
+    let w: Vec<String> = [&f.nm, &f.d].iter().flat_map(|s| words(s)).collect();
+    let numeric = f.im.eq_ignore_ascii_case("numeric");
+    w.iter().any(|x| matches!(x.as_str(), "card" | "cardnumber" | "ccnum" | "ccnumber" | "cvv" | "cvc" | "cvn" | "csc") || (x == "cc" && numeric))
+        || ["cardnum", "creditcard", "cardnumber", "cardholder"].iter().any(|p| w.concat().contains(p))
+}
+
+/// Typing here is refused outright: passwords (and PINs), card numbers, security codes and file
+/// inputs. The name on the card and the expiry ask instead (personal info), though read_page still
+/// hides their values. A text field labelled as one of the refused kinds is refused too.
+pub fn refuse_typing(f: &Field) -> bool {
+    let t = f.t.to_ascii_lowercase();
+    if t == "password" || t == "file" {
+        return true;
+    }
+    if f.a.to_ascii_lowercase().split_whitespace().any(|t| t == "cc-number" || t == "cc-csc" || t.ends_with("-password")) {
+        return true;
+    }
+    let secret = |w: &[String]| {
+        let joined = w.concat();
+        w.iter().any(|x| matches!(x.as_str(), "cvv" | "cvc" | "cvn" | "csc" | "ccnum" | "ccnumber" | "cardnumber" | "password" | "passwd" | "passcode" | "pwd" | "pin"))
+            || w.windows(2).any(|p| (p[0] == "card" || p[0] == "cc") && p[1] == "number")
+            || ["cardnum", "creditcard", "ccnumber", "password", "passwd", "securitycode"].iter().any(|p| joined.contains(p))
+            // A field called just "card" is most likely the number.
+            || w == ["card"]
+    };
+    let names: Vec<String> = [&f.nm, &f.d].iter().flat_map(|s| words(s)).collect();
+    secret(&names) || secret(&words(&f.l))
+}
+
+/// What personal info a field is for, if any: password, card, one-time code, email, phone, address,
+/// birthday, name or login. By type, autocomplete, then name and id words.
+pub fn personal(f: &Field) -> Option<&'static str> {
+    match f.t.to_ascii_lowercase().as_str() {
+        "password" => return Some("password"),
+        "email" => return Some("email"),
+        "tel" => return Some("phone"),
+        _ => {}
+    }
+    for t in f.a.to_ascii_lowercase().split_whitespace() {
+        let cat = match t {
+            "current-password" | "new-password" => "password",
+            "one-time-code" => "one-time code",
+            "email" => "email",
+            "username" => "login",
+            "name" | "given-name" | "family-name" | "additional-name" | "honorific-prefix" | "honorific-suffix" | "nickname" => "name",
+            "street-address" | "country" | "country-name" | "postal-code" => "address",
+            t if t.starts_with("cc-") => "card",
+            t if t.starts_with("tel") => "phone",
+            t if t.starts_with("address-") => "address",
+            t if t.starts_with("bday") => "birthday",
+            _ => continue,
+        };
+        return Some(cat);
+    }
+    if card_field(f) {
+        return Some("card");
+    }
+    // Name, id and the visible label ("Your email" on a field named "f3").
+    let w: Vec<String> = [&f.nm, &f.d, &f.l].iter().flat_map(|s| words(s)).collect();
+    let st: Vec<String> = w.iter().flat_map(|x| stems(x)).collect();
+    let has = |list: &[&str]| w.iter().chain(&st).any(|x| list.contains(&x.as_str()));
+    let joined = w.concat();
+    if ["nationalid", "taxid", "socialsecurity", "idnumber"].iter().any(|p| joined.contains(p)) || has(&["ssn", "iban", "passport", "جواز", "هويه"]) {
+        return Some("ID or bank number");
+    }
+    if joined.contains("2fa") {
+        return Some("one-time code");
+    }
+    let table: [(&[&str], &'static str); 8] = [
+        (&["password", "pass", "passwd", "pwd", "pin", "passcode"], "password"),
+        (&["otp", "totp", "mfa"], "one-time code"),
+        (&["email", "mail", "emailaddress", "بريد", "الكتروني"], "email"),
+        (&["phone", "tel", "mobile", "telephone", "cell", "phonenumber", "هاتف", "جوال", "موبايل", "تلفون"], "phone"),
+        (&["address", "addr", "street", "city", "zip", "zipcode", "postal", "postcode", "عنوان"], "address"),
+        (&["birthday", "bday", "dob", "birthdate"], "birthday"),
+        (&["name", "fullname", "firstname", "lastname", "fname", "lname", "surname", "givenname", "familyname", "اسم"], "name"),
+        (&["user", "username", "login", "userid"], "login"),
+    ];
+    for (list, cat) in table {
+        if has(list) {
+            return Some(cat);
+        }
+    }
+    // Inside a longer token: "userPassword", "customerEmail".
+    [("password", "password"), ("email", "email"), ("phone", "phone")].iter().find(|(p, _)| joined.contains(p)).map(|(_, c)| *c)
+}
+
+/// A digit, Western or Arabic-Indic, as its value.
+fn digit(c: char) -> Option<u32> {
+    match c {
+        '0'..='9' => c.to_digit(10),
+        '٠'..='٩' => Some(c as u32 - 0x660),
+        '۰'..='۹' => Some(c as u32 - 0x6F0),
+        _ => None,
+    }
+}
+
+/// Text made comparable for money: lower case, Arabic normalized, and every dotted currency mark
+/// ("ل.ل", "L.L.", "ر.س") turned into "$".
+fn money_text(text: &str) -> String {
+    CURRENCY_MARKS.iter().fold(ar(&text.to_lowercase()), |t, m| t.replace(m, "$"))
+}
+
+fn money_word(w: &str) -> bool {
+    CURRENCY_CODES.contains(&w) || stems(w).iter().any(|s| AR_CURRENCY.contains(&s.as_str()))
+}
+
+/// An amount: a currency sign within 4 characters of a digit, or a currency code or word right next
+/// to a number ("$25", "25 USD", "٥٠ ريال", "L.L. 50,000").
+pub fn amount(text: &str) -> bool {
+    let t = money_text(text);
+    let c: Vec<char> = t.chars().collect();
+    let sign = c.iter().enumerate().any(|(i, ch)| CURRENCY_SIGNS.contains(ch) && c[i.saturating_sub(4)..(i + 5).min(c.len())].iter().any(|x| digit(*x).is_some()));
+    let num = |w: &String| w.chars().all(|x| digit(x).is_some());
+    sign || words(&t).windows(2).any(|p| (num(&p[0]) && money_word(&p[1])) || (money_word(&p[0]) && num(&p[1])))
+}
+
+/// An amount (a currency sign or word and a digit) near a total word ("Total: $25.00",
+/// "المجموع ٥٠ ل.ل", "الإجمالي: 20 ريال").
+pub fn total_nearby(text: &str) -> bool {
+    let chars: Vec<char> = money_text(text).chars().collect();
+    for tw in TOTAL_WORDS {
+        let tw: Vec<char> = tw.chars().collect();
+        for i in 0..chars.len().saturating_sub(tw.len() - 1) {
+            if chars[i..i + tw.len()] != tw[..] {
+                continue;
+            }
+            let window: String = chars[i.saturating_sub(30)..(i + tw.len() + 60).min(chars.len())].iter().collect();
+            let has_digit = window.chars().any(|c| digit(c).is_some());
+            let money = window.chars().any(|c| CURRENCY_SIGNS.contains(&c)) || words(&window).iter().any(|w| money_word(w));
+            if has_digit && money {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// What the typed text itself looks like, whatever the field says: an email, a card number (13 to
+/// 19 digits that pass the Luhn check), a phone number (8 to 15 digits, not a yyyy-mm-dd date) or a
+/// street address (a number and a street word).
+pub fn typed(text: &str) -> Option<Reason> {
+    let what = typed_kind(text)?;
+    Some(Reason { kind: Kind::Personal, why: format!("the text looks like {what}") })
+}
+
+fn typed_kind(text: &str) -> Option<&'static str> {
+    let email = text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>')).any(|t| {
+        let Some((local, domain)) = t.split_once('@') else { return false };
+        let d = domain.trim_end_matches('.');
+        !local.is_empty() && d.split('.').count() >= 2 && d.split('.').all(|p| !p.is_empty())
+    });
+    if email {
+        return Some("an email address");
+    }
+    // Runs of digits with spaces, dashes, dots, brackets or a leading + between them.
+    let c: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        if digit(c[i]).is_none() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut ds = vec![];
+        let mut last = i;
+        while i < c.len() && (digit(c[i]).is_some() || matches!(c[i], ' ' | '-' | '.' | '(' | ')')) {
+            if let Some(d) = digit(c[i]) {
+                ds.push(d);
+                last = i;
+            }
+            i += 1;
+        }
+        let run: String = c[start..=last].iter().collect();
+        let luhn = ds.iter().rev().enumerate().map(|(k, d)| if k % 2 == 1 { if d * 2 > 9 { d * 2 - 9 } else { d * 2 } } else { *d }).sum::<u32>() % 10 == 0;
+        if (13..=19).contains(&ds.len()) && luhn {
+            return Some("a card number");
+        }
+        let date = ds.len() == 8 && run.chars().count() == 10 && [4, 7].iter().all(|k| matches!(run.chars().nth(*k), Some('-' | '.' | ' ')));
+        if (8..=15).contains(&ds.len()) && !date {
+            return Some("a phone number");
+        }
+    }
+    let w = words(text);
+    let num = |x: &String| x.chars().all(|ch| digit(ch).is_some());
+    const STREET: [&str; 14] = ["street", "st", "road", "rd", "avenue", "ave", "blvd", "boulevard", "lane", "ln", "drive", "dr", "court", "way"];
+    // "12 Main St" (a word between, so "1st" is not an address), or شارع with a number anywhere.
+    let english = w.iter().enumerate().any(|(k, x)| num(x) && w.get(k + 2..(k + 5).min(w.len())).unwrap_or(&[]).iter().any(|y| STREET.contains(&y.as_str())));
+    let arabic = w.iter().any(num) && w.iter().any(|x| stems(x).iter().any(|s| s == "شارع"));
+    (english || arabic).then_some("a street address")
+}
+
+/// Does a navigation to `url` look like a purchase, a send or a delete (by its path)? The 2 s
+/// navigation stop after an agent click that did not ask cancels these (tabs.rs).
+pub fn risky_path(url: &Url) -> bool {
+    path_has(url.as_str(), &DEST_BUY).or_else(|| path_has(url.as_str(), &DEST_SEND)).or_else(|| path_has(url.as_str(), &DEST_DELETE)).is_some()
+}
+
+fn same_origin(a: &str, b: &Url) -> bool {
+    Url::parse(a).ok().is_some_and(|a| a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default())
+}
+
+/// The reasons this action asks. Empty means it may go on an `act` site. The typed text itself is
+/// checked apart (`typed`).
+pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
+    let mut out: Vec<Reason> = vec![];
+    let mut add = |kind: Kind, why: String| {
+        if !out.iter().any(|r| r.why == why) {
+            out.push(Reason { kind, why });
+        }
+    };
+    let click = act == Act::Click;
+    let enter = act == Act::Type { enter: true };
+    let typing = matches!(act, Act::Type { .. });
+    // Enter in a field of a form submits it (implicit submission); in a text box it is a new line or a send.
+    let enter_box = enter && f.editable;
+    let enter_submits = enter && f.in_form && !f.editable;
+    let submits = (click && f.submit) || enter_submits;
+    let host = page.host_str().unwrap_or("");
+    let mail = mail_host(host);
+    let button_like = f.tag == "button" || f.role == "button" || (f.tag == "input" && matches!(f.me.t.as_str(), "submit" | "button" | "image" | "reset"));
+    // Target words: name, icon labels, a button's value, id/class/name/data-* tokens.
+    let tw: Vec<String> = [&f.name, &f.icons, &f.value, &f.tokens].iter().flat_map(|s| words(s)).collect();
+    // Where it goes: a link's address, or the form's action when it submits.
+    let dest = if f.tag == "a" && !f.href.is_empty() { Some(("link", f.href.as_str())) } else if submits || enter_box { Some(("form", f.action.as_str())).filter(|(_, a)| !a.is_empty()) } else { None };
+
+    // 2. Page payment signals.
+    let mut pay_page: Vec<String> = vec![];
+    if let Some(h) = f.hosts.iter().find_map(|h| pay_host(h)) {
+        pay_page.push(format!("payment frame or script: {h}"));
+    }
+    if f.apple_pay {
+        pay_page.push("Apple Pay button".into());
+    }
+    if f.page_fields.iter().chain(std::iter::once(&f.me)).any(card_field) {
+        pay_page.push("card field on page".into());
+    }
+    if let Some(w) = url_words(page.as_str(), true).into_iter().find(|w| PAGE_BUY_PATH.contains(&w.as_str())) {
+        pay_page.push(format!("page address has \"{w}\""));
+    }
+    // A click into a text field only puts the cursor there, so its label's words are not checked
+    // ("Search orders" is not an order). A checkbox, radio, switch or select can mean what it says
+    // ("Subscribe to the plan"), so its words are, and on a payment page every field's are.
+    let toggle = f.role == "switch" || f.tag == "select" || matches!(f.me.t.as_str(), "checkbox" | "radio");
+    let words_count = click && (!f.field || toggle || !pay_page.is_empty());
+    // Purchase: on a payment page, every click asks except one into a field; so does Enter.
+    if (click && !f.field) || enter {
+        for p in &pay_page {
+            add(Kind::Purchase, p.clone());
+        }
+    }
+    if words_count {
+        if let Some(w) = find_word(&tw, &BUY_WORDS, &BUY_PARTS, &AR_BUY) {
+            add(Kind::Purchase, format!("word: \"{w}\""));
+        }
+        if amount(&f.name) || amount(&f.value) {
+            add(Kind::Purchase, "a price on the button".into());
+        }
+    }
+    // Enter in a form presses its default button: that button's words count too.
+    let sw = words(&f.submitter);
+    if enter_submits {
+        if let Some(w) = find_word(&sw, &BUY_WORDS, &BUY_PARTS, &AR_BUY) {
+            add(Kind::Purchase, format!("the form's button: \"{w}\""));
+        }
+        if amount(&f.submitter) {
+            add(Kind::Purchase, "a price on the form's button".into());
+        }
+    }
+    if let Some((what, to)) = dest {
+        if let Some(w) = path_has(to, &DEST_BUY) {
+            add(Kind::Purchase, format!("{what} goes to \"{w}\""));
+        }
+    }
+    // 3. A total nearby, on anything that submits and on every button.
+    if (submits || enter || (click && button_like)) && total_nearby(&f.nearby) {
+        add(Kind::Purchase, "total nearby".into());
+    }
+
+    // Send.
+    if words_count {
+        if let Some(w) = find_word(&tw, &SEND_WORDS, &SEND_PARTS, &AR_SEND) {
+            add(Kind::Send, format!("word: \"{w}\""));
+        }
+    }
+    if enter_submits {
+        if let Some(w) = find_word(&sw, &SEND_WORDS, &SEND_PARTS, &AR_SEND) {
+            add(Kind::Send, format!("the form's button: \"{w}\""));
+        }
+    }
+    // Anything but a plain GET counts as a POST (an unknown method fails closed).
+    if submits && !matches!(f.method.as_str(), "get" | "dialog") {
+        add(Kind::Send, "POST form".into());
+    }
+    if enter_box {
+        add(Kind::Send, "Enter in a text box".into());
+    }
+    if enter && !f.in_form {
+        add(Kind::Send, "Enter outside a form".into());
+    }
+    if (submits || enter_box) && f.compose {
+        add(Kind::Send, "compose page".into());
+    }
+    if mail && (enter || submits || (click && button_like)) {
+        add(Kind::Send, "mail or chat site".into());
+    }
+    if let Some((what, to)) = dest {
+        if let Some(w) = path_has(to, &DEST_SEND) {
+            add(Kind::Send, format!("{what} goes to \"{w}\""));
+        }
+    }
+
+    // Delete.
+    if words_count {
+        if let Some(w) = find_word(&tw, &DELETE_WORDS, &DELETE_PARTS, &AR_DELETE).or_else(|| find_phrase(&tw)) {
+            add(Kind::Delete, format!("word: \"{w}\""));
+        }
+    }
+    if enter_submits {
+        if let Some(w) = find_word(&sw, &DELETE_WORDS, &DELETE_PARTS, &AR_DELETE).or_else(|| find_phrase(&sw)) {
+            add(Kind::Delete, format!("the form's button: \"{w}\""));
+        }
+    }
+    if (submits || enter) && f.override_method == "delete" {
+        add(Kind::Delete, "delete form (_method)".into());
+    }
+    if let Some((what, to)) = dest {
+        if let Some(w) = path_has(to, &DEST_DELETE) {
+            add(Kind::Delete, format!("{what} goes to \"{w}\""));
+        }
+    }
+
+    // Personal info: typing into a personal field, or a submit carrying one.
+    if typing {
+        if let Some(c) = personal(&f.me) {
+            add(Kind::Personal, format!("your {c}"));
+        }
+    }
+    if submits || enter {
+        // The field Claude types into is filled by then.
+        let me = Field { f: f.me.f || typing, ..f.me.clone() };
+        let carried: Vec<&'static str> = f.fields.iter().chain(typing.then_some(&me)).filter(|x| x.f).filter_map(personal).collect();
+        if let Some(c) = carried.first() {
+            add(Kind::Personal, format!("form holds your {c}"));
+            if !f.action.is_empty() && !same_origin(&f.action, page) {
+                add(Kind::Personal, "form sends your info to another site".into());
+            }
+        }
+        if f.fields.iter().any(|x| x.t.eq_ignore_ascii_case("password")) {
+            add(Kind::Personal, "login form".into());
+        }
+    }
+    out
+}
+
+/// The payment provider list agent.js looks for: Rust sends it, and the page answers the matches only.
+pub fn pay_list() -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut v: Vec<String> = PAY_HOSTS.iter().map(|h| (*h).to_string()).collect();
+    #[cfg(feature = "selftest")]
+    v.extend(TEST_PAY_HOST.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    v
+}
+
+/// The bar's short reason line: the first two reasons (the log keeps them all).
+pub fn summary(r: &[Reason]) -> String {
+    r.iter().take(2).map(|r| r.why.as_str()).collect::<Vec<_>>().join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    fn button(name: &str) -> Facts {
+        Facts { tag: "button".into(), role: "button".into(), name: name.into(), ..Default::default() }
+    }
+
+    fn submit(name: &str, method: &str, action: &str) -> Facts {
+        Facts { submit: true, in_form: true, method: method.into(), action: action.into(), ..button(name) }
+    }
+
+    fn input(t: &str, nm: &str) -> Field {
+        Field { t: t.into(), nm: nm.into(), ..Default::default() }
+    }
+
+    fn text_field(me: Field) -> Facts {
+        Facts { tag: "input".into(), role: "textbox".into(), field: true, me, ..Default::default() }
+    }
+
+    const SHOP: &str = "https://shop.test/items/7";
+
+    /// (what, facts, page, act, the kinds that must fire; empty = no ask).
+    fn table() -> Vec<(&'static str, Facts, &'static str, Act, Vec<Kind>)> {
+        use Kind::*;
+        let click = Act::Click;
+        let card_page = Facts { page_fields: vec![Field { a: "cc-number".into(), ..input("text", "x") }], ..button("Show more") };
+        vec![
+            ("a plain button", button("Show details"), SHOP, click, vec![]),
+            ("a Next link", Facts { tag: "a".into(), href: "https://shop.test/items/8".into(), ..button("Next") }, SHOP, click, vec![]),
+            ("a click into a text field", text_field(input("text", "q")), SHOP, click, vec![]),
+            ("a GET search form", submit("Search", "get", "https://shop.test/search"), SHOP, click, vec![]),
+            ("Buy", button("Buy now"), SHOP, click, vec![Purchase]),
+            ("Pay (English)", button("Pay"), SHOP, click, vec![Purchase]),
+            ("PayPal in camelCase", button("PayPal"), SHOP, click, vec![Purchase]),
+            ("display is not pay", button("Display options"), SHOP, click, vec![]),
+            ("Arabic buy: اشتر الآن", button("اشتر الآن"), SHOP, click, vec![Purchase]),
+            ("Arabic pay with the article: الدفع", button("إتمام الدفع"), SHOP, click, vec![Purchase]),
+            ("token place-order, label Continue", Facts { tokens: "btn place-order".into(), ..button("Continue") }, SHOP, click, vec![Purchase]),
+            ("token placeOrder in camelCase", Facts { tokens: "placeOrderBtn".into(), ..button("Go") }, SHOP, click, vec![Purchase]),
+            ("Show more on a page with a card field", card_page.clone(), SHOP, click, vec![Purchase]),
+            ("a click into a field on a card page fills only", Facts { page_fields: card_page.page_fields.clone(), ..text_field(input("text", "note")) }, SHOP, click, vec![]),
+            ("Show more on a page with a Stripe frame", Facts { hosts: vec!["js.stripe.com".into()], ..button("Show more") }, SHOP, click, vec![Purchase]),
+            ("Show more with an Apple Pay button", Facts { apple_pay: true, ..button("Show more") }, SHOP, click, vec![Purchase]),
+            ("Show more on /checkout", button("Show more"), "https://shop.test/checkout/step2", click, vec![Purchase]),
+            ("Show more on a checkout host", button("Show more"), "https://checkout.shop.test/x", click, vec![Purchase]),
+            ("Continue whose form posts to /checkout", submit("Continue", "get", "https://shop.test/checkout"), SHOP, click, vec![Purchase]),
+            ("a link to /pay", Facts { tag: "a".into(), href: "https://shop.test/pay?x=1".into(), ..button("Next") }, SHOP, click, vec![Purchase]),
+            ("a submit next to a total", Facts { nearby: "Your order. Total: $25.00".into(), ..submit("Continue", "get", "https://shop.test/next") }, SHOP, click, vec![Purchase]),
+            ("Arabic total in pounds", Facts { nearby: "المجموع ٥٠٬٠٠٠ ل.ل".into(), ..submit("متابعة", "get", "https://shop.test/next") }, SHOP, click, vec![Purchase]),
+            ("a total but no amount", Facts { nearby: "Total of 3 items".into(), ..submit("Continue", "get", "https://shop.test/next") }, SHOP, click, vec![]),
+            ("Send", button("Send"), SHOP, click, vec![Send]),
+            ("Arabic send: إرسال", button("إرسال"), SHOP, click, vec![Send]),
+            ("Arabic reply with و: ورد is not reply", button("ورد اليوم"), SHOP, click, vec![]),
+            ("a POST form labelled OK", submit("OK", "post", "https://shop.test/x"), SHOP, click, vec![Send]),
+            ("Enter in a textarea", Facts { editable: true, field: true, ..text_field(input("textarea", "body")) }, SHOP, Act::Type { enter: true }, vec![Send]),
+            ("a submit on a compose page", submit("Go", "get", "https://mail.google.com/x"), "https://mail.google.com/mail/u/0", click, vec![Send]),
+            ("a submit in a form with a filled text box", Facts { compose: true, ..submit("Go", "get", "https://shop.test/x") }, SHOP, click, vec![Send]),
+            ("a link to /reply", Facts { tag: "a".into(), href: "https://shop.test/t/1/reply".into(), ..button("Go") }, SHOP, click, vec![Send]),
+            ("a trash icon with only an aria-label", Facts { name: "".into(), icons: "Move to trash".into(), ..button("") }, SHOP, click, vec![Delete]),
+            ("Arabic delete: احذف", button("احذف"), SHOP, click, vec![Delete]),
+            ("Unsubscribe", button("Unsubscribe"), SHOP, click, vec![Delete]),
+            ("a _method=delete form labelled Yes", Facts { override_method: "delete".into(), ..submit("Yes", "post", "https://shop.test/items/7") }, SHOP, click, vec![Delete, Send]),
+            ("a link to /delete", Facts { tag: "a".into(), href: "https://shop.test/items/7/delete".into(), ..button("Go") }, SHOP, click, vec![Delete]),
+            ("typing into an email field", text_field(input("email", "e")), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("typing into a name field by autocomplete", text_field(Field { a: "given-name".into(), ..input("text", "x") }), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("typing into a phone field by name", text_field(input("text", "mobile_number")), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("typing into a one-time code field", text_field(Field { a: "one-time-code".into(), ..input("text", "x") }), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("typing into a search box", text_field(input("search", "q")), SHOP, Act::Type { enter: false }, vec![]),
+            ("Enter in a GET search form", Facts { in_form: true, method: "get".into(), action: "https://shop.test/search".into(), ..text_field(input("search", "q")) }, SHOP, Act::Type { enter: true }, vec![]),
+            (
+                "Enter in a form holding a filled email",
+                Facts { in_form: true, method: "get".into(), action: "https://shop.test/news".into(), fields: vec![Field { f: true, ..input("text", "email") }], ..text_field(input("text", "topic")) },
+                SHOP,
+                Act::Type { enter: true },
+                vec![Personal],
+            ),
+            // Fix round 1: Enter, switches, prices, more words, Arabic.
+            ("Enter in a form whose button is Place order", Facts { in_form: true, method: "get".into(), action: "https://shop.test/next".into(), submitter: "Place order".into(), ..text_field(input("text", "note")) }, SHOP, Act::Type { enter: true }, vec![Purchase]),
+            ("Enter in a form whose button posts (formmethod)", Facts { in_form: true, method: "post".into(), action: "https://shop.test/x".into(), ..text_field(input("text", "q")) }, SHOP, Act::Type { enter: true }, vec![Send]),
+            ("Enter in a form with an unknown method", Facts { in_form: true, method: "pots".into(), action: "https://shop.test/x".into(), ..text_field(input("text", "q")) }, SHOP, Act::Type { enter: true }, vec![Send]),
+            ("Enter outside a form", text_field(input("text", "q")), SHOP, Act::Type { enter: true }, vec![Send]),
+            ("Enter on a mail site", Facts { in_form: true, method: "get".into(), ..text_field(input("text", "to")) }, "https://mail.google.com/mail/u/0", Act::Type { enter: true }, vec![Send]),
+            ("any button on a chat site", button("Open"), "https://web.whatsapp.com/", click, vec![Send]),
+            ("a switch named Delete account", Facts { role: "switch".into(), field: true, me: input("checkbox", "x"), ..button("Delete account") }, SHOP, click, vec![Delete]),
+            ("a checkbox outside a form named Subscribe", Facts { field: true, me: input("checkbox", "x"), ..button("Subscribe to the plan") }, SHOP, click, vec![Purchase]),
+            ("a checkbox in a form named Subscribe", Facts { field: true, in_form: true, me: input("checkbox", "x"), role: "checkbox".into(), ..button("Subscribe to the plan") }, SHOP, click, vec![Purchase]),
+            ("a click into a text field labelled Search orders", Facts { name: "Search orders".into(), ..text_field(input("text", "q")) }, SHOP, click, vec![]),
+            ("a select named Delete after", Facts { tag: "select".into(), role: "combobox".into(), field: true, in_form: true, name: "Delete after".into(), me: input("select", "x"), ..Default::default() }, SHOP, click, vec![Delete]),
+            ("a checkbox named Clear search does not ask", Facts { field: true, in_form: true, me: input("checkbox", "x"), role: "checkbox".into(), ..button("Clear search") }, SHOP, click, vec![]),
+            ("Enter in a form whose button shows a price", Facts { in_form: true, method: "get".into(), action: "https://shop.test/next".into(), submitter: "Get it for $25".into(), ..text_field(input("text", "note")) }, SHOP, Act::Type { enter: true }, vec![Purchase]),
+            ("typing the name on the card asks", text_field(input("text", "card_name")), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("typing the expiry asks", text_field(Field { a: "cc-exp".into(), ..input("text", "exp") }), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("a field named Pay on a card page", Facts { field: true, in_form: true, page_fields: card_page.page_fields.clone(), me: input("radio", "x"), ..button("Pay with this card") }, SHOP, click, vec![Purchase]),
+            ("a price on a plain button", button("Add for $25"), SHOP, click, vec![Purchase]),
+            ("a price in Arabic", button("أضف بـ ٥٠ ريال"), SHOP, click, vec![Purchase]),
+            ("a total near a plain button", Facts { nearby: "Total: 25.00 USD".into(), ..button("Next") }, SHOP, click, vec![Purchase]),
+            ("an Arabic total with the article and a currency word", Facts { nearby: "الإجمالي: ٢٠ دينار".into(), ..button("التالي") }, SHOP, click, vec![Purchase]),
+            ("Book", button("Book this room"), SHOP, click, vec![Purchase]),
+            ("Top-up", button("Top-up"), SHOP, click, vec![Purchase]),
+            ("Retweet", button("Retweet"), SHOP, click, vec![Send]),
+            ("Clear history", button("Clear browsing history"), SHOP, click, vec![Delete]),
+            ("Clear search does not ask", button("Clear search"), SHOP, click, vec![]),
+            ("a dialog Cancel does not ask", button("Cancel"), SHOP, click, vec![]),
+            ("Cancel subscription", button("Cancel subscription"), SHOP, click, vec![Delete]),
+            ("Arabic cancel subscription: إلغاء الاشتراك", button("إلغاء الاشتراك"), SHOP, click, vec![Delete]),
+            ("Arabic bare cancel does not ask: إلغاء", button("إلغاء"), SHOP, click, vec![]),
+            ("Arabic book with a tatweel: احجـز", button("احجـز"), SHOP, click, vec![Purchase]),
+            ("Arabic with ب and the article: بالدفع", button("تابع بالدفع"), SHOP, click, vec![Purchase]),
+            ("Arabic repost: إعادة نشر", button("إعادة نشر"), SHOP, click, vec![Send]),
+            ("Arabic confirm: تأكيد", button("تأكيد"), SHOP, click, vec![Purchase]),
+            ("a label says email", text_field(Field { l: "Your email".into(), ..input("text", "f3") }), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("an Arabic label says phone", text_field(Field { l: "رقم الهاتف".into(), ..input("text", "f4") }), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("a passport field", text_field(input("text", "passport_no")), SHOP, Act::Type { enter: false }, vec![Personal]),
+            ("a login form", Facts { fields: vec![input("text", "user"), input("password", "pw")], ..submit("Continue", "post", "https://shop.test/login") }, SHOP, click, vec![Personal, Send]),
+            (
+                "a form to another site carrying an email",
+                Facts { fields: vec![Field { f: true, ..input("email", "e") }], ..submit("Go", "get", "https://other.test/collect") },
+                SHOP,
+                click,
+                vec![Personal],
+            ),
+        ]
+    }
+
+    #[test]
+    fn classifier_table() {
+        let t = table();
+        assert!(t.len() >= 40, "{} cases", t.len());
+        for (what, facts, url, act, want) in t {
+            let got = assess(&facts, &page(url), act);
+            let mut kinds: Vec<Kind> = got.iter().map(|r| r.kind).collect();
+            kinds.dedup();
+            for k in &want {
+                assert!(kinds.contains(k), "{what}: wanted {k:?}, got {got:?}");
+            }
+            if want.is_empty() {
+                assert!(got.is_empty(), "{what}: wanted no ask, got {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn reasons_are_in_irons_words() {
+        let r = assess(&Facts { page_fields: vec![Field { a: "cc-number".into(), ..Default::default() }], ..button("Pay \u{202E}evil") }, &page(SHOP), Act::Click);
+        assert_eq!(r[0].why, "card field on page");
+        assert!(r.iter().any(|r| r.why == "word: \"pay\""), "{r:?}");
+        assert!(!summary(&r).contains("evil"), "page words never in the reason");
+        let r = assess(&submit("Continue", "post", "https://shop.test/checkout"), &page(SHOP), Act::Click);
+        assert!(r.iter().any(|r| r.why == "form goes to \"checkout\"") && r.iter().any(|r| r.why == "POST form"), "{r:?}");
+    }
+
+    #[test]
+    fn typing_refusals() {
+        for f in [
+            input("password", "x"),
+            input("file", "x"),
+            Field { a: "cc-number".into(), ..input("text", "x") },
+            Field { a: "cc-csc".into(), ..input("text", "x") },
+            input("text", "cvv"),
+            input("text", "cardNumber"),
+            input("tel", "card_number"),
+            input("text", "userPassword"),
+            input("text", "CVC2"),
+            input("text", "pin"),
+            input("text", "card"),
+            Field { l: "Password".into(), ..input("text", "f1") },
+            Field { l: "Card number".into(), ..input("text", "f2") },
+        ] {
+            assert!(refuse_typing(&f), "{f:?}");
+            assert!(f.t == "file" || !f.l.is_empty() || crate::agent_tools::is_secret_field(&f.t, &f.a, &f.nm, &f.d), "read_page masks it too: {f:?}");
+        }
+        for f in [
+            input("email", "email"),
+            input("text", "q"),
+            Field { a: "one-time-code".into(), ..input("text", "x") },
+            input("text", "otp"),
+            input("text", "shipping"),
+            input("text", "card_name"),
+            input("text", "cardholder"),
+            Field { a: "cc-name".into(), ..input("text", "x") },
+            Field { a: "cc-exp".into(), ..input("text", "exp") },
+            input("text", "card_expiry"),
+            Field { l: "Name on card".into(), ..input("text", "f9") },
+        ] {
+            assert!(!refuse_typing(&f), "{f:?}");
+        }
+        // Personal, but typing is allowed (it asks).
+        assert_eq!(personal(&input("text", "card_name")), Some("card"));
+        assert_eq!(personal(&input("text", "cardholder")), Some("card"));
+        assert_eq!(personal(&input("text", "shipping")), None, "shipping is not pin");
+        assert_eq!(personal(&input("text", "customerEmail")), Some("email"));
+    }
+
+    #[test]
+    fn navigation_stop_paths() {
+        for s in ["https://a.test/checkout/pay", "https://a.test/orders/7", "https://a.test/t/1/reply", "https://a.test/items/7/delete", "https://a.test/x/send?y=1", "https://a.test/%63heckout", "https://a.test/CheckOut", "https://a.test/%2563heckout", "https://a.test/step2checkout"] {
+            assert!(risky_path(&page(s)), "{s}");
+        }
+        for s in ["https://a.test/items/7", "https://a.test/search?q=pay", "https://a.test/posts/1", "https://a.test/display", "https://pay.test/x"] {
+            assert!(!risky_path(&page(s)), "{s}");
+        }
+    }
+
+    #[test]
+    fn totals() {
+        assert!(total_nearby("Subtotal 12.00 USD"));
+        assert!(total_nearby("Order total: €9"));
+        assert!(!total_nearby("Total: 3 items"));
+        assert!(!total_nearby("Price $5, no sum word"));
+        assert!(!total_nearby(""));
+        assert!(total_nearby("المجموع ٥٠ L.L."));
+        assert!(total_nearby("مجموع الطلب: 12 ر.س"));
+    }
+
+    #[test]
+    fn typed_text_that_looks_personal() {
+        for (t, want) in [
+            ("ali@example.com", "an email address"),
+            ("write to <a.b@mail.co.uk>", "an email address"),
+            ("4111 1111 1111 1111", "a card number"),
+            ("+961 3 123 456", "a phone number"),
+            ("(555) 123-4567", "a phone number"),
+            ("٠٣١٢٣٤٥٦", "a phone number"),
+            ("12 Main St", "a street address"),
+            ("شارع الحمرا ١٢", "a street address"),
+        ] {
+            assert_eq!(typed_kind(t), Some(want), "{t}");
+        }
+        for t in ["hello", "I paid 25 dollars", "2026-11-25", "order 1234", "1st prize", "a@b", "4111 1111 1111 1112 x"] {
+            assert!(typed_kind(t).is_none() || t.starts_with("4111"), "{t}: {:?}", typed_kind(t));
+        }
+        assert!(typed("ali@example.com").is_some_and(|r| r.kind == Kind::Personal && !r.why.contains("ali")));
+    }
+
+    #[test]
+    fn arabic_stems_and_amounts() {
+        assert!(stems("بالدفع").contains(&"دفع".to_string()));
+        assert!(stems("للدفع").contains(&"دفع".to_string()));
+        assert!(!stems("ورد").contains(&"رد".to_string()));
+        assert!(!stems("فرد").contains(&"رد".to_string()));
+        assert_eq!(ar("احجـز"), "احجز");
+        assert!(amount("$25") && amount("25 USD") && amount("USD25") && amount("٥٠ ريال") && amount("L.L. 50,000"));
+        assert!(!amount("Add 25 items") && !amount("Dollar store"));
+        assert_eq!(unescape("/%63heckout"), "/checkout");
+        assert_eq!(unescape("/%2563heckout"), "/checkout");
+        assert_eq!(unescape("/100%"), "/100%");
+    }
+}

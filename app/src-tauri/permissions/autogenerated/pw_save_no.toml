@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pw-save-no"
+description = "Enables the pw_save_no command without any pre-configured scope."
+commands.allow = ["pw_save_no"]
+
+[[permission]]
+identifier = "deny-pw-save-no"
+description = "Denies the pw_save_no command without any pre-configured scope."
+commands.deny = ["pw_save_no"]

@@ -1,0 +1,17 @@
+[package]
+name = "spike17"
+version = "0.0.1"
+edition = "2021"
+
+# Spike 17 (sync, PHASE7 item 6). Every crate below is already in app/src-tauri/Cargo.lock at the
+# same version; Cargo.lock here started as a copy of the app's, so nothing new is downloaded.
+# NSFileCoordinator and NSFilePresenter are feature flags of objc2-foundation (bitflags is in the tree).
+[dependencies]
+libc = "=0.2.191"
+sha2 = "=0.10.9"
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSURL", "NSError", "NSObject", "NSValue", "NSFileCoordinator", "NSFilePresenter", "block2"] }
+
+[profile.release]
+debug = false

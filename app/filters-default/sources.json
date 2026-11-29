@@ -1,0 +1,10 @@
+[
+  {"name": "easylist", "url": "https://easylist.to/easylist/easylist.txt"},
+  {"name": "easyprivacy", "url": "https://easylist.to/easylist/easyprivacy.txt"},
+  {"name": "ubo-filters", "url": "https://ublockorigin.github.io/uAssets/filters/filters.txt"},
+  {"name": "ubo-quick-fixes", "url": "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt"},
+  {"name": "ubo-unbreak", "url": "https://ublockorigin.github.io/uAssets/filters/unbreak.txt"},
+  {"name": "ubo-badware", "url": "https://ublockorigin.github.io/uAssets/filters/badware.txt"},
+  {"name": "ubo-privacy", "url": "https://ublockorigin.github.io/uAssets/filters/privacy.txt"},
+  {"name": "peter-lowe", "url": "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext"}
+]

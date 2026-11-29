@@ -1,0 +1,19 @@
+[package]
+name = "apw14"
+version = "0.0.1"
+edition = "2021"
+
+# Spike 14a (Phase 6 step 0a). Every crate below is already in app/src-tauri/Cargo.lock at the same
+# version; Cargo.lock here started as a copy of the app's, so nothing new is downloaded.
+[dependencies]
+ureq = "=3.5.2"            # CRX download (https only)
+flate2 = "=1.1.11"         # deflate for the zip reader
+crc32fast = "=1.5.5"       # zip entry CRC check
+sha2 = "=0.10.9"           # extension id = SHA-256 of the key
+libc = "=0.2.191"          # pipe fds, termios, mkdtemp, kill
+serde_json = "=1.0.154"    # CDP messages
+core-foundation = "=0.10.1"      # CFData/CFDictionary for Security.framework and CGWindowList
+core-foundation-sys = "=0.8.7"
+
+[profile.release]
+debug = false

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "agent-input-spike",
+  "version": "0.0.1",
+  "identifier": "dev.spike.agentinput",
+  "build": { "frontendDist": "./web" },
+  "app": { "windows": [] },
+  "bundle": { "active": false, "icon": ["icons/icon.png"] }
+}

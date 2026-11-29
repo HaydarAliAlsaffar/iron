@@ -1,0 +1,17 @@
+== Safari container
+ls: ~/Library/Safari: Operation not permitted
+ls: ~/Library/Containers/com.apple.Safari/Data/Library: Operation not permitted
+com.apple.Safari
+com.apple.Safari.BrowserDataImportingService
+com.apple.Safari.CacheDeleteExtension
+com.apple.Safari.DiagnosticExtension
+com.apple.Safari.SafariLinkExtension
+com.apple.Safari.SafariQuickLookPreview
+com.apple.Safari.SafariWidgetExtension
+com.apple.Safari.WebApp
+com.apple.SafariFoundation.CredentialProviderExtensionHelper
+com.apple.SafariPlatformSupport.Helper
+com.apple.parsec.SafariBrowsingAssistantWorker
+com.apple.safari.SafariUsageRetentionExtension
+com.apple.share.System.add-to-safari-reading-list
+com.apple.unilog.SafariSearchUploadWorker

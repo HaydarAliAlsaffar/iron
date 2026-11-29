@@ -1,0 +1,9 @@
+[package]
+name = "mac-blocking-spike"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+adblock = { version = "=0.13.6", features = ["content-blocking"] }
+serde_json = "1"
+ureq = "=2.12.1"

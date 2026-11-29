@@ -1,0 +1,715 @@
+<script lang="ts">
+  // Chrome UI: tab list, address bar, nav buttons. Rust owns all tab state;
+  // this view only shows the last snapshot and sends commands.
+  // Page titles and URLs are untrusted, so they are only ever shown as text.
+  import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
+  import { onMount, untrack } from 'svelte';
+  import { fade, fly, scale, slide } from 'svelte/transition';
+  import { quintOut } from 'svelte/easing'; // = cubic-bezier(0.22, 1, 0.36, 1), the smooth-out token
+  import HistoryView from './HistoryView.svelte';
+  import SyncCheckView from './SyncCheckView.svelte';
+  import FindBar from './FindBar.svelte';
+  import BookmarksView from './BookmarksView.svelte';
+  import ClaudePanel from './ClaudePanel.svelte';
+  import { task, stop as stopClaude, sync as syncClaude, leave as leaveClaude } from './claudeTask.svelte';
+  import AgentBar, { type Confirm } from './AgentBar.svelte';
+  import type { Pair } from './PairBar.svelte';
+  import { watchDismiss, type Dismiss } from './dismiss';
+  import Home from './Home.svelte';
+  import { hostOf } from './util';
+
+  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; stall: string | null; doc: number; agent: boolean; zoom: number; asleep: boolean };
+  type Suggestion = { kind: 'tab' | 'bookmark' | 'history'; url: string; title: string; tab_id: number | null };
+  type Bookmark = { id: number; url: string; title: string };
+  type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
+
+  let snap: Snapshot = $state({ tabs: [], active: null, hidden: 0 });
+  let addr = $state('');
+  let editing = $state(false);
+  let error = $state('');
+  let suggestions: Suggestion[] = $state([]);
+  let sel = $state(-1);
+  let bookmarks: Bookmark[] = $state([]);
+  // Sidebar: hidden by default. `pane` is the list it shows.
+  let sidebar = $state(false);
+  let pane = $state<'bookmarks' | 'history' | 'claude' | 'sync'>('bookmarks');
+  // Claude (its toolbar button) and "Sync needs a check" (File > Sync) have no tab in the switch;
+  // closing the sidebar ends them.
+  const solo = $derived(pane === 'claude' || pane === 'sync');
+  $effect(() => {
+    if (!sidebar && solo) pane = 'bookmarks';
+  });
+  // Find bar (Cmd+F): `findSeq` remounts it so a second Cmd+F selects its text again. `findResult` is an
+  // answer to a find the menu ran (Cmd+G). `note` is a short line from Rust (a link refused at the tab cap).
+  let findOpen = $state(false);
+  let findSeq = $state(0);
+  let findResult = $state<boolean | null>(null);
+  let note = $state('');
+  let noteTimer: ReturnType<typeof setTimeout> | undefined;
+  // Tabs offered by the "Restore tabs" bar (0: no bar).
+  let offer = $state(0);
+  // The agent confirm Rust is waiting on (the oldest one), or null. At least three slim rows.
+  let confirm: Confirm | null = $state(null);
+  let confirmSeq = 0; // the newest agent-confirm emit taken
+  let agentRows = $state(3);
+  // The password helper's pairing code bar (Rust shows it while macOS shows a code), or null.
+  let pair: Pair | null = $state(null);
+  let pairSeq = 0;
+  // Passwords (Phase 5 step 4): the key button's dot (a paired helper runs), the picker Rust opens
+  // when a site has several logins (Rust keeps the names; the chrome sends back only an index), and
+  // the last fill note (Iron's own sentences).
+  let pwPaired = $state(false);
+  type PwPick = { id: number; host: string; names: string[] };
+  let pwPick: PwPick | null = $state(null);
+  let pwPickSeq = 0;
+  let pwNote = $state('');
+  // Phase 6 step 2: Iron's Save bar after a login was submitted (Rust holds the login; the chrome
+  // only shows the host or name and sends back the bar's id).
+  type PwSave = { id: number; tab: number; host: string; update: boolean; name: string };
+  let pwSave: PwSave | null = $state(null);
+  let pwSaveSeq = 0;
+  // Popovers hang from a toolbar button and are drawn by the popover webview (Overlay.svelte, placed
+  // by overlay.rs), so they float over the page and the page does not move. Rust-driven password ones (pairing code, login picker, fill
+  // note) hang from the key and win; Ali's own (rule log from the shield menu, downloads) come after.
+  type PopKind = 'pair' | 'pick' | 'save' | 'note' | 'rulelog' | 'downloads';
+  let userPop = $state<PopKind | null>(null);
+  const popKind = $derived<PopKind | null>(pair ? 'pair' : pwPick ? 'pick' : pwSave ? 'save' : pwNote ? 'note' : userPop);
+  let shieldBtn: HTMLElement | undefined = $state();
+  let keyBtn: HTMLElement | undefined = $state();
+  let dlBtn: HTMLElement | undefined = $state();
+  // Set when the database could not be opened: history and bookmarks are not saved.
+  let storageError = $state('');
+  let suggestSeq = 0;
+
+  // Sizes in px. Rust places the tab webviews from these (left and top inset).
+  const ROW = 36; // suggestion row
+  const POP_PAD = 8; // popover padding, top and bottom together
+  const TABSTRIP = 38; // row 1: tabs, next to the traffic lights
+  const TOOLBAR = 44; // row 2: nav, address, sidebar
+  const SLIM = 28; // one slim bar under the tab bar
+  const SIDEBAR_W = 240;
+  const POP_TOP = 79; // popover starts just under the address field (38 + 6 + 32 + 3)
+  // Short animations; off when the system asks for less motion (CSS is handled in app.css).
+  // Motion tokens (transitions.dev scale): opens are slower than closes, tab add/remove is symmetric.
+  const still = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const T = (ms: number) => (still ? 0 : ms);
+  const marked = $derived(bookmarks.find((b) => b.url === (snap.tabs.find((t) => t.id === snap.active)?.url ?? '\0')));
+
+  const popAnchor = $derived(popKind === 'rulelog' ? shieldBtn : popKind === 'downloads' ? dlBtn : keyBtn);
+  const current = $derived(snap.tabs.find((t) => t.id === snap.active));
+  const zoomPct = $derived(Math.round((current?.zoom ?? 1) * 100));
+  const loading = $derived(!!current && !current.loaded && !current.lazy && !current.failed);
+  const shown = $derived(current?.url ? hostOf(current.url) : '');
+  const insecure = $derived(current?.url.startsWith('http:') ?? false);
+  const secure = $derived(current?.url.startsWith('https:') ?? false);
+
+  // Shield: how much blocking this site gets. Rust keeps the setting and sends the mode in the
+  // tab snapshot. The menu is a native one (Rust), so it floats over the page.
+  // Not a mode: why there is no protection right now.
+  const NO_SHIELD: Record<string, string> = {
+    loading: 'Protection loading',
+    failed: 'Protection off: lists failed',
+    unavailable: 'Not available on Windows yet',
+  };
+  const siteHost = $derived.by(() => {
+    try {
+      const u = new URL(current?.url ?? '');
+      return u.protocol === 'http:' || u.protocol === 'https:' ? u.hostname : '';
+    } catch {
+      return '';
+    }
+  });
+  const siteMode = $derived(current?.mode ?? 'full');
+  function shieldMenu(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    call('shield_menu', { x: r.left, y: r.bottom + 4 });
+  }
+  // The key menu is native (Rust): only a click on its Fill Password item starts a fill.
+  function keyMenu(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    call('pw_menu', { x: r.left, y: r.bottom + 4 });
+  }
+  function cancelPick() {
+    if (pwPick) call('pw_pick_cancel', { id: pwPick.id });
+  }
+
+  // Your typed text stays while the address bar has focus, even when the page changes
+  // its URL. Editing ends on a tab switch, or on the next URL change after you press
+  // Enter (or when the bar has lost focus).
+  let shownTab: number | null = null;
+  let shownUrl = '';
+  let focused = $state(false);
+  let submitted = false;
+  let input: HTMLInputElement | undefined;
+  $effect(() => {
+    const url = current?.url ?? '';
+    if (snap.active !== shownTab) {
+      shownTab = snap.active;
+      shownUrl = url;
+      editing = false;
+      submitted = false;
+    } else if (url !== shownUrl) {
+      shownUrl = url;
+      if (submitted || !focused) {
+        editing = false;
+        submitted = false;
+      }
+    }
+    if (!editing) addr = url;
+  });
+
+  async function call(cmd: string, args: Record<string, unknown> = {}) {
+    try {
+      error = '';
+      await invoke(cmd, args);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function open(url: string) {
+    if (snap.active === null) call('new_tab', { url });
+    else call('navigate', { id: snap.active, input: url });
+  }
+
+  function pick(s: Suggestion) {
+    suggestions = [];
+    sel = -1;
+    submitted = true;
+    if (s.kind === 'tab' && s.tab_id !== null) call('switch_tab', { id: s.tab_id });
+    else open(s.url);
+  }
+
+  function submit(e: SubmitEvent) {
+    e.preventDefault();
+    if (sel >= 0 && suggestions[sel]) return pick(suggestions[sel]);
+    suggestions = [];
+    submitted = true;
+    open(addr);
+  }
+
+  async function typed() {
+    editing = true;
+    const query = addr.trim();
+    const mine = ++suggestSeq;
+    if (!query) {
+      suggestions = [];
+      return;
+    }
+    try {
+      const r = await invoke<Suggestion[]>('suggest', { query });
+      if (mine === suggestSeq) {
+        suggestions = r;
+        sel = -1;
+      }
+    } catch {
+      if (mine === suggestSeq) suggestions = [];
+    }
+  }
+
+  function keys(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      editing = false;
+      addr = current?.url ?? '';
+      suggestions = [];
+      suggestSeq++;
+    } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && suggestions.length) {
+      e.preventDefault();
+      const n = suggestions.length;
+      sel = e.key === 'ArrowDown' ? (sel + 1) % n : (sel - 1 + n) % n;
+    }
+  }
+
+  async function loadBookmarks() {
+    try {
+      bookmarks = await invoke<Bookmark[]>('list_bookmarks');
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function toggleBookmark() {
+    if (!current?.url) return;
+    if (marked) await call('remove_bookmark', { id: marked.id });
+    else await call('add_bookmark', { url: current.url, title: current.title });
+    await loadBookmarks();
+  }
+
+  // The bar goes away only after the command worked. An error stays on screen.
+  async function resolveOffer(cmd: 'restore_session' | 'dismiss_session') {
+    try {
+      error = '';
+      await invoke(cmd);
+      offer = 0;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function showFind() {
+    findOpen = true;
+    findSeq++;
+    findResult = null;
+  }
+  // Escape or Done: Rust clears the highlight and gives the keyboard back to the page.
+  function closeFind() {
+    findOpen = false;
+    invoke('find_close').catch(() => {});
+  }
+
+  function openPane(p: typeof pane) {
+    if (sidebar && pane === p) sidebar = false;
+    else {
+      sidebar = true;
+      pane = p;
+    }
+  }
+
+  // Tabs sit over the chrome, so Rust gets the insets (sidebar, bars) and makes room
+  // for the suggestion list.
+  // The "Video stuck?" bar (Rust sets `stall` on the tab; it is the page's report, so the bar only asks).
+  const stuck = $derived(!!current?.stall && !current.home);
+  const slim = $derived((confirm ? agentRows : 0) + (storageError ? 1 : 0) + (offer > 0 ? 1 : 0) + (stuck ? 1 : 0) + (findOpen ? 1 : 0) + (note ? 1 : 0) + (error ? 1 : 0));
+  const topInset = $derived(TABSTRIP + TOOLBAR + slim * SLIM);
+  const leftInset = $derived(sidebar ? SIDEBAR_W : 0);
+  const popH = $derived(suggestions.length ? suggestions.length * ROW + POP_PAD : 0);
+  // Room for the suggestion list (the page is pushed down; popovers float and need none).
+  // Whole pixels: set_overlay takes a u32.
+  const overlay = $derived(Math.ceil(Math.max(0, popH ? POP_TOP + popH - topInset : 0)));
+  // Ali's panels (rule log, downloads) are about the page they were opened on: another tab, or any new
+  // document or address in this one (a navigation or a commit), closes them. The password popovers keep
+  // their own rules.
+  // (A $derived only changes when its value does; every snapshot replaces `snap`, so reading it directly would fire on each one.)
+  const activeId = $derived(snap.active);
+  const pageKey = $derived(`${snap.active}|${current?.doc ?? 0}|${current?.url ?? ''}`);
+  $effect(() => {
+    pageKey;
+    userPop = null;
+  });
+  // The save bar closes here at once (Rust may already have closed it: its answer is then an error
+  // with nothing left to show).
+  function dropSave() {
+    if (!pwSave) return;
+    const id = pwSave.id;
+    pwSave = null;
+    invoke('pw_save_no', { id }).catch(() => {});
+  }
+  // The save bar belongs to its tab: a switch to another tab is Not now.
+  $effect(() => {
+    const a = activeId;
+    untrack(() => pwSave && pwSave.tab !== a && dropSave());
+  });
+  function closePop() {
+    if (popKind === 'pick') cancelPick();
+    else if (popKind === 'save' && pwSave) dropSave();
+    else if (popKind === 'note') pwNote = '';
+    else userPop = null;
+  }
+  $effect(() => {
+    invoke('set_overlay', { px: overlay, left: leftInset, top: topInset }).catch((e) => (error = String(e)));
+  });
+
+  // Where the popover goes and what it shows: sent to the popover webview whenever any of it changes.
+  const POP_W = 300; // Popover.svelte's width
+  const POP_SIDE = 8; // the popover stays this far inside the window
+  const POP_GAP = 14; // the button sits mid-toolbar: this puts the arrow tip on the toolbar's lower edge
+  let winW = $state(innerWidth);
+  let popOpen = false;
+  let popGen = 0; // the opening Rust numbered last for this popover
+  const dismiss = $derived<Dismiss>(popKind === 'pair' ? 'none' : popKind === 'pick' || popKind === 'save' ? 'chrome' : 'all');
+  $effect(() => {
+    if (!popKind) {
+      if (popOpen) invoke('overlay_hide').catch((e) => (error = String(e)));
+      popOpen = false;
+      return;
+    }
+    const r = popAnchor?.getBoundingClientRect();
+    if (!r) return;
+    const cx = r.left + r.width / 2;
+    const left = Math.max(POP_SIDE, Math.min(cx - POP_W / 2, winW - POP_W - POP_SIDE));
+    const spec = { kind: popKind, left, top: r.bottom + POP_GAP, arrow: Math.max(16, Math.min(cx - left, POP_W - 16)), tab: activeId, pair: $state.snapshot(pair), pick: $state.snapshot(pwPick), save: $state.snapshot(pwSave), note: pwNote || null };
+    popOpen = true;
+    invoke<number>('overlay_show', { spec }).then((g) => (popGen = g), (e) => (error = String(e)));
+  });
+  // Escape, or a press in the chrome outside the button, closes it (the popover webview does the same inside itself).
+  function popClosed(viaKey: boolean) {
+    closePop();
+    if (viaKey) popAnchor?.focus();
+  }
+  $effect(() => (popKind ? watchDismiss(dismiss, (t) => !!popAnchor?.contains(t), popClosed) : undefined));
+
+  // The page Claude's answer belongs to changed (tab, address or document): drop the answer, also
+  // while the pane is closed.
+  $effect(() => {
+    const [t, u, d] = [current && !current.home ? snap.active : null, current?.url ?? '', current?.doc ?? 0];
+    untrack(() => leaveClaude(t, u, d));
+  });
+
+  function nav(cmd: 'go_back' | 'go_forward' | 'reload') {
+    if (snap.active !== null && !current?.home) call(cmd, { id: snap.active });
+  }
+
+  onMount(() => {
+    const off = listen<Snapshot>('tabs-changed', (e) => (snap = e.payload));
+    const offFocus = listen('focus-address', () => {
+      input?.focus();
+      input?.select();
+    });
+    const offOffer = listen<number>('session-offer', (e) => (offer = e.payload));
+    const offDownloads = listen('show-downloads', () => (userPop = 'downloads'));
+    // Menu shortcuts (Rust sends them): the chrome owns the star, the sidebar and the find bar.
+    const offFind = listen('show-find', showFind);
+    const offFound = listen<boolean>('find-result', (e) => (findResult = e.payload));
+    const offStar = listen('toggle-bookmark', toggleBookmark);
+    const offHistory = listen('show-history', () => openPane('history'));
+    const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
+    const offSync = listen('show-sync-check', () => {
+      sidebar = true;
+      pane = 'sync';
+    });
+    const offNote = listen<string>('note', (e) => {
+      note = e.payload;
+      clearTimeout(noteTimer);
+      noteTimer = setTimeout(() => (note = ''), 5000);
+    });
+    // Every emit is numbered; one that arrives after a newer one is dropped, so an older question
+    // never replaces the one Rust bound the buttons to.
+    const offConfirm = listen<{ seq: number; confirm: Omit<Confirm, 'seq'> | null }>('agent-confirm', (e) => {
+      if (e.payload.seq <= confirmSeq) return;
+      confirmSeq = e.payload.seq;
+      confirm = e.payload.confirm ? { ...e.payload.confirm, seq: e.payload.seq } : null;
+    });
+    const offPair = listen<{ seq: number; pair: { id: number; text: string } | null }>('pw-pair', (e) => {
+      if (e.payload.seq <= pairSeq) return;
+      pairSeq = e.payload.seq;
+      pair = e.payload.pair ? { ...e.payload.pair, seq: e.payload.seq } : null;
+    });
+    const offPaired = listen<boolean>('pw-paired', (e) => (pwPaired = e.payload));
+    const offPick = listen<{ seq: number; pick: PwPick | null }>('pw-pick', (e) => {
+      if (e.payload.seq <= pwPickSeq) return;
+      pwPickSeq = e.payload.seq;
+      pwPick = e.payload.pick;
+    });
+    const offPwNote = listen<string>('pw-note', (e) => (pwNote = e.payload));
+    const offSave = listen<{ seq: number; save: PwSave | null }>('pw-save', (e) => {
+      if (e.payload.seq <= pwSaveSeq) return;
+      pwSaveSeq = e.payload.seq;
+      pwSave = e.payload.save;
+    });
+    invoke<boolean>('pw_status').then((p) => (pwPaired = p), () => {});
+    const offLog = listen('show-rulelog', () => (userPop = 'rulelog'));
+    // A close for an older opening than the one now open is stale.
+    const offOverlay = listen<{ refocus: boolean; gen: number }>('overlay-close', (e) => e.payload.gen >= popGen && popClosed(e.payload.refocus));
+    syncClaude();
+    // Back in the window: ask again (a reload or a long pause may have missed an end).
+    window.addEventListener('focus', syncClaude);
+    invoke<number>('session_offer').then((n) => (offer = n), () => {});
+    invoke<string | null>('storage_status').then((m) => (storageError = m ?? ''), () => {});
+    loadBookmarks();
+    invoke<Snapshot>('list_tabs').then((s) => (snap = s), (e) => (error = String(e)));
+    return () => {
+      window.removeEventListener('focus', syncClaude);
+      off.then((f) => f());
+      offFocus.then((f) => f());
+      offOffer.then((f) => f());
+      offDownloads.then((f) => f());
+      offLog.then((f) => f());
+      offOverlay.then((f) => f());
+      offConfirm.then((f) => f());
+      offPair.then((f) => f());
+      offPaired.then((f) => f());
+      offPick.then((f) => f());
+      offPwNote.then((f) => f());
+      offFind.then((f) => f());
+      offFound.then((f) => f());
+      offStar.then((f) => f());
+      offHistory.then((f) => f());
+      offSidebar.then((f) => f());
+      offSync.then((f) => f());
+      offNote.then((f) => f());
+      clearTimeout(noteTimer);
+      offSave.then((f) => f());
+    };
+  });
+</script>
+
+{#snippet icon(d: string, fill = false)}
+  <svg width="16" height="16" viewBox="0 0 16 16" fill={fill ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path {d} /></svg>
+{/snippet}
+
+<svelte:window bind:innerWidth={winW} />
+
+<nav class="tabbar" aria-label="Tabs" data-tauri-drag-region>
+  {#each snap.tabs as t (t.id)}
+    <div class="tab" class:active={t.id === snap.active} class:agent={t.agent} class:asleep={t.asleep} title={t.asleep ? `Sleeping: ${t.url}` : t.url} transition:slide={{ axis: 'x', duration: T(250), easing: quintOut }}>
+      <button class="pick" onclick={() => call('switch_tab', { id: t.id })} oncontextmenu={(e) => { e.preventDefault(); call('tab_menu', { id: t.id, x: e.clientX, y: e.clientY }); }}>
+        <span class="fav">{#if t.asleep}{@render icon('M12.5 9.5A5.5 5.5 0 1 1 6.5 3.5a4.5 4.5 0 0 0 6 6z')}{:else}{@render icon('M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14C6.2 12.3 5.4 10.3 5.4 8S6.2 3.7 8 2z')}{/if}</span>
+        <span class="tt">{t.title || (t.lazy ? 'Not loaded' : t.loaded ? '(no title)' : 'Loading...')}</span>
+      </button>
+      <button class="close" aria-label="Close tab" onclick={() => call('close_tab', { id: t.id })}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button>
+    </div>
+  {/each}
+  <button class="ib plus" title="New tab" aria-label="New tab" onclick={() => call('new_tab')}>{@render icon('M8 3v10M3 8h10')}</button>
+</nav>
+
+<header data-tauri-drag-region>
+  <div class="grp" data-tauri-drag-region>
+    <div class="cap">
+      <button class="ib" title="Back" aria-label="Back" onclick={() => nav('go_back')}>{@render icon('M10 3L5 8l5 5')}</button>
+      <span class="div"></span>
+      <button class="ib" title="Forward" aria-label="Forward" onclick={() => nav('go_forward')}>{@render icon('M6 3l5 5-5 5')}</button>
+      <span class="div"></span>
+      <button class="ib" title="Reload" aria-label="Reload" onclick={() => nav('reload')}>{@render icon('M13 8a5 5 0 1 1-1.6-3.7M13 2.5V5h-2.5')}</button>
+    </div>
+  </div>
+
+  <div class="center" data-tauri-drag-region>
+    <div class="field" class:editing={focused}>
+      {#if !siteHost}<span class="mag" aria-hidden="true">{@render icon('M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM10.5 10.5L14 14')}</span>{/if}
+      <button
+        class="ib in shield"
+        class:gone={!siteHost}
+        class:on={siteHost && siteMode !== 'off' && !NO_SHIELD[siteMode]}
+        title={siteHost ? (NO_SHIELD[siteMode] ?? `Shield: ${siteMode}`) : 'Shield: -'}
+        aria-label="Shield for this site"
+        aria-haspopup="menu"
+        bind:this={shieldBtn}
+        disabled={!siteHost || siteMode === 'unavailable'}
+        onclick={shieldMenu}
+      >{@render icon('M8 2l5 2v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4z')}</button>
+      <form onsubmit={submit}>
+        <input
+          class:idle={!focused}
+          aria-label="Address"
+          placeholder="Search or enter website name"
+          spellcheck="false"
+          autocomplete="off"
+          bind:this={input}
+          bind:value={addr}
+          onfocus={(e) => {
+            focused = true;
+            e.currentTarget.select();
+          }}
+          onblur={() => {
+            focused = false;
+            suggestions = [];
+            suggestSeq++;
+          }}
+          oninput={typed}
+          onkeydown={keys}
+        />
+      </form>
+      {#if !focused && shown}
+        <span class="host">{#if insecure}<span class="ns">Not Secure</span> {/if}{shown}</span>
+      {/if}
+      {#if secure || pair || pwPick || pwSave || pwNote}
+        <button class="ib in key" title="Passwords" aria-label="Passwords" aria-haspopup="menu" bind:this={keyBtn} onclick={keyMenu}>{@render icon('M5 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM7.5 8H14M12 8v2.5M10 8v2')}{#if pwPaired}<span class="kd" aria-hidden="true"></span>{/if}</button>
+      {/if}
+      {#if zoomPct !== 100}
+        <button class="zoom" title="Reset zoom" aria-label="Zoom {zoomPct}%, click to reset" onclick={() => snap.active !== null && call('reset_zoom', { id: snap.active })}>{zoomPct}%</button>
+      {/if}
+      <button class="ib in star" class:marked class:keep={marked} title={marked ? 'Remove bookmark' : 'Bookmark this page'} aria-label={marked ? 'Remove bookmark' : 'Bookmark this page'} disabled={!current?.url} onclick={toggleBookmark}>{@render icon('M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z', !!marked)}</button>
+      {#if loading}<span class="load" transition:fade={{ duration: T(150) }}></span>{/if}
+
+      {#if suggestions.length}
+        <ul class="pop suggest" role="listbox" aria-label="Suggestions" in:scale={{ start: 0.97, duration: T(250), easing: quintOut }} out:scale={{ start: 0.99, duration: T(150), easing: quintOut }}>
+          {#each suggestions as s, i (s.kind + s.url)}
+            <li role="option" aria-selected={i === sel} class:sel={i === sel} style:height="{ROW}px">
+              <!-- mousedown, not click: the address bar must not lose focus first -->
+              <button onmousedown={(e) => { e.preventDefault(); pick(s); }}>
+                <span class="k" title={s.kind} aria-label={s.kind}>
+                  {#if s.kind === 'tab'}{@render icon('M2 4.5h12v8H2zM2 4.5l2-2h3l1 2')}{:else if s.kind === 'bookmark'}{@render icon('M4 2h8v12l-4-3-4 3z')}{:else}{@render icon('M8 3a5 5 0 1 0 0 10A5 5 0 0 0 8 3zM8 5.5V8l2 1.5')}{/if}
+                </span>
+                <span class="t">{s.title || s.url}</span>
+                <span class="u">{s.url}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  </div>
+
+  <div class="grp end" data-tauri-drag-region data-claude={task.pill}>
+    {#if snap.hidden > 0}
+      <!-- Pages Claude reads that Ali cannot see. Stop shuts the agent, which closes them. -->
+      <div class="pill" role="status">
+        <span class="open"><span class="pd"></span><span class="pt">Claude: {snap.hidden} hidden page{snap.hidden === 1 ? '' : 's'}</span></span>
+        <button class="stop" title="Stop" aria-label="Stop Claude" onclick={() => call('agent_stop')}>{@render icon('M5 5h6v6H5z', true)}</button>
+      </div>
+    {/if}
+    {#if task.pill !== 'none' && !(sidebar && pane === 'claude')}
+      <!-- Claude's task while the pane is closed. The whole pill opens the pane; Stop is its own button. -->
+      <div class="pill" transition:fade={{ duration: T(200) }}>
+        <button class="open" title={task.title ? `Claude: ${task.title}` : 'Claude'} onclick={() => { sidebar = true; pane = 'claude'; }}>
+          <span class="pd" class:off={task.pill !== 'working'}></span>
+          <span class="pt">{task.pill === 'working' ? 'Claude is working' : task.pill === 'done' ? 'Claude finished' : 'Claude stopped'}</span>
+          {#if task.title}<span class="pn">{task.title}</span>{/if}
+        </button>
+        {#if task.pill === 'working'}<button class="stop" title="Stop" aria-label="Stop Claude" onclick={stopClaude}>{@render icon('M5 5h6v6H5z', true)}</button>{/if}
+      </div>
+    {/if}
+    <div class="cap">
+      <button class="ib" title="Sidebar" aria-label="Sidebar" aria-pressed={sidebar} onclick={() => (sidebar = !sidebar)}>{@render icon('M4 3h8a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM6 3v10')}</button>
+      <button class="ib" title="Ask Claude" aria-label="Ask Claude" aria-pressed={sidebar && pane === 'claude'} onclick={() => openPane('claude')}>{@render icon('M8 2l1.4 4.6L14 8l-4.6 1.4L8 14l-1.4-4.6L2 8l4.6-1.4z')}</button>
+      <button class="ib" title="Downloads" aria-label="Downloads" aria-haspopup="dialog" aria-expanded={popKind === 'downloads'} bind:this={dlBtn} onclick={() => (userPop = userPop === 'downloads' ? null : 'downloads')}>{@render icon('M8 2v8M5 7l3 3 3-3M3 13h10')}</button>
+    </div>
+  </div>
+</header>
+
+<div class="slim" style:top="{topInset - slim * SLIM}px">
+  <!-- First, so the bars below never move it while Ali aims at Allow. -->
+  {#if confirm}<AgentBar {confirm} bind:rows={agentRows} />{/if}
+  {#if storageError}<p class="bar danger" role="alert">{storageError}</p>{/if}
+  {#if offer > 0}
+    <div class="bar" role="status">
+      <span>Restore {offer} tab{offer === 1 ? '' : 's'} from last time?</span>
+      <button onclick={() => resolveOffer('restore_session')}>Restore</button>
+      <button onclick={() => resolveOffer('dismiss_session')}>Not now</button>
+    </div>
+  {/if}
+  {#if stuck}
+    <div class="bar" role="status">
+      <span>Video stuck?</span>
+      <button onclick={() => call('watchdog_reload', { tab: snap.active })}>Reload without blocking</button>
+      <button onclick={() => call('watchdog_dismiss', { tab: snap.active })}>Not now</button>
+    </div>
+  {/if}
+  {#if findOpen}{#key findSeq}<FindBar onclose={closeFind} result={findResult} />{/key}{/if}
+  {#if note}<p class="bar" role="status">{note}</p>{/if}
+  {#if error}<p class="bar danger" role="alert">{error}</p>{/if}
+</div>
+
+{#if sidebar}
+  <aside in:fly={{ x: -SIDEBAR_W, duration: T(220), easing: quintOut }} out:fly={{ x: -SIDEBAR_W, duration: T(180), easing: quintOut }} style:top="{topInset}px" style:width="{SIDEBAR_W}px">
+    {#if solo}
+      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
+    {:else}
+    <div class="seg" role="tablist" aria-label="Sidebar">
+      <button role="tab" aria-selected={pane === 'bookmarks'} class:on={pane === 'bookmarks'} onclick={() => (pane = 'bookmarks')}>Bookmarks</button>
+      <button role="tab" aria-selected={pane === 'history'} class:on={pane === 'history'} onclick={() => (pane = 'history')}>History</button>
+    </div>
+    {/if}
+    {#if pane === 'history'}
+      <HistoryView onopen={open} />
+    {:else if pane === 'bookmarks'}
+      <BookmarksView onopen={open} onchange={loadBookmarks} />
+    {:else if pane === 'sync'}
+      <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
+    {:else if pane === 'claude'}
+      <ClaudePanel tab={current && !current.home ? snap.active : null} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} />
+    {/if}
+  </aside>
+{/if}
+
+<!-- Claude's tabs: Rust sits the page 3 px inside the content area, so this frame shows around it. -->
+{#if current?.agent}<div class="agentframe" style:left="{leftInset}px" style:top="{topInset}px" aria-hidden="true"></div>{/if}
+
+{#if current?.home}
+  <Home left={leftInset} top={topInset} {bookmarks} onopen={open} />
+{/if}
+
+{#if current?.failed}
+  <main class="errpage" style:left="{leftInset}px" style:top="{topInset}px">
+    {#if current.crashed}
+      <h1>This page stopped</h1>
+      <p class="addr">{current.url || current.target}</p>
+      <button class="plain" onclick={() => nav('reload')}>Reload</button>
+    {:else}
+      <h1>Can't open this page</h1>
+      <p class="addr">{current.target}</p>
+      <p>The page did not load. Check the address and your connection.</p>
+      <button class="plain" onclick={() => nav('reload')}>Retry</button>
+    {/if}
+  </main>
+{/if}
+
+<style>
+  .tabbar { position: absolute; left: 0; top: 0; right: 0; height: 38px; display: flex; align-items: center; gap: 2px; padding: 0 8px 0 78px; background: var(--win); overflow: hidden; }
+  header { position: absolute; left: 0; top: 38px; right: 0; height: 44px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; padding: 0 8px; background: var(--win); border-bottom: 1px solid var(--hairline); }
+  .grp { display: flex; align-items: center; gap: 6px; flex: none; }
+  .center { display: flex; justify-content: center; min-width: 0; }
+  .cap { display: flex; align-items: center; height: 32px; border-radius: 16px; border: 1px solid var(--capsule-line); background: var(--field); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+  .pill { display: flex; align-items: center; height: 32px; min-width: 0; max-width: 240px; border-radius: 16px; border: 1px solid var(--capsule-line); background: var(--field); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+  .pill .open { display: flex; align-items: center; gap: 6px; min-width: 0; height: 100%; padding: 0 12px; border-radius: 16px; font-size: 12px; }
+  .pill .pt { flex: none; white-space: nowrap; }
+  .pill .pn { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
+  .pill .stop { flex: none; width: 28px; height: 28px; margin-right: 1px; display: grid; place-items: center; border-radius: 14px; color: var(--accent); }
+  .pd { flex: none; width: 6px; height: 6px; border-radius: 3px; background: var(--accent); animation: pd 1s ease-in-out infinite; }
+  .pd.off { animation: none; background: var(--text-2); }
+  @keyframes pd { 50% { opacity: 0.25; } }
+  .div { width: 1px; height: 14px; background: var(--hairline); }
+  .ib { width: 32px; height: 100%; display: grid; place-items: center; flex: none; border-radius: 16px; transition: background-color 0.15s ease-out, opacity 0.15s ease-out; }
+  .ib:active:not(:disabled) { background: var(--hairline); }
+  .ib[aria-pressed='true'] { background: var(--hover); }
+  .plus { width: 28px; height: 28px; border-radius: 14px; }
+
+  /* Fills the room between the side groups, like Brave; capped so it stays a pill, not a bar. */
+  .field { position: relative; display: flex; align-items: center; width: 100%; max-width: 720px; height: 32px; border-radius: 16px; border: 1px solid var(--capsule-line); background: var(--field); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 0 transparent; transition: background-color 0.15s ease-out, box-shadow 0.15s ease-out; }
+  .field.editing, .field:focus-within { background: var(--field-focus); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 2px var(--accent); }
+  .in { width: 26px; height: 26px; margin: 0 2px; border-radius: 13px; }
+  .mag { position: absolute; left: 10px; display: grid; color: var(--text-2); pointer-events: none; }
+  .shield.gone { visibility: hidden; }
+  .shield { color: var(--text-2); }
+  .shield.on { color: var(--accent); }
+  .field form { flex: 1; min-width: 0; height: 100%; }
+  input { width: 100%; height: 100%; padding: 0 4px; border: 0; background: none; outline: none; }
+  input.idle { color: transparent; caret-color: transparent; text-align: center; }
+  input.idle::placeholder { color: var(--text-2); }
+  input.idle::selection { background: none; }
+  .host { position: absolute; left: 36px; right: 36px; text-align: center; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ns { color: var(--text-2); }
+  .key { position: relative; color: var(--text-2); }
+  .kd { position: absolute; top: 4px; right: 4px; width: 5px; height: 5px; border-radius: 3px; background: var(--accent); }
+  .zoom { flex: none; height: 22px; margin: 0 2px; padding: 0 8px; border: 1px solid var(--hairline); border-radius: 11px; font-size: 12px; color: var(--text-2); }
+  .zoom:hover { background: var(--hover); }
+  .star { opacity: 0; }
+  .field:hover .star, .field:focus-within .star, .star.keep { opacity: 1; }
+  .star.marked { color: var(--accent); }
+  .load { position: absolute; left: 16px; right: 16px; bottom: 0; height: 2px; border-radius: 1px; background: var(--accent); transform-origin: left; animation: load 1.2s ease-out infinite; }
+  @keyframes load { 0% { transform: scaleX(0.05); } 70% { transform: scaleX(0.9); } 100% { transform: scaleX(1); opacity: 0.3; } }
+
+  .pop { position: absolute; left: 0; right: 0; top: calc(100% + 3px); margin: 0; padding: 4px; list-style: none; background: var(--popover); border-radius: 12px; box-shadow: var(--shadow); z-index: 5; transform-origin: top center; }
+  .pop li { display: flex; }
+  .pop li button { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 8px; padding: 0 8px; text-align: left; }
+  .pop li.sel { background: color-mix(in srgb, var(--accent) 15%, transparent); border-radius: 6px; }
+  .pop .k { flex: none; display: grid; color: var(--text-2); }
+  .pop .t { flex: 0 1 auto; max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pop .u { flex: 1; min-width: 0; font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .tab { position: relative; flex: 0 1 220px; min-width: 90px; height: 30px; display: flex; align-items: center; border-radius: 8px; transition: background-color 0.25s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.25s cubic-bezier(0.22, 1, 0.36, 1); }
+  .tab:hover:not(.active) { background: var(--hover); }
+  .tab + .tab::before { content: ''; position: absolute; left: -1px; top: 8px; bottom: 8px; width: 1px; background: var(--hairline); transition: opacity 0.15s ease-out; }
+  .tab.active::before, .tab:hover::before, .tab.active + .tab::before, .tab:hover + .tab::before { opacity: 0; }
+  .tab.active { background: var(--tab-active); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15); }
+  .pick { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 6px; padding: 0 4px 0 8px; text-align: left; }
+  .tab:hover .pick, .tab.active .pick { background: none; }
+  .fav { flex: none; width: 16px; height: 16px; color: var(--text-2); opacity: 0.7; }
+  .tt { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab.active .tt { font-weight: 500; }
+  .tab.asleep .tt { opacity: 0.6; }
+  .close { flex: none; width: 20px; height: 20px; margin-right: 4px; display: grid; place-items: center; opacity: 0; color: var(--text-2); transition: opacity 0.15s ease-out, background-color 0.15s ease-out; }
+  .tab:hover .close, .tab.active .close, .close:focus-visible { opacity: 1; }
+
+  .tab.agent::after { content: ''; position: absolute; left: 10px; right: 10px; bottom: 0; height: 3px; border-radius: 2px; background: var(--accent); }
+  .agentframe { position: absolute; right: 0; bottom: 0; border: 3px solid var(--accent); pointer-events: none; }
+
+  .slim { position: absolute; left: 0; right: 0; }
+  .bar { height: 28px; margin: 0; padding: 0 12px; display: flex; align-items: center; gap: 8px; font-size: 12px; background: var(--win); border-bottom: 1px solid var(--hairline); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar button { height: 20px; padding: 0 8px; color: var(--accent); }
+  .bar.danger { color: var(--danger); }
+
+  aside { position: absolute; left: 0; bottom: 0; padding: 8px; background: var(--win); border-right: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 6px; }
+  .head { display: flex; align-items: center; justify-content: space-between; flex: none; height: 28px; padding: 0 0 0 8px; font-weight: 500; }
+  .head .ib { width: 28px; height: 28px; }
+  .seg { display: flex; padding: 2px; border-radius: 8px; background: var(--field); flex: none; }
+  .seg button { flex: 1; height: 24px; font-size: 12px; border-radius: 6px; }
+  .seg button.on { background: var(--tab-active); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15); }
+
+  .errpage { position: absolute; right: 0; bottom: 0; background: var(--page); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; padding: 24px; }
+  .errpage h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  .errpage p { margin: 0; color: var(--text-2); }
+  .errpage .addr { max-width: 80%; overflow-wrap: anywhere; font-size: 12px; }
+  .plain { height: 28px; padding: 0 16px; background: var(--field); }
+</style>

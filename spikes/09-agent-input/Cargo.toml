@@ -1,0 +1,17 @@
+[package]
+name = "agent-input-spike"
+version = "0.0.1"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = "=2.7.6"
+
+[dependencies]
+tauri = { version = "=2.12.7", features = ["unstable"] }
+serde_json = "1"
+# Same versions as spike 01's Cargo.lock (they come in through wry). Mac only.
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSDate", "NSObject", "NSString", "NSURL", "NSDictionary", "NSArray", "NSError", "NSData", "NSPathUtilities", "NSGeometry", "NSValue"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKUserScript", "WKContentRuleList", "WKContentRuleListStore", "objc2-app-kit", "WKContentWorld", "WKFrameInfo", "WKSnapshotConfiguration", "block2"] }
+block2 = "=0.6.2"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "block2"] }
