@@ -462,6 +462,15 @@ Limits. A slept page loses what the saved list does not hold: typed text, scroll
 
 The mark. App.svelte draws a sleeping tab with a small moon in place of the globe and dimmed text.
 
+### mac/window.rs (Mac window behaviour, 29/11/26)
+What it does. Makes Iron's window act like other Mac apps. Two parts.
+
+Double-click (`decide`, `read_action`, `apply`). The toolbar and the tab strip are drag regions, so you can drag the window from any empty space there. The chrome (App.svelte) also listens for a double-click: if the click landed on the bare drag region itself (not on a button, a tab or the address field inside it) it calls the command `title_double_click` (main.rs). Rust then reads what System Settings > Desktop & Dock says a title-bar double-click does (`AppleActionOnDoubleClick`: Maximize, Minimize or None; the old yes/no `AppleMiniaturizeOnDoubleClick` if the text is not there; nothing set means zoom). `apply` asks AppKit to zoom (`performZoom:`) or minimize (`performMiniaturize:`) the main window, the same call the green and yellow buttons make, so the animation and the button state are right. It never enters full screen. The green button, Option-click, the tiling menu on hover, and the Window menu come from AppKit and the window style, not from this file.
+
+Frame (`Frame`, `fit`, `note`, `save`, `restore`). While Iron runs, the window's position and size are kept in memory (`note`, on move and resize; skipped while zoomed, minimized or full screen). At a clean quit `save` writes them to `window.json` in the profile folder (a few bytes, atomic rename). At start `restore` reads the file (at most 1 KB, garbage is ignored) and `fit` puts the frame on a screen that exists now: the screen it overlaps most, else the first one; shrunk to fit, never smaller than 640 by 400, moved fully inside the work area (the screen minus the menu bar and Dock). So a frame saved on a monitor you unplugged comes back on the main screen. Test runs never note or save.
+
+Rust words used here. `AtomicU8` is a number that threads can change safely without a lock; the selftest uses one to force the double-click action so a test never minimizes a window. `serde` turns the frame into JSON text and back.
+
 ## UI (app/src)
 
 ### Home.svelte

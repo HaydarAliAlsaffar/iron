@@ -1185,6 +1185,7 @@ impl Run {
         const STUDY: &[(&str, &str)] = &[
             ("new_tab", "CmdOrCtrl+T"),
             ("close_tab", "CmdOrCtrl+W"),
+            ("close_window", "CmdOrCtrl+Shift+W"), // the Mac standard, not in STUDY.md (window item)
             ("reopen_tab", "CmdOrCtrl+Shift+T"),
             ("focus_address", "CmdOrCtrl+L"),
             ("reload", "CmdOrCtrl+R"),
@@ -7130,6 +7131,15 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only the window tests, double-click, menus, saved frame (IRON_ONLY_WINDOW=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_WINDOW").is_some() {
+            run.window_item();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the Phase 7 item 2 tests, find, print, the stopped page, shortcuts (IRON_ONLY_BASICS=1).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_BASICS").is_some() {
@@ -7357,6 +7367,8 @@ pub fn spawn(app: AppHandle) {
         run.open_links();
         #[cfg(target_os = "macos")]
         run.basics();
+        #[cfg(target_os = "macos")]
+        run.window_item();
         #[cfg(target_os = "macos")]
         run.user_scripts();
         #[cfg(target_os = "macos")]
@@ -15469,6 +15481,165 @@ impl Run {
         self.report("basics: the print operation's view has a size", r);
         let r = self.basics_shortcuts();
         self.report("basics: Cmd+D bookmarks and unbookmarks, Cmd+Y shows History, Cmd+Shift+L toggles the sidebar", r);
+    }
+
+
+    // ---- Window item: standard Mac window behaviour (IRON_ONLY_WINDOW=1) ----
+    // IRON_WINDOW_CONTROL=anybutton: the test also sends the double-click command from a button, as a
+    // build with no "empty space only" rule would. The button line must then FAIL.
+
+    #[cfg(target_os = "macos")]
+    fn window_item(&mut self) {
+        let r = self.window_menus();
+        self.report("window: Window menu, Zoom, Bring All to Front, Enter Full Screen (Ctrl+Cmd+F), Close Window (Cmd+Shift+W) next to Close Tab (Cmd+W)", r);
+        let r = self.window_double_click();
+        self.report("window: a double-click on empty toolbar space does the title-bar action; on a button or the address field it does nothing", r);
+        let r = self.window_frame();
+        self.report("window: a saved frame on a gone screen, or too big, comes back inside a connected screen; a test run saves nothing", r);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_menus(&self) -> Result<String, String> {
+        use tauri::menu::MenuItemKind;
+        let menu = self.app.menu().ok_or("no menu set")?;
+        let subs: Vec<_> = menu.items().map_err(|e| e.to_string())?.into_iter().filter_map(|k| k.as_submenu().cloned()).collect();
+        let win = subs.iter().find(|m| m.id().0 == tauri::menu::WINDOW_SUBMENU_ID).ok_or("no Window submenu with the window id")?;
+        let titles: Vec<String> = win.items().map_err(|e| e.to_string())?.iter().filter_map(|k| match k {
+            MenuItemKind::Predefined(p) => p.text().ok().filter(|t| !t.is_empty()),
+            _ => None,
+        }).collect();
+        if titles != ["Minimize", "Zoom", "Bring All to Front"] {
+            return Err(format!("Window menu items are {titles:?}"));
+        }
+        let native = self.on_main(|| {
+            use objc2::sel;
+            let mtm = objc2::MainThreadMarker::new().expect("main thread");
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            let Some(wm) = app.windowsMenu() else { return Err("AppKit has no Window menu".to_string()) };
+            let item = |m: &objc2_app_kit::NSMenu, t: &str| m.itemArray().iter().find(|i| i.title().to_string() == t);
+            let zoom = item(&wm, "Zoom").ok_or("no Zoom item")?;
+            let mini = item(&wm, "Minimize").ok_or("no Minimize item")?;
+            let front = item(&wm, "Bring All to Front").ok_or("no Bring All to Front item")?;
+            if zoom.action() != Some(sel!(performZoom:)) || front.action() != Some(sel!(arrangeInFront:)) || mini.action() != Some(sel!(performMiniaturize:)) {
+                return Err("a Window item has the wrong action".to_string());
+            }
+            if mini.keyEquivalent().to_string() != "m" {
+                return Err(format!("Minimize key is {:?}", mini.keyEquivalent().to_string()));
+            }
+            // Enter Full Screen anywhere in the menu bar: toggleFullScreen: items. Mine (muda) is Ctrl+Cmd+F;
+            // AppKit may add its own (Globe F) as well, which is fine.
+            use objc2_app_kit::NSEventModifierFlags as M;
+            let mut all = vec![];
+            for top in app.mainMenu().iter().flat_map(|m| m.itemArray().to_vec()) {
+                if let Some(sub) = top.submenu() {
+                    for i in sub.itemArray().iter().filter(|i| i.action() == Some(sel!(toggleFullScreen:))) {
+                        all.push((top.title().to_string(), i.title().to_string(), i.keyEquivalent().to_string(), i.keyEquivalentModifierMask()));
+                    }
+                }
+            }
+            if !all.iter().any(|(_, _, k, m)| k == "f" && m.contains(M::Control | M::Command)) {
+                return Err(format!("no Ctrl+Cmd+F full screen item: {all:?}"));
+            }
+            Ok(())
+        })?;
+        native?;
+        let keys = |id: &str| crate::menu::SHORTCUTS.iter().find(|s| s.0 == id).map(|s| s.2);
+        if keys("close_tab") != Some("CmdOrCtrl+W") || keys("close_window") != Some("CmdOrCtrl+Shift+W") {
+            return Err("Close Tab and Close Window keys are wrong".into());
+        }
+        Ok("Window menu is AppKit's: Minimize (Cmd+M), Zoom (performZoom:), Bring All to Front; Enter Full Screen is toggleFullScreen: on Ctrl+Cmd+F; Cmd+W closes the tab and Cmd+Shift+W the window".into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dbl(&self, selector: &str) -> Result<(), String> {
+        self.chrome_eval(&format!("document.querySelector({selector:?})?.dispatchEvent(new MouseEvent('dblclick', {{ bubbles: true, button: 0 }}))"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_double_click(&self) -> Result<String, String> {
+        use crate::mac::window::{force_action, Action, CLICKS};
+        let win = self.app.get_window("main").ok_or("no main window")?;
+        let zoomed = || win.is_maximized().unwrap_or(false);
+        let clicks = || CLICKS.load(Ordering::SeqCst);
+        // Real settings are read without crashing, and a forced action never touches the user's Dock settings.
+        force_action(None);
+        let real = crate::mac::window::read_action();
+        force_action(Some(Action::Zoom));
+        let (c0, z0) = (clicks(), zoomed());
+        // Buttons and the address field: nothing, even though the page sends a double-click from them.
+        let control = std::env::var("IRON_WINDOW_CONTROL").is_ok_and(|v| v == "anybutton");
+        for sel in ["header .cap button", "header .field input", "header .field", "nav.tabbar button"] {
+            self.dbl(sel)?;
+        }
+        if control {
+            self.chrome_eval("window.__TAURI_INTERNALS__.invoke('title_double_click')")?;
+        }
+        sleep(Duration::from_millis(600));
+        if clicks() != c0 || zoomed() != z0 {
+            force_action(None);
+            return Err(format!("a double-click on a button or the address field reached the window ({} calls, zoomed {z0} to {})", clicks() - c0, zoomed()));
+        }
+        // Empty toolbar space: Zoom toggles the window. Twice: it comes back.
+        self.dbl("header")?;
+        if !wait(|| zoomed() != z0) {
+            force_action(None);
+            return Err("a double-click on empty toolbar space did not zoom the window".into());
+        }
+        self.dbl("header")?;
+        if !wait(|| zoomed() == z0) {
+            force_action(None);
+            return Err("a second double-click did not bring the window back".into());
+        }
+        // The setting "do nothing": the command arrives and nothing happens.
+        force_action(Some(Action::Nothing));
+        let c1 = clicks();
+        self.dbl("header .center")?;
+        sleep(Duration::from_millis(600));
+        force_action(None);
+        if clicks() != c1 + 1 {
+            return Err("the toolbar double-click did not reach the command".into());
+        }
+        if zoomed() != z0 {
+            return Err("the setting \"do nothing\" still zoomed the window".into());
+        }
+        Ok(format!("empty space zooms and unzooms; button, field and tab buttons do nothing; \"do nothing\" does nothing; this Mac's setting reads as {real:?}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_frame(&self) -> Result<String, String> {
+        use crate::mac::window::{restore, write, Frame};
+        let mons = self.app.available_monitors().map_err(|e| e.to_string())?;
+        if mons.is_empty() {
+            return Err("no screen".into());
+        }
+        let dir = std::env::temp_dir().join(format!("iron-selftest-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let inside = |p: ((f64, f64), (f64, f64))| {
+            mons.iter().any(|m| {
+                let (a, k) = (m.work_area(), m.scale_factor());
+                let (x, y, w, h) = (p.0 .0 * k, p.0 .1 * k, p.1 .0 * k, p.1 .1 * k);
+                x >= a.position.x as f64 - 1.0 && y >= a.position.y as f64 - 1.0 && x + w <= (a.position.x + a.size.width as i32) as f64 + 1.0 && y + h <= (a.position.y + a.size.height as i32) as f64 + 1.0
+            })
+        };
+        let mut bad = vec![];
+        for (name, f) in [
+            ("a gone screen", Frame { x: 900_000, y: -900_000, w: 800, h: 600 }),
+            ("too big", Frame { x: 0, y: 0, w: 90_000, h: 90_000 }),
+            ("too small", Frame { x: 10, y: 10, w: 1, h: 1 }),
+        ] {
+            write(&dir, f).map_err(|e| e.to_string())?;
+            match restore(&self.app, &dir) {
+                Some(p) if inside(p) && p.1 .0 >= 639.0 && p.1 .1 >= 399.0 => {}
+                other => bad.push(format!("{name}: {other:?}")),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // A test run never remembers or saves a frame (it would overwrite Ali's).
+        let data = self.app.state::<crate::db::DataDir>().0.clone();
+        if data.join("window.json").exists() {
+            bad.push("a test run wrote window.json".into());
+        }
+        if bad.is_empty() { Ok("gone screen, huge and tiny frames all land inside a screen at least 640x400; no window.json in the test data folder".into()) } else { Err(bad.join("; ")) }
     }
 
     fn basics_tab(&self, n: &str, path: &str) -> Result<u32, String> {

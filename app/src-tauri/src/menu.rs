@@ -18,6 +18,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("new_tab", "New Tab", "CmdOrCtrl+T", true),
     ("reopen_tab", "Reopen Closed Tab", "CmdOrCtrl+Shift+T", true),
     ("close_tab", "Close Tab", "CmdOrCtrl+W", true),
+    // Window item: the standard Mac shortcut for closing the window. Cmd+W stays "close the tab".
+    ("close_window", "Close Window", "CmdOrCtrl+Shift+W", true),
     ("focus_address", "Open Location", "CmdOrCtrl+L", true),
     ("reload", "Reload", "CmdOrCtrl+R", true),
     ("zoom_in", "Zoom In", "CmdOrCtrl+=", true),
@@ -132,6 +134,9 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     // shortcut: Mac only, add WebView2 when Phase 2c starts
     if cfg!(target_os = "macos") {
         view.append(&sep()?)?;
+        // toggleFullScreen: with Ctrl+Cmd+F (muda's own key for it). Zoom and full screen stay two things.
+        view.append(&PredefinedMenuItem::fullscreen(app, Some("Enter Full Screen"))?)?;
+        view.append(&sep()?)?;
         view.append(&CheckMenuItem::with_id(app, DARK_PAGES, "Dark Pages", true, crate::dark::is_on(), None::<&str>)?)?;
         view.append(&CheckMenuItem::with_id(app, SLEEP_TABS, "Sleep Background Tabs", true, crate::sleep::is_on(), None::<&str>)?)?;
     }
@@ -147,8 +152,21 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &MenuItem::with_id(app, crate::agent::MENU_STOP, "Stop Claude", true, None::<&str>)?,
         ],
     )?;
-    let window = Submenu::with_items(app, "Window", true, &[&PredefinedMenuItem::minimize(app, None)?])?;
-    let file = submenu(app, "File", &["new_tab", "reopen_tab", "close_tab", "focus_address", "bookmark", "print"])?;
+    // The WINDOW_SUBMENU_ID makes Tauri tell AppKit this is the Window menu, so macOS adds Fill, Center,
+    // Move & Resize, Tile and the list of open windows by itself. Zoom is performZoom: (same as the green button).
+    let window = Submenu::with_id_and_items(
+        app,
+        tauri::menu::WINDOW_SUBMENU_ID,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, Some("Zoom"))?,
+            &sep()?,
+            &PredefinedMenuItem::bring_all_to_front(app, None)?,
+        ],
+    )?;
+    let file = submenu(app, "File", &["new_tab", "reopen_tab", "close_tab", "close_window", "focus_address", "bookmark", "print"])?;
     // Only Ali's own click reaches this item: no command or agent tool can start an import.
     #[cfg(target_os = "macos")]
     {
@@ -637,6 +655,8 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         }
         "reopen_tab" => tabs::reopen(app).map(|_| ()),
         "close_tab" => tabs::close_active(app),
+        // Closing the only window quits Iron, as the red button does (tabs are saved at exit).
+        "close_window" => app.get_window("main").map_or(Ok(()), |w| w.close().map_err(|e| e.to_string())),
         "focus_address" => focus_address(app),
         "downloads" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
         // These four are only asks to the chrome, which owns the sidebar, the bookmark star and the find bar.

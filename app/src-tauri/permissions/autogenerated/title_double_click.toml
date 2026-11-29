@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-title-double-click"
+description = "Enables the title_double_click command without any pre-configured scope."
+commands.allow = ["title_double_click"]
+
+[[permission]]
+identifier = "deny-title-double-click"
+description = "Denies the title_double_click command without any pre-configured scope."
+commands.deny = ["title_double_click"]

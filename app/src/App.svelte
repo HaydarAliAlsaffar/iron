@@ -438,7 +438,10 @@
   <svg width="16" height="16" viewBox="0 0 16 16" fill={fill ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path {d} /></svg>
 {/snippet}
 
-<svelte:window bind:innerWidth={winW} />
+<!-- A double-click on empty toolbar or tab-strip space: the Mac does what System Settings says for a
+     title-bar double-click (zoom, minimize or nothing). Only the drag region itself counts, never a
+     button, tab or the address field inside it. -->
+<svelte:window bind:innerWidth={winW} ondblclick={(e) => { if (e.button === 0 && (e.target as HTMLElement | null)?.getAttribute?.('data-tauri-drag-region') === '') call('title_double_click'); }} />
 
 <nav class="tabbar" aria-label="Tabs" data-tauri-drag-region>
   {#each snap.tabs as t (t.id)}

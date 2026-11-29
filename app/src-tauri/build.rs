@@ -70,6 +70,7 @@ const COMMANDS: &[&str] = &[
     "overlay_state",
     "overlay_size",
     "overlay_close",
+    "title_double_click",
 ];
 
 fn main() {

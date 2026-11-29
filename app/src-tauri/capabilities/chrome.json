@@ -70,6 +70,7 @@
     "allow-find-close",
     "allow-overlay-show",
     "allow-overlay-hide",
+    "allow-title-double-click",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "core:window:allow-start-dragging"

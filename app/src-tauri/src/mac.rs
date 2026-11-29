@@ -18,6 +18,8 @@ pub mod save;
 pub mod shot;
 pub mod stores;
 pub mod syncfs;
+// Standard window behaviour: title-bar double-click and the saved frame (Phase 8 window item).
+pub mod window;
 
 use objc2_web_kit::WKWebView;
 use std::ffi::c_void;

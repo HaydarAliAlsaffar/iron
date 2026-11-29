@@ -39,7 +39,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 # NSMenu, NSMenuItem: the field menu Iron owns, so it can close it (mac/names.rs). Features only; muda builds them already.
 # NSTextField: the name box of File > Profile > New Profile (mac/cookies.rs ask_text). Feature only, no new crate.
 # NSURL, NSDictionary, NSArray, NSError: quarantine and "show in Finder" for downloads (step 8).
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSPathUtilities", "NSDate", "NSObject", "NSString", "NSURL", "NSDictionary", "NSArray", "NSError", "NSData", "NSValue", "NSGeometry", "NSHTTPCookie", "NSUUID", "NSFileCoordinator", "NSFilePresenter", "block2"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSPathUtilities", "NSDate", "NSObject", "NSString", "NSURL", "NSDictionary", "NSArray", "NSError", "NSData", "NSValue", "NSGeometry", "NSHTTPCookie", "NSUUID", "NSFileCoordinator", "NSFilePresenter", "NSUserDefaults", "block2"] }
 # WKWebsiteDataStore, WKHTTPCookieStore, NSHTTPCookie, NSAlert: Import from Brave (brave.rs, mac/cookies.rs). Features only, no new crates.
 # NSUUID: a profile's own WebKit store (mac/stores.rs profile_store, Phase 7 item 5). wry turns it on already.
 # Approved in PLAN-v0.1.md section 4, already in the tree through wry. AnyObject and Retained.

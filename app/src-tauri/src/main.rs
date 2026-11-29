@@ -62,6 +62,9 @@ use tauri::{LogicalPosition, LogicalSize, Manager, Webview, WebviewUrl, WindowEv
 /// Held by every process spawn in Iron (claude.rs, brave.rs, mac/cookies.rs, mac/apw.rs, and the
 /// selftest's sweep decoys). mac/apw.rs holds it from making its pipe until Chrome has started:
 /// macOS has no pipe2, so for a moment that pipe could leak into a child forked by another thread.
+/// Real runs only: the window frame is remembered and saved at a clean quit (mac/window.rs).
+#[cfg(target_os = "macos")]
+static REMEMBER_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -90,6 +93,21 @@ async fn new_tab(webview: Webview, url: Option<String>) -> Result<u32, String> {
         Some(s) => tabs::open(webview.app_handle(), nav::parse_input(&s)?),
         None => tabs::open_home(webview.app_handle()),
     }
+}
+
+/// A double-click on empty toolbar or tab-strip space (the chrome checks the target). Does what System
+/// Settings says a title-bar double-click does: zoom, minimize or nothing.
+#[tauri::command]
+async fn title_double_click(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    #[cfg(target_os = "macos")]
+    {
+        mac::window::CLICKS.fetch_add(1, Ordering::SeqCst);
+        let app = webview.app_handle().clone();
+        let a = app.clone();
+        app.run_on_main_thread(move || mac::window::apply(&a, mac::window::read_action())).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -716,7 +734,7 @@ fn main() {
     let mut app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
-            list_tabs, new_tab, reopen_closed_tab, close_tab, switch_tab, navigate, go_back, go_forward, reload, reset_zoom,
+            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, navigate, go_back, go_forward, reload, reset_zoom,
             suggest, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,
@@ -730,6 +748,11 @@ fn main() {
         .on_window_event(|w, e| {
             if matches!(e, WindowEvent::Resized(_)) {
                 let _ = tabs::layout(w.app_handle());
+            }
+            // Remember where the window is (memory only; written at a clean quit). Not in test runs.
+            #[cfg(target_os = "macos")]
+            if matches!(e, WindowEvent::Resized(_) | WindowEvent::Moved(_)) && REMEMBER_FRAME.load(Ordering::SeqCst) {
+                mac::window::note(w.app_handle());
             }
             // Iron became active: a sync run, if sync is on (one flag check if it is off).
             if matches!(e, WindowEvent::Focused(true)) {
@@ -811,15 +834,25 @@ fn main() {
             shield::start(app.handle(), &dir, !hidden);
             app.manage(session::Store::new(dir));
             // --selftest runs while Ali uses the Mac: hidden window, never focused.
-            let win = WindowBuilder::new(app, "main")
+            // The frame of the last clean quit, fitted to the screens now connected (never in test runs).
+            #[cfg(target_os = "macos")]
+            let restored = if hidden { None } else { mac::window::restore(app.handle(), &picked.dir) };
+            #[cfg(not(target_os = "macos"))]
+            let restored: Option<((f64, f64), (f64, f64))> = None;
+            #[cfg(target_os = "macos")]
+            REMEMBER_FRAME.store(!hidden, Ordering::SeqCst);
+            let mut wb = WindowBuilder::new(app, "main")
                 .title("Iron")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(640.0, 400.0)
                 .title_bar_style(TitleBarStyle::Overlay)
                 .hidden_title(true)
                 .visible(!hidden || shots)
-                .focused(!hidden)
-                .build()?;
+                .focused(!hidden);
+            if let Some(((x, y), (w, h))) = restored {
+                wb = wb.position(x, y).inner_size(w, h);
+            }
+            let win = wb.build()?;
             let origins = ipc_guard::app_origins(app.handle());
             // The chrome may only ever show our own files. A remote page here would get IPC.
             let chrome = WebviewBuilder::new(ipc_guard::CHROME, WebviewUrl::App("index.html".into()))
@@ -894,6 +927,18 @@ fn main() {
             links::opened(app, urls);
             return;
         }
+        // Dock icon clicked while the window is minimized or hidden: bring it back. (tao answers "no" to
+        // AppKit's default handling, so nothing else does it.) Closing the window quits Iron, so there is
+        // never "no window" to rebuild.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
+            if let Some(w) = app.get_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+            return;
+        }
         // A clean quit saves the tabs and removes running.flag (a crash leaves it behind).
         if matches!(event, tauri::RunEvent::Exit) {
             #[cfg(target_os = "macos")]
@@ -902,6 +947,12 @@ fn main() {
             claude::cancel();
             history::drain(std::time::Duration::from_secs(2));
             session::on_exit(app);
+            #[cfg(target_os = "macos")]
+            if REMEMBER_FRAME.load(Ordering::SeqCst) {
+                if let Some(d) = app.try_state::<db::DataDir>() {
+                    mac::window::save(&d.0);
+                }
+            }
             // A profile switch: everything is saved; start the next Iron, which waits for this process
             // to exit (`--after-pid`, profiles.rs `on_exit`).
             profiles::on_exit();
