@@ -76,6 +76,9 @@ const PROFILE_MENU: &str = "profile_menu";
 pub const PROFILE_USE: &str = "profile_use:";
 pub const PROFILE_NEW: &str = "profile_new";
 pub const PROFILE_DELETE: &str = "profile_del:";
+pub const UPLOAD_MENU: &str = "upload_menu";
+pub const UPLOAD_ADD: &str = "upload_add";
+pub const UPLOAD_REMOVE: &str = "upload_rm:";
 /// File > Sync (sync_app.rs). Filled by `fill_sync` whenever the status changes.
 const SYNC_MENU: &str = "sync_menu";
 
@@ -156,6 +159,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &MenuItem::with_id(app, crate::agent::MENU_STOP, "Stop Claude", true, None::<&str>)?,
         ],
     )?;
+    #[cfg(target_os = "macos")]
+    {
+        agent.append(&sep()?)?;
+        agent.append(&Submenu::with_id(app, UPLOAD_MENU, "Upload Folders", true)?)?;
+    }
     // The WINDOW_SUBMENU_ID makes Tauri tell AppKit this is the Window menu, so macOS adds Fill, Center,
     // Move & Resize, Tile and the list of open windows by itself. Zoom is performZoom: (same as the green button).
     let window = Submenu::with_id_and_items(
@@ -266,6 +274,37 @@ pub fn sync_profiles(app: &AppHandle) {
     };
     if let Err(e) = fill() {
         eprintln!("menu: profiles: {e}");
+    }
+}
+
+/// Fill Agent > Upload Folders: the approved folders (shown only), Add Upload Folder, and Remove
+/// Upload Folder with one item per folder.
+#[cfg(target_os = "macos")]
+pub fn sync_uploads(app: &AppHandle) {
+    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(UPLOAD_MENU)?.as_submenu().cloned())) else { return };
+    let fill = || -> tauri::Result<()> {
+        for old in sub.items()? {
+            sub.remove(&old)?;
+        }
+        let list = crate::upload::folders(app);
+        if list.is_empty() {
+            sub.append(&MenuItem::new(app, "No folders yet", false, None::<&str>)?)?;
+        }
+        for dir in &list {
+            sub.append(&MenuItem::new(app, crate::upload::shown(dir), false, None::<&str>)?)?;
+        }
+        sub.append(&PredefinedMenuItem::separator(app)?)?;
+        sub.append(&MenuItem::with_id(app, UPLOAD_ADD, "Add Upload Folder\u{2026}", true, None::<&str>)?)?;
+        let rm: Vec<MenuItem<Wry>> = list
+            .iter()
+            .map(|dir| MenuItem::with_id(app, format!("{UPLOAD_REMOVE}{}", dir.to_string_lossy()), crate::upload::shown(dir), true, None::<&str>))
+            .collect::<tauri::Result<_>>()?;
+        let refs: Vec<&dyn IsMenuItem<Wry>> = rm.iter().map(|i| i as &dyn IsMenuItem<Wry>).collect();
+        sub.append(&Submenu::with_items(app, "Remove Upload Folder", !rm.is_empty(), &refs)?)?;
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        eprintln!("menu: upload folders: {e}");
     }
 }
 
@@ -397,6 +436,13 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     if id.starts_with(PROFILE_USE) || id == PROFILE_NEW || id.starts_with(PROFILE_DELETE) {
         let (app, id) = (app.clone(), id.to_string());
         std::thread::spawn(move || crate::profiles::on_menu(&app, &id));
+        return true;
+    }
+    // Agent > Upload Folders: an open panel and alerts that wait for Ali, so a thread of its own.
+    #[cfg(target_os = "macos")]
+    if id == UPLOAD_ADD || id.starts_with(UPLOAD_REMOVE) {
+        let (app, id) = (app.clone(), id.to_string());
+        std::thread::spawn(move || crate::upload::on_menu(&app, &id));
         return true;
     }
     // File > Sync: alerts and an open panel that wait for Ali, so a thread of its own.

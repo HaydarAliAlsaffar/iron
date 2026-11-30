@@ -168,6 +168,17 @@ pub fn stop_loading(ptr: *mut c_void) {
     }
 }
 
+/// Load a local page with WebKit read access to `access` (tabs.rs passes the file's folder; WebKit
+/// widens a single file to its folder anyway). Not loadRequest, which sets no read scope. Main thread.
+pub fn load_file(ptr: *mut c_void, file: &std::path::Path, access: &std::path::Path) {
+    use objc2_foundation::{NSString, NSURL};
+    let Some(wk) = (unsafe { ptr.cast::<WKWebView>().as_ref() }) else { return };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+    let read = NSURL::fileURLWithPath(&NSString::from_str(&access.to_string_lossy()));
+    // SAFETY: a live WKWebView on the main thread and two file URLs.
+    unsafe { wk.loadFileURL_allowingReadAccessToURL(&url, &read) };
+}
+
 /// Is the view hidden? Used by the selftest to count visible tabs.
 #[cfg(feature = "selftest")]
 pub fn is_hidden(ptr: *mut c_void) -> bool {

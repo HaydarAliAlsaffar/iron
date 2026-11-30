@@ -100,7 +100,18 @@
     // "email": newsletter, checkout and contact fields use it.
     var hint = function (e) { return /(^|\s)(username|webauthn)(\s|$)/i.test(String(attrOf.call(e, "autocomplete") || "")); };
     // Step 3: a password field whose autocomplete has new-password (Rust offers Apple's strong password there).
-    var newpw = function (e) { return isPw(e) && /(^|\s)new-password(\s|$)/i.test(String(attrOf.call(e, "autocomplete") || "")); };
+    // Also a sign-up page that marks its field current-password (ElevenLabs, 30/11/26): sign-up words in
+    // the page path, the form action or the field's name, id or test id, or two password fields in one
+    // form. A wrong guess only adds the strong password item to the menu.
+    var SIGNUP = /sign[-_ ]?up|register|registration|create[-_ ]?account|new[-_ ]?account|join|enrol/i;
+    var newpw = function (e) {
+      if (!isPw(e)) return false;
+      if (/(^|\s)new-password(\s|$)/i.test(String(attrOf.call(e, "autocomplete") || ""))) return true;
+      var f = formOf.call(e);
+      if (SIGNUP.test(location.pathname) || (f && SIGNUP.test(String(attrOf.call(f, "action") || "")))) return true;
+      if (["name", "id", "data-testid"].some(function (k) { return SIGNUP.test(String(attrOf.call(e, k) || "")); })) return true;
+      return !!f && siblings(e).filter(isPw).length >= 2;
+    };
     // Step 4: a verification code field: a text, tel or number input whose autocomplete has
     // one-time-code, or (the common markup without it) inputmode=numeric, a maxlength of 4 to 8 and a
     // name or id with otp, totp or code in it (not a zip, postal, promo, coupon, country, area,

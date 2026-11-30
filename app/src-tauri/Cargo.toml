@@ -30,13 +30,14 @@ psl = "=2.1.261"
 flate2 = "=1.1.11"
 sha2 = "=0.10.9"
 
+# WKBackForwardList, WKBackForwardListItem: Back and Forward read the item's address before going (agent_tools.rs go_history).
 # Phase 7 item 2: WKFindConfiguration and WKFindResult (find in page); NSPrintInfo and NSPrintOperation
 # (print). Features only, no new crates.
 # Mac only: native back/forward on the tab's WKWebView. Same version as spike 08
 # (wry already depends on it). Only WebKit features, so no extra crates. Content world, script
 # message, frame info, security origin and block2: the private-world bridge (mac/channel.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKUserScript", "WKContentRuleList", "WKContentRuleListStore", "objc2-app-kit", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKFrameInfo", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKHTTPCookieStore", "WKPreferences", "WKFindConfiguration", "WKFindResult", "block2"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKUserScript", "WKContentRuleList", "WKContentRuleListStore", "objc2-app-kit", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKFrameInfo", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKHTTPCookieStore", "WKPreferences", "WKFindConfiguration", "WKFindResult", "WKBackForwardList", "WKBackForwardListItem", "WKNavigation", "block2"] }
 # Both already in the tree through wry. For "was this a real click" (mac.rs user_gesture_now). NSGraphicsContext: the event constructors of mac/input.rs (step 5).
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSWorkspace", "NSView", "NSWindow", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAlert", "NSPrintInfo", "NSPrintOperation", "NSButton", "NSTextField", "NSControl", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSMenu", "NSMenuItem", "block2"] }
 # NSMenu, NSMenuItem: the field menu Iron owns, so it can close it (mac/names.rs). Features only; muda builds them already.

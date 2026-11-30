@@ -13,8 +13,8 @@
   // The allow buttons have no click handler on purpose: Rust takes Ali's real mouse press and release
   // on the button from the event monitor, and that is the answer. A key press or a script click does
   // nothing. Rust only needs to know which question this is (id and emit number), where each button
-  // is (agent_bar) and where the origin row ends.
-  // The buttons stay disabled for the first second, and while the full address is not on screen.
+  // is (agent_bar) and where the origin row (and an upload's details line) ends.
+  // The buttons stay disabled for the first second, and while the full address or details are not on screen.
   // Deny always works, by mouse or key (saying no is safe).
   // The bar is always first in the slim stack, so its buttons sit on the row Rust pins (y 92 to 116).
   import { invoke } from '@tauri-apps/api/core';
@@ -25,32 +25,37 @@
   const SLIM = 28; // one slim row, as in App.svelte
   const PAD = 10; // top and bottom padding (Rust's button row: 82 + 10, 24 tall)
   const ARM_MS = 1100; // Rust ignores presses for 1000 ms; a little more here so a click never lands early
-  const HIDDEN = 'Make the window taller to see the full address.';
+  const HIDDEN = 'Make the window taller to see the full address and details.';
   type Choice = 'allow' | 'session' | 'always' | 'deny';
   const buttons: Partial<Record<Choice, HTMLButtonElement | null>> = $state({});
   let originEl: HTMLParagraphElement | undefined = $state();
+  let detailEl: HTMLParagraphElement | undefined = $state();
   let textH = $state(0);
   let armed = $state(false);
   let hidden = $state(false);
   let note = $state('');
+  // An upload's label (file, size, field) gets a line of its own (confirm.rs Action::Upload words).
+  // It is never cut and must be on screen before Allow works, like the origin.
+  const ownLine = $derived(confirm.action === 'upload a file');
 
   // Whole slim rows, at least three; more if a long origin wraps.
   $effect(() => {
     rows = Math.max(3, Math.ceil((textH + 2 * PAD) / SLIM));
   });
 
-  // Tell Rust where each button is and where the origin row ends.
+  // Tell Rust where each button is and where the origin row (and the details line) ends.
   function report() {
     if (!originEl) return;
     const origin = originEl.getBoundingClientRect().bottom;
-    hidden = origin > innerHeight;
+    const detail = detailEl ? detailEl.getBoundingClientRect().bottom : null;
+    hidden = Math.max(origin, detail ?? 0) > innerHeight;
     const list = (Object.entries(buttons) as [Choice, HTMLButtonElement | null][])
       .filter(([, b]) => b)
       .map(([choice, b]) => {
         const r = b!.getBoundingClientRect();
         return { choice, x: r.left, y: r.top, w: r.width, h: r.height };
       });
-    invoke('agent_bar', { id: confirm.id, seq: confirm.seq, n: ++reports, buttons: list, origin }).catch(() => {});
+    invoke('agent_bar', { id: confirm.id, seq: confirm.seq, n: ++reports, buttons: list, origin, detail }).catch(() => {});
   }
   // A new confirm: clear the note and start the arm delay.
   $effect(() => {
@@ -68,6 +73,7 @@
     confirm.seq;
     textH;
     rows;
+    detailEl;
     report();
   });
   onMount(() => {
@@ -99,8 +105,9 @@
     {#if note || hidden}
       <p class="line why danger" role="alert">{note || HIDDEN}</p>
     {:else}
-      <p class="line why">{confirm.reason}{#if confirm.label} <bdi>"{confirm.label}"</bdi>{/if}<span class="path">{confirm.path}</span></p>
+      <p class="line why">{confirm.reason}{#if confirm.label && !ownLine} <bdi>"{confirm.label}"</bdi>{/if}<span class="path">{confirm.path}</span></p>
     {/if}
+    {#if confirm.label && ownLine}<p class="why detail" bind:this={detailEl}><bdi>{confirm.label}</bdi></p>{/if}
   </div>
   <div class="buttons">
     {#if confirm.kind === 'site'}
@@ -124,6 +131,8 @@
   .origin { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
   .why { font-size: 12px; color: var(--text-2); }
   .why.danger { color: var(--danger); }
+  /* An upload's details are never cut either. */
+  .detail { overflow-wrap: anywhere; }
   .path { margin-left: 8px; }
   .buttons { flex: none; display: flex; gap: 4px; }
   button { height: 24px; padding: 0 8px; font-size: 13px; color: var(--accent); }

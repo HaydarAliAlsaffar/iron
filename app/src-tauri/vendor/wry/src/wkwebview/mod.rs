@@ -117,6 +117,18 @@ pub fn new_window_source() -> Option<crate::NewWindowSource> {
   NEW_WINDOW_SOURCE.with(|s| s.borrow().clone())
 }
 
+// Iron patch: the navigation being decided sends a form again (main thread), see below.
+thread_local! {
+  pub(crate) static NAV_RESUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Iron patch: inside the navigation handler (macOS, main thread), does this navigation send a
+/// form again (WebKit's FormResubmitted, or a reload or Back/Forward whose request is a POST)?
+/// False anywhere else.
+pub fn navigation_resubmits() -> bool {
+  NAV_RESUBMIT.with(|c| c.get())
+}
+
 static WEBVIEW_STATE: LazyLock<RwLock<HashMap<String, WebViewState>>> =
   LazyLock::new(Default::default);
 

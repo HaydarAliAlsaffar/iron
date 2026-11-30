@@ -1,13 +1,13 @@
 diff -ru a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2006-07-23 20:21:28
-+++ b/src/lib.rs	2026-11-29 18:58:22
-@@ -386,7 +386,18 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -386,8 +386,19 @@
  #[cfg(any(target_os = "macos", target_os = "ios"))]
  use wkwebview::*;
  #[cfg(any(target_os = "macos", target_os = "ios"))]
 -pub use wkwebview::{PrintMargin, PrintOptions, WryWebView};
-+pub use wkwebview::{new_window_source, PrintMargin, PrintOptions, WryWebView};
-+
++pub use wkwebview::{navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
+ 
 +/// Iron patch: the frame that asked for a new window (see `new_window_source`).
 +#[cfg(any(target_os = "macos", target_os = "ios"))]
 +#[derive(Debug, Clone)]
@@ -18,12 +18,13 @@ diff -ru a/src/lib.rs b/src/lib.rs
 +  pub scheme: String,
 +  pub host: String,
 +}
- 
++
  #[cfg(target_os = "windows")]
  pub(crate) mod webview2;
+ #[cfg(target_os = "windows")]
 diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class/wry_web_view_ui_delegate.rs
---- a/src/wkwebview/class/wry_web_view_ui_delegate.rs	2006-07-23 20:21:28
-+++ b/src/wkwebview/class/wry_web_view_ui_delegate.rs	2026-11-29 18:58:11
+--- a/src/wkwebview/class/wry_web_view_ui_delegate.rs
++++ b/src/wkwebview/class/wry_web_view_ui_delegate.rs
 @@ -186,6 +186,16 @@
        window_features: &objc2_web_kit::WKWindowFeatures,
      ) -> Option<Retained<objc2_web_kit::WKWebView>> {
@@ -62,9 +63,9 @@ diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class
          None
        }
 diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
---- a/src/wkwebview/mod.rs	2006-07-23 20:21:28
-+++ b/src/wkwebview/mod.rs	2026-11-29 18:58:11
-@@ -106,6 +106,17 @@
+--- a/src/wkwebview/mod.rs
++++ b/src/wkwebview/mod.rs
+@@ -106,6 +106,29 @@
  
  static COUNTER: Counter = Counter::new();
  
@@ -79,6 +80,50 @@ diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 +  NEW_WINDOW_SOURCE.with(|s| s.borrow().clone())
 +}
 +
++// Iron patch: the navigation being decided sends a form again (main thread), see below.
++thread_local! {
++  pub(crate) static NAV_RESUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Iron patch: inside the navigation handler (macOS, main thread), does this navigation send a
++/// form again (WebKit's FormResubmitted, or a reload or Back/Forward whose request is a POST)?
++/// False anywhere else.
++pub fn navigation_resubmits() -> bool {
++  NAV_RESUBMIT.with(|c| c.get())
++}
++
  static WEBVIEW_STATE: LazyLock<RwLock<HashMap<String, WebViewState>>> =
    LazyLock::new(Default::default);
  
+diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
+--- a/src/wkwebview/navigation.rs
++++ b/src/wkwebview/navigation.rs
+@@ -2,7 +2,7 @@
+ use objc2_foundation::{NSHTTPURLResponse, NSObjectProtocol, NSString, NSURLResponse, ns_string};
+ use objc2_web_kit::{
+   WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationResponse,
+-  WKNavigationResponsePolicy,
++  WKNavigationResponsePolicy, WKNavigationType,
+ };
+ 
+ #[cfg(target_os = "ios")]
+@@ -93,7 +93,18 @@
+       }
+     } else {
+       let function = &this.ivars().navigation_policy_function;
+-      match function(url.to_string()) {
++      // Iron patch: a form sent again (a reload or Back onto a POST result), readable by the
++      // function (`crate::navigation_resubmits`). Written on every call, so it never goes stale.
++      let kind = action.navigationType();
++      let post = request
++        .HTTPMethod()
++        .is_some_and(|m| m.to_string().eq_ignore_ascii_case("POST"));
++      let resubmit = kind == WKNavigationType::FormResubmitted
++        || (post && (kind == WKNavigationType::BackForward || kind == WKNavigationType::Reload));
++      super::NAV_RESUBMIT.with(|c| c.set(resubmit));
++      let allow = function(url.to_string());
++      super::NAV_RESUBMIT.with(|c| c.set(false));
++      match allow {
+         true => (*handler).call((WKNavigationActionPolicy::Allow,)),
+         false => (*handler).call((WKNavigationActionPolicy::Cancel,)),
+       };

@@ -2,7 +2,7 @@ use objc2::DeclaredClass;
 use objc2_foundation::{NSHTTPURLResponse, NSObjectProtocol, NSString, NSURLResponse, ns_string};
 use objc2_web_kit::{
   WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationResponse,
-  WKNavigationResponsePolicy,
+  WKNavigationResponsePolicy, WKNavigationType,
 };
 
 #[cfg(target_os = "ios")]
@@ -93,7 +93,18 @@ pub(crate) fn navigation_policy(
       }
     } else {
       let function = &this.ivars().navigation_policy_function;
-      match function(url.to_string()) {
+      // Iron patch: a form sent again (a reload or Back onto a POST result), readable by the
+      // function (`crate::navigation_resubmits`). Written on every call, so it never goes stale.
+      let kind = action.navigationType();
+      let post = request
+        .HTTPMethod()
+        .is_some_and(|m| m.to_string().eq_ignore_ascii_case("POST"));
+      let resubmit = kind == WKNavigationType::FormResubmitted
+        || (post && (kind == WKNavigationType::BackForward || kind == WKNavigationType::Reload));
+      super::NAV_RESUBMIT.with(|c| c.set(resubmit));
+      let allow = function(url.to_string());
+      super::NAV_RESUBMIT.with(|c| c.set(false));
+      match allow {
         true => (*handler).call((WKNavigationActionPolicy::Allow,)),
         false => (*handler).call((WKNavigationActionPolicy::Cancel,)),
       };

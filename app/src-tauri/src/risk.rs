@@ -39,6 +39,12 @@ pub enum Act {
     Click,
     /// Typing into the target field, then Enter if `enter`.
     Type { enter: bool },
+    /// Choosing an option in a list (form_input on a select). Its words count like a click's (the
+    /// option's text comes in `value`), it may carry personal info like typing, and it counts as a
+    /// submit of its form: a list's change handler often submits it.
+    Choose,
+    /// The Delete key outside a text field: on a mail or file site it deletes the selected row.
+    Erase,
 }
 
 /// A form field as agent.js describes it. Never its value: only whether it holds something.
@@ -104,6 +110,8 @@ pub struct Facts {
     pub apple_pay: bool,
     /// The page's inputs (at most 300), to find card fields.
     pub page_fields: Vec<Field>,
+    /// The target draws itself from a closed shadow root (a custom element Iron cannot look into).
+    pub opaque: bool,
 }
 
 // ---- word lists (English whole words, and Arabic after normalizing) ----
@@ -544,13 +552,14 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
             out.push(Reason { kind, why });
         }
     };
-    let click = act == Act::Click;
+    let choose = act == Act::Choose;
+    let click = act == Act::Click || choose;
     let enter = act == Act::Type { enter: true };
     let typing = matches!(act, Act::Type { .. });
     // Enter in a field of a form submits it (implicit submission); in a text box it is a new line or a send.
     let enter_box = enter && f.editable;
     let enter_submits = enter && f.in_form && !f.editable;
-    let submits = (click && f.submit) || enter_submits;
+    let submits = (click && f.submit) || enter_submits || (choose && f.in_form);
     let host = page.host_str().unwrap_or("");
     let mail = mail_host(host);
     let button_like = f.tag == "button" || f.role == "button" || (f.tag == "input" && matches!(f.me.t.as_str(), "submit" | "button" | "image" | "reset"));
@@ -576,7 +585,7 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
     // A click into a text field only puts the cursor there, so its label's words are not checked
     // ("Search orders" is not an order). A checkbox, radio, switch or select can mean what it says
     // ("Subscribe to the plan"), so its words are, and on a payment page every field's are.
-    let toggle = f.role == "switch" || f.tag == "select" || matches!(f.me.t.as_str(), "checkbox" | "radio");
+    let toggle = choose || f.role == "switch" || f.tag == "select" || matches!(f.me.t.as_str(), "checkbox" | "radio");
     let words_count = click && (!f.field || toggle || !pay_page.is_empty());
     // Purchase: on a payment page, every click asks except one into a field; so does Enter.
     if (click && !f.field) || enter {
@@ -665,16 +674,17 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
         }
     }
 
-    // Personal info: typing into a personal field, or a submit carrying one.
-    if typing {
+    // Personal info: typing into a personal field (or choosing in a personal list), or a submit carrying one.
+    let fills = typing || choose;
+    if fills {
         if let Some(c) = personal(&f.me) {
             add(Kind::Personal, format!("your {c}"));
         }
     }
     if submits || enter {
         // The field Claude types into is filled by then.
-        let me = Field { f: f.me.f || typing, ..f.me.clone() };
-        let carried: Vec<&'static str> = f.fields.iter().chain(typing.then_some(&me)).filter(|x| x.f).filter_map(personal).collect();
+        let me = Field { f: f.me.f || fills, ..f.me.clone() };
+        let carried: Vec<&'static str> = f.fields.iter().chain(fills.then_some(&me)).filter(|x| x.f).filter_map(personal).collect();
         if let Some(c) = carried.first() {
             add(Kind::Personal, format!("form holds your {c}"));
             if !f.action.is_empty() && !same_origin(&f.action, page) {
@@ -683,6 +693,30 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
         }
         if f.fields.iter().any(|x| x.t.eq_ignore_ascii_case("password")) {
             add(Kind::Personal, "login form".into());
+        }
+    }
+    // A frame from the outside: Iron cannot see what a click or Enter in it does, so it asks.
+    if matches!(f.tag.as_str(), "iframe" | "frame") && (click || enter) {
+        add(Kind::Send, "inside a frame Iron cannot look into".into());
+    }
+    if f.opaque && (click || enter) {
+        add(Kind::Send, "inside a closed part of the page Iron cannot look into".into());
+    }
+    if f.tag == "canvas" && (click || enter) {
+        add(Kind::Send, "on a drawing Iron cannot read".into());
+    }
+    if act == Act::Erase {
+        add(Kind::Delete, "the Delete key".into());
+    }
+    out
+}
+
+/// Every reason for any of `acts` (a key press can be a click and an Enter at once), each once.
+pub fn assess_all(f: &Facts, page: &Url, acts: &[Act]) -> Vec<Reason> {
+    let mut out: Vec<Reason> = vec![];
+    for r in acts.iter().flat_map(|a| assess(f, page, *a)) {
+        if !out.iter().any(|x| x.why == r.why) {
+            out.push(r);
         }
     }
     out
@@ -728,13 +762,32 @@ mod tests {
 
     const SHOP: &str = "https://shop.test/items/7";
 
+    fn list(value: &str, nm: &str) -> Facts {
+        Facts { tag: "select".into(), role: "combobox".into(), field: true, value: value.into(), me: Field { t: "select".into(), nm: nm.into(), ..Default::default() }, ..Default::default() }
+    }
+
     /// (what, facts, page, act, the kinds that must fire; empty = no ask).
     fn table() -> Vec<(&'static str, Facts, &'static str, Act, Vec<Kind>)> {
         use Kind::*;
         let click = Act::Click;
+        let choose = Act::Choose;
         let card_page = Facts { page_fields: vec![Field { a: "cc-number".into(), ..input("text", "x") }], ..button("Show more") };
         vec![
             ("a plain button", button("Show details"), SHOP, click, vec![]),
+            ("choosing a plain option", list("Large", "size"), SHOP, choose, vec![]),
+            ("choosing a plain option in a GET form", Facts { in_form: true, method: "get".into(), action: "https://shop.test/items".into(), ..list("Newest first", "sort") }, SHOP, choose, vec![]),
+            ("choosing an option with a price", list("Express delivery $9.99", "ship"), SHOP, choose, vec![Purchase]),
+            ("choosing a Subscribe option", list("Subscribe yearly", "plan"), SHOP, choose, vec![Purchase]),
+            ("choosing in a list whose form posts", Facts { in_form: true, method: "post".into(), action: "https://shop.test/prefs".into(), ..list("Arabic", "lang") }, SHOP, choose, vec![Send]),
+            ("choosing in a list whose form goes to /checkout", Facts { in_form: true, method: "get".into(), action: "https://shop.test/checkout".into(), ..list("Two", "qty") }, SHOP, choose, vec![Purchase]),
+            ("choosing a country is personal", Facts { me: Field { t: "select".into(), a: "country-name".into(), nm: "country".into(), ..Default::default() }, ..list("Lebanon", "country") }, SHOP, choose, vec![Personal]),
+            ("a click into a frame", Facts { tag: "iframe".into(), ..Default::default() }, SHOP, click, vec![Send]),
+            ("Enter into a frame", Facts { tag: "iframe".into(), ..Default::default() }, SHOP, Act::Type { enter: true }, vec![Send]),
+            ("typing into a frame is not a click", Facts { tag: "iframe".into(), ..Default::default() }, SHOP, Act::Type { enter: false }, vec![]),
+            ("a click into a closed custom element", Facts { tag: "shut-box".into(), opaque: true, ..Default::default() }, SHOP, click, vec![Send]),
+            ("Enter on a closed custom element", Facts { tag: "shut-box".into(), opaque: true, ..Default::default() }, SHOP, Act::Type { enter: true }, vec![Send]),
+            ("a click on a canvas", Facts { tag: "canvas".into(), ..Default::default() }, SHOP, click, vec![Send]),
+            ("the Delete key on a page", Facts { tag: "body".into(), ..Default::default() }, SHOP, Act::Erase, vec![Delete]),
             ("a Next link", Facts { tag: "a".into(), href: "https://shop.test/items/8".into(), ..button("Next") }, SHOP, click, vec![]),
             ("a click into a text field", text_field(input("text", "q")), SHOP, click, vec![]),
             ("a GET search form", submit("Search", "get", "https://shop.test/search"), SHOP, click, vec![]),

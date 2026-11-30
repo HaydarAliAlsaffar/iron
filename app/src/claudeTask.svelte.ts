@@ -26,8 +26,9 @@ export const task = $state({
   question: '',
   answer: '',
   note: '',
-  // Earlier questions and answers on this page, oldest first, shown above the latest like a chat.
-  // Memory only, capped. Each question is still its own Claude run (no shared memory).
+  // Earlier questions and answers of this chat, oldest first, shown above the latest. Memory only,
+  // capped. Each new message sends them to Claude (claude.rs `earlier` caps and escapes them), so
+  // what Claude remembers is what the pane shows. New chat empties it.
   history: [] as { q: string; a: string; note: string }[],
   // What the pill shows. 'done' and 'stopped' last LINGER_MS, then it is 'none'.
   pill: 'none' as 'none' | 'working' | 'done' | 'stopped',
@@ -56,7 +57,8 @@ export async function ask(q: { tab: number; url: string; doc: number; title: str
   // Stop pressed before the job has started waits for its id here.
   let known: (id: number) => void = () => {};
   jobKnown = new Promise<number>((r) => (known = r));
-  if (task.question || task.answer || task.note) task.history = [...task.history, { q: task.question, a: task.answer, note: task.note }].slice(-HISTORY_MAX);
+  keep();
+  const history = task.history.filter((t) => t.q || t.a).map((t) => ({ q: t.q, a: t.a }));
   Object.assign(task, { acting: q.act, tab: q.tab, url: q.url, doc: q.doc, title: q.title, job: 0, question: q.question.trim(), answer: '', note: '', busy: true, pill: 'working' });
   const ch = new Channel<Ev>();
   ch.onmessage = (e) => {
@@ -69,7 +71,7 @@ export async function ask(q: { tab: number; url: string; doc: number; title: str
   };
   try {
     // Rust answers with the id of the job it reserved for this question.
-    const id = await invoke<number>('claude_ask', { tab: q.tab, question: q.question, act: q.act, onEvent: ch });
+    const id = await invoke<number>('claude_ask', { tab: q.tab, question: q.question, act: q.act, history, onEvent: ch });
     if (mine === run) task.job = id;
     known(id);
   } catch (e) {
@@ -99,8 +101,16 @@ export function stop() {
 // The page the chrome shows now (set by `leave`), so a status reply about another page is not adopted.
 let seen: { tab: number | null; doc: number } | null = null;
 
-// The chrome sees another tab or page (also while the pane is closed): an answer belongs to one
-// page, so a question stops and clears. An agent run belongs to the task, not the page.
+// The latest question and answer move up into the earlier turns.
+function keep() {
+  if (task.question || task.answer || task.note) task.history = [...task.history, { q: task.question, a: task.answer, note: task.note }].slice(-HISTORY_MAX);
+  Object.assign(task, { question: '', answer: '', note: '' });
+}
+
+// The chrome sees another tab or page (also while the pane is closed). A running question stops (its
+// page is gone) and the latest answer moves up into the earlier turns, so it is never shown as the
+// answer about the new page. The chat itself stays, as in Claude in Chrome. An agent run belongs to
+// the task, not the page.
 export function leave(tab: number | null, url: string, doc: number) {
   seen = { tab, doc };
   if (task.acting || (task.tab === tab && task.url === url && task.doc === doc)) return;
@@ -108,7 +118,15 @@ export function leave(tab: number | null, url: string, doc: number) {
   applied = ++seq; // a status request already in flight is now older than this change: drop its reply
   run++;
   own = false;
-  Object.assign(task, { busy: false, question: '', answer: '', note: '', history: [], pill: 'none' });
+  keep();
+  Object.assign(task, { busy: false, pill: 'none' });
+}
+
+// New chat: Claude's next message starts with no earlier turns. Not while a run is going.
+export function newChat() {
+  if (task.busy) return;
+  run++;
+  Object.assign(task, { question: '', answer: '', note: '', history: [], pill: 'none' });
 }
 
 // Is a job running that this window did not start? Asks Rust once and, while one runs, every 500 ms.

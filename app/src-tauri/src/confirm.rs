@@ -29,6 +29,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(120);
 pub const ARM: Duration = Duration::from_millis(1000);
 /// Page words and the path are cut to this many characters.
 pub const MAX_TEXT: usize = 60;
+/// An upload's label: the file's path, its size and the field, on a line of its own that wraps.
+/// Longer than the longest label `upload_label` builds, so the bar never cuts it.
+pub const MAX_UPLOAD_LABEL: usize = 140;
 /// Confirms waiting at once (2 outside connections plus the sidebar, one call each, and room).
 const MAX_PENDING: usize = 8;
 /// Longest sleep between stop checks while waiting.
@@ -61,7 +64,7 @@ pub const GONE: &str = "That question is no longer open.";
 pub const NO_CLICK: &str = "Click the button with the mouse or trackpad to allow.";
 pub const TOO_SOON: &str = "Wait until the buttons light up, then click again.";
 pub const MISSED: &str = "Press and release on the same button.";
-pub const HIDDEN: &str = "Make the window taller to see the full address.";
+pub const HIDDEN: &str = "Make the window taller to see the full address and details.";
 const BAD_CHOICE: &str = "That is not an answer to this question.";
 const BAD_RECT: &str = "Bad bar size.";
 
@@ -73,10 +76,14 @@ pub enum Action {
     Open,
     Click,
     Type,
-    #[allow(dead_code)] // a key tool of its own may come later; Enter goes with `type`
     Key,
+    Choose,
+    Drag,
+    Hover,
     /// Lend Ali's sign-in for one host to a hidden page (Phase 4 step 3).
     Borrow,
+    /// Put a file from the Mac into a page's file field (upload_file).
+    Upload,
 }
 
 impl Action {
@@ -87,7 +94,11 @@ impl Action {
             Action::Click => "click",
             Action::Type => "type",
             Action::Key => "press a key",
+            Action::Choose => "choose an option",
+            Action::Drag => "drag",
+            Action::Hover => "point at something",
             Action::Borrow => "use your sign-in",
+            Action::Upload => "upload a file",
         }
     }
 }
@@ -344,19 +355,28 @@ impl Book {
             path: short_path(&req.url),
             action: req.bind.action.words(),
             reason: clean(&req.reason, MAX_TEXT),
-            label: clean(&req.label, MAX_TEXT),
+            // An upload's label is its own line in the bar (file, size, field), so it may be longer.
+            label: clean(&req.label, if req.bind.action == Action::Upload { MAX_UPLOAD_LABEL } else { MAX_TEXT }),
         };
         self.list.push(Entry { bind: req.bind.clone(), view, seen, deadline, shown: None, outcome: None });
         Ok(id)
     }
 
     /// The chrome shows confirm `id` from emit `seq`, with its buttons here, in its report `n`.
-    fn set_shown(&mut self, id: u64, seq: u64, n: u64, buttons: &[Button], origin_bottom: f64, now: Instant) -> Result<(), &'static str> {
+    /// `detail`: where an upload's details line (file, size, field) ends; it must be on screen too.
+    fn set_shown(&mut self, id: u64, seq: u64, n: u64, buttons: &[Button], origin_bottom: f64, detail: Option<f64>, now: Instant) -> Result<(), &'static str> {
         let e = self.open_mut(id).ok_or(GONE)?;
         let spots = spots(e.view.kind, buttons)?;
         if !origin_bottom.is_finite() || origin_bottom < BAND_TOP {
             return Err(BAD_RECT);
         }
+        // The lowest line Ali must see before Allow counts (`click` checks it against the window).
+        let needs_detail = e.bind.action == Action::Upload && !e.view.label.is_empty();
+        let origin_bottom = match detail {
+            Some(d) if d.is_finite() && d >= origin_bottom => d,
+            None if !needs_detail => origin_bottom,
+            _ => return Err(BAD_RECT),
+        };
         match &mut e.shown {
             // Calls can arrive out of order: a report no newer than the one kept changes nothing.
             Some(s) if (seq, n) <= (s.seq, s.n) => {}
@@ -399,8 +419,8 @@ impl Book {
             Err(TOO_SOON)
         } else if BAND_TOP + BAND_H > top + 0.5 {
             Err(NO_CLICK) // the band reaches into the page (or the layout is unknown)
-        } else if !(shown.origin_bottom <= win_h) {
-            Err(HIDDEN)
+        } else if !(shown.origin_bottom <= win_h && shown.origin_bottom <= top + 0.5) {
+            Err(HIDDEN) // below the window, or under the page while its inset catches up
         } else {
             Ok(())
         };
@@ -769,8 +789,8 @@ pub fn deny_all() {
 
 /// The chrome reports which confirm it shows (id and emit number), its own report number, where the
 /// bar's buttons are and where its origin row ends.
-pub fn set_buttons(id: u64, seq: u64, n: u64, buttons: &[Button], origin_bottom: f64) -> Result<(), String> {
-    book().set_shown(id, seq, n, buttons, origin_bottom, Instant::now()).map_err(String::from)
+pub fn set_buttons(id: u64, seq: u64, n: u64, buttons: &[Button], origin_bottom: f64, detail: Option<f64>) -> Result<(), String> {
+    book().set_shown(id, seq, n, buttons, origin_bottom, detail, Instant::now()).map_err(String::from)
 }
 
 /// The chrome's answer. Only Deny: an allow is a real mouse click, never a call.
@@ -1173,7 +1193,7 @@ mod tests {
         let c = |b: &mut Book, c, now| b.click(c, TOP, WIN, |_| S, now);
         // No buttons reported yet: a click means nothing.
         assert_eq!(c(&mut b, click(armed, 1110.0, Y), armed), None);
-        b.set_shown(id, q, 1, &once_buttons(), 140.0, t0).unwrap();
+        b.set_shown(id, q, 1, &once_buttons(), 140.0, None, t0).unwrap();
         // Not on an allow button: nothing happens, the question stays open.
         assert_eq!(c(&mut b, click(armed, 1190.0, Y), armed), None, "a click on Deny");
         assert_eq!(c(&mut b, click(armed, 500.0, Y), armed), None, "blank space in the bar");
@@ -1190,15 +1210,15 @@ mod tests {
         assert_eq!(c(&mut b, click(t0 + LONG, 1110.0, Y), t0 + LONG), Some((id, Err(GONE))), "at the deadline");
         assert!(b.open(id).is_some());
         // Moved buttons start the arm delay over; the same report keeps it.
-        b.set_shown(id, q, 2, &once_buttons(), 140.0, armed).unwrap();
-        b.set_shown(id, q, 3, &[btn("allow", 1000.0), btn("deny", 1180.0)], 140.0, t0 + Duration::from_millis(200)).unwrap();
+        b.set_shown(id, q, 2, &once_buttons(), 140.0, None, armed).unwrap();
+        b.set_shown(id, q, 3, &[btn("allow", 1000.0), btn("deny", 1180.0)], 140.0, None, t0 + Duration::from_millis(200)).unwrap();
         assert_eq!(c(&mut b, click(armed, 1010.0, Y), armed), Some((id, Err(TOO_SOON))), "moved: not armed yet");
         let late = t0 + Duration::from_millis(1200);
         assert_eq!(c(&mut b, click(late, 1010.0, Y), late), Some((id, Ok(()))));
         // One answer only.
         assert_eq!(c(&mut b, click(late, 1010.0, Y), late), None, "a second click: no open question");
         assert_eq!(b.deny(id, late), Err(GONE));
-        assert_eq!(b.set_shown(id, q, 4, &once_buttons(), 140.0, late), Err(GONE));
+        assert_eq!(b.set_shown(id, q, 4, &once_buttons(), 140.0, None, late), Err(GONE));
         assert_eq!(b.take_done(id), Some(Outcome::Allowed(None)));
         assert_eq!(b.take_done(id), Some(Outcome::Denied(DENIED)), "gone means no");
     }
@@ -1213,7 +1233,7 @@ mod tests {
         assert_eq!(b.take_done(id), Some(Outcome::Denied(DENIED)));
         let id = b.raise(&req("https://new.test/", Kind::Site), Kind::Site, S, t0 + LONG).unwrap();
         let q = b.emit().seq;
-        b.set_shown(id, q, 5, &[btn("session", 900.0), btn("always", 1000.0), btn("deny", 1100.0)], 140.0, t0).unwrap();
+        b.set_shown(id, q, 5, &[btn("session", 900.0), btn("always", 1000.0), btn("deny", 1100.0)], 140.0, None, t0).unwrap();
         let at = t0 + ARM;
         assert_eq!(b.click(click(at, 1010.0, Y), TOP, WIN, |_| S, at), Some((id, Ok(()))));
         assert_eq!(b.take_done(id), Some(Outcome::Allowed(Some(Grant::Always))));
@@ -1246,17 +1266,17 @@ mod tests {
         let q = b.emit().seq;
         let moved = [btn("allow", 1000.0), btn("deny", 1180.0)];
         let kept = |b: &Book| b.open(id).unwrap().shown.as_ref().map(|s| (s.spots[0].x, s.n, s.at));
-        b.set_shown(id, q, 5, &moved, 140.0, t0).unwrap();
+        b.set_shown(id, q, 5, &moved, 140.0, None, t0).unwrap();
         // A resize: report 6 (old place) arrives after report 7 (new place). Only 7 counts.
         let t1 = t0 + Duration::from_millis(100);
-        b.set_shown(id, q, 7, &once_buttons(), 140.0, t1).unwrap();
-        b.set_shown(id, q, 6, &moved, 140.0, t1).unwrap();
+        b.set_shown(id, q, 7, &once_buttons(), 140.0, None, t1).unwrap();
+        b.set_shown(id, q, 6, &moved, 140.0, None, t1).unwrap();
         assert_eq!(kept(&b), Some((1100.0, 7, t1)), "an older report from the same emit is dropped");
-        b.set_shown(id, q, 7, &moved, 140.0, t1).unwrap();
+        b.set_shown(id, q, 7, &moved, 140.0, None, t1).unwrap();
         assert_eq!(kept(&b), Some((1100.0, 7, t1)), "the same report number again is dropped too");
         // A newer emit wins even if the chrome's counter started over (a reload).
         let q2 = b.emit().seq;
-        b.set_shown(id, q2, 1, &once_buttons(), 140.0, t1 + Duration::from_millis(50)).unwrap();
+        b.set_shown(id, q2, 1, &once_buttons(), 140.0, None, t1 + Duration::from_millis(50)).unwrap();
         assert_eq!(kept(&b), Some((1100.0, 1, t1)), "same bar, newer emit: kept time");
     }
 
@@ -1268,7 +1288,7 @@ mod tests {
         let a = b.raise(&req("https://a.test/", Kind::Once), Kind::Once, S, t0 + LONG).unwrap();
         let h1 = b.emit();
         assert_eq!((h1.seq, h1.confirm.map(|v| v.id)), (1, Some(a)));
-        b.set_shown(a, h1.seq, 6, &once_buttons(), 140.0, t0).unwrap();
+        b.set_shown(a, h1.seq, 6, &once_buttons(), 140.0, None, t0).unwrap();
         // A second confirm: the next emit still carries `a` (the oldest open one).
         let c = b.raise(&req("https://c.test/", Kind::Once), Kind::Once, S, t0 + LONG).unwrap();
         let h2 = b.emit();
@@ -1276,11 +1296,11 @@ mod tests {
         // The chrome has not reported emit 2 yet: refused, and the question stays open.
         assert_eq!(b.click(click(at, 1110.0, Y), TOP, WIN, |_| S, at), Some((a, Err(TOO_SOON))));
         // An older report after it changes nothing; the same bar from emit 2 keeps its time.
-        b.set_shown(a, h2.seq, 7, &once_buttons(), 140.0, at).unwrap();
-        b.set_shown(a, h1.seq, 8, &once_buttons(), 140.0, at).unwrap();
+        b.set_shown(a, h2.seq, 7, &once_buttons(), 140.0, None, at).unwrap();
+        b.set_shown(a, h1.seq, 8, &once_buttons(), 140.0, None, at).unwrap();
         assert_eq!(b.open(a).unwrap().shown.as_ref().map(|s| (s.seq, s.at)), Some((2, t0)));
         // `c` has buttons on record from an emit number that is the latest one.
-        b.set_shown(c, h2.seq, 9, &once_buttons(), 140.0, t0).unwrap();
+        b.set_shown(c, h2.seq, 9, &once_buttons(), 140.0, None, t0).unwrap();
         // Rust records an answer for `a` before its emit: the head is now `c`, but the latest emit
         // still carries `a`, so a click on `c`'s old buttons must not answer `c`.
         b.deny(a, at).unwrap();
@@ -1288,7 +1308,7 @@ mod tests {
         let h3 = b.emit();
         assert_eq!(h3.confirm.as_ref().map(|v| v.id), Some(c));
         assert_eq!(b.click(click(at, 1110.0, Y), TOP, WIN, |_| S, at), Some((c, Err(TOO_SOON))), "c's buttons are from emit 2, not 3");
-        b.set_shown(c, h3.seq, 10, &once_buttons(), 140.0, t0).unwrap();
+        b.set_shown(c, h3.seq, 10, &once_buttons(), 140.0, None, t0).unwrap();
         assert_eq!(b.click(click(at, 1110.0, Y), TOP, WIN, |_| S, at), Some((c, Ok(()))), "bound to (c, 3): the answer");
         let h4 = b.emit();
         assert_eq!((h4.seq, h4.confirm), (4, None));
@@ -1310,12 +1330,33 @@ mod tests {
             vec![Button { x: f64::NAN, ..btn("allow", 0.0) }, btn("deny", 1180.0)],
             vec![Button { x: -5.0, ..btn("allow", 0.0) }, btn("deny", 1180.0)],
         ] {
-            assert_eq!(b.set_shown(id, 1, 11, &bad, 140.0, t0), Err(BAD_RECT), "{bad:?}");
+            assert_eq!(b.set_shown(id, 1, 11, &bad, 140.0, None, t0), Err(BAD_RECT), "{bad:?}");
         }
-        assert_eq!(b.set_shown(id, 1, 12, &once_buttons(), f64::NAN, t0), Err(BAD_RECT));
-        assert_eq!(b.set_shown(id, 1, 13, &once_buttons(), 10.0, t0), Err(BAD_RECT), "an origin above the bar");
+        assert_eq!(b.set_shown(id, 1, 12, &once_buttons(), f64::NAN, None, t0), Err(BAD_RECT));
+        assert_eq!(b.set_shown(id, 1, 13, &once_buttons(), 10.0, None, t0), Err(BAD_RECT), "an origin above the bar");
         assert!(b.open(id).unwrap().shown.is_none());
-        assert!(b.set_shown(id, 1, 14, &once_buttons(), 140.0, t0).is_ok());
+        assert!(b.set_shown(id, 1, 14, &once_buttons(), 140.0, None, t0).is_ok());
+    }
+
+    /// An upload's details line must be reported and on screen: Allow is refused while it is below
+    /// the window, even with the origin row in view.
+    #[test]
+    fn an_upload_needs_its_details_on_screen() {
+        let t0 = Instant::now();
+        let mut b = Book::new();
+        let mut r = req("https://shop.test/upload", Kind::Once);
+        r.bind.action = Action::Upload;
+        r.label = "~/Movies/clip.mp4, 2.5 MB, into File box".into();
+        let id = b.raise(&r, Kind::Once, S, t0 + LONG).unwrap();
+        let q = b.emit().seq;
+        let armed = t0 + ARM;
+        assert_eq!(b.set_shown(id, q, 1, &once_buttons(), 140.0, None, t0), Err(BAD_RECT), "no details line reported");
+        assert_eq!(b.set_shown(id, q, 2, &once_buttons(), 140.0, Some(f64::NAN), t0), Err(BAD_RECT));
+        assert_eq!(b.set_shown(id, q, 3, &once_buttons(), 140.0, Some(120.0), t0), Err(BAD_RECT), "details above the origin");
+        b.set_shown(id, q, 4, &once_buttons(), 140.0, Some(200.0), t0).unwrap();
+        assert_eq!(b.click(click(armed, 1110.0, Y), 210.0, 180.0, |_| S, armed), Some((id, Err(HIDDEN))), "origin in view, details below the window");
+        assert_eq!(b.click(click(armed, 1110.0, Y), 190.0, WIN, |_| S, armed), Some((id, Err(HIDDEN))), "details under the page");
+        assert_eq!(b.click(click(armed, 1110.0, Y), 210.0, WIN, |_| S, armed), Some((id, Ok(()))));
     }
 
     #[test]

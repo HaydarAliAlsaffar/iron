@@ -78,36 +78,78 @@ fn window_number(v: &WKWebView) -> Option<isize> {
     v.window().map(|w| w.windowNumber())
 }
 
-/// A left click (press and release) at page point (x, y), with the page `top` points down in the
-/// view (`gap`). Err if the point is not inside the view.
-pub fn click(v: &WKWebView, x: f64, y: f64, vw: f64, top: f64) -> Result<(), &'static str> {
-    MainThreadMarker::new().ok_or("not on the main thread")?;
-    let p = window_point(v, x, y, vw, top).ok_or("the point is outside the page")?;
-    let wn = window_number(v).ok_or("the tab has no window")?;
-    for (ty, pressure) in [(NSEventType::LeftMouseDown, 1.0), (NSEventType::LeftMouseUp, 0.0)] {
-        let ts = now();
-        tag(ts);
-        let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(ty, p, NSEventModifierFlags::empty(), ts, wn, None, 0, 1, pressure)
-            .ok_or("could not make the mouse event")?;
-        if ty == NSEventType::LeftMouseDown {
-            v.mouseDown(&e);
-        } else {
-            v.mouseUp(&e);
+/// Modifier keys, as agent_tools.rs passes them: shift 1, control 2, option 4, command 8.
+pub fn flags(mods: u8) -> NSEventModifierFlags {
+    let mut f = NSEventModifierFlags::empty();
+    for (bit, flag) in [(1, NSEventModifierFlags::Shift), (2, NSEventModifierFlags::Control), (4, NSEventModifierFlags::Option), (8, NSEventModifierFlags::Command)] {
+        if mods & bit != 0 {
+            f |= flag;
         }
+    }
+    f
+}
+
+fn mouse(v: &WKWebView, ty: NSEventType, p: NSPoint, mods: NSEventModifierFlags, count: isize, pressure: f32) -> Result<(), &'static str> {
+    let wn = window_number(v).ok_or("the tab has no window")?;
+    let ts = now();
+    tag(ts);
+    let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(ty, p, mods, ts, wn, None, 0, count, pressure).ok_or("could not make the mouse event")?;
+    match ty {
+        NSEventType::LeftMouseDown => v.mouseDown(&e),
+        NSEventType::LeftMouseUp => v.mouseUp(&e),
+        NSEventType::LeftMouseDragged => v.mouseDragged(&e),
+        _ => v.mouseMoved(&e),
     }
     Ok(())
 }
 
+/// A left click (press and release) at page point (x, y), with the page `top` points down in the
+/// view (`gap`). Err if the point is not inside the view. It is the `count`th click of a double or triple click (WebKit reads the click count), with `mods`
+/// held. Each click of a double click is its own call, so each is checked again before it goes.
+pub fn click_n(v: &WKWebView, x: f64, y: f64, vw: f64, top: f64, count: isize, mods: u8) -> Result<(), &'static str> {
+    MainThreadMarker::new().ok_or("not on the main thread")?;
+    let p = window_point(v, x, y, vw, top).ok_or("the point is outside the page")?;
+    mouse(v, NSEventType::LeftMouseDown, p, flags(mods), count, 1.0)?;
+    mouse(v, NSEventType::LeftMouseUp, p, flags(mods), count, 0.0)
+}
+
+/// The pointer moves onto page point (x, y): hover menus and tooltips (no button pressed).
+pub fn hover(v: &WKWebView, x: f64, y: f64, vw: f64, top: f64) -> Result<(), &'static str> {
+    MainThreadMarker::new().ok_or("not on the main thread")?;
+    let p = window_point(v, x, y, vw, top).ok_or("the point is outside the page")?;
+    mouse(v, NSEventType::MouseMoved, p, NSEventModifierFlags::empty(), 0, 0.0)
+}
+
+/// Press at `from`, move with the button down in 10 steps, release at `to` (page points). Never on
+/// a draggable element (a link, an image): that would start a system drag session, which waits for
+/// the real mouse (agent_tools.rs refuses it first).
+pub fn drag(v: &WKWebView, from: (f64, f64), to: (f64, f64), vw: f64, top: f64) -> Result<(), &'static str> {
+    MainThreadMarker::new().ok_or("not on the main thread")?;
+    let a = window_point(v, from.0, from.1, vw, top).ok_or("the point is outside the page")?;
+    let b = window_point(v, to.0, to.1, vw, top).ok_or("the point is outside the page")?;
+    mouse(v, NSEventType::LeftMouseDown, a, NSEventModifierFlags::empty(), 1, 1.0)?;
+    for i in 1..=10 {
+        let k = f64::from(i) / 10.0;
+        mouse(v, NSEventType::LeftMouseDragged, NSPoint::new(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k), NSEventModifierFlags::empty(), 1, 1.0)?;
+    }
+    mouse(v, NSEventType::LeftMouseUp, b, NSEventModifierFlags::empty(), 1, 0.0)
+}
+
 /// One key press and release: `ch` is the character, `code` the Mac virtual key code.
 pub fn key(v: &WKWebView, ch: &str, code: u16) -> Result<(), &'static str> {
+    press(v, ch, ch, code, NSEventModifierFlags::empty())
+}
+
+/// One key press and release with modifier flags (`plain`: the character without them).
+pub fn press(v: &WKWebView, ch: &str, plain: &str, code: u16, mods: NSEventModifierFlags) -> Result<(), &'static str> {
     MainThreadMarker::new().ok_or("not on the main thread")?;
     let wn = window_number(v).ok_or("the tab has no window")?;
-    let s = NSString::from_str(ch);
+    let (s, p) = (NSString::from_str(ch), NSString::from_str(plain));
     for down in [true, false] {
         let ts = now();
         tag(ts);
         let ty = if down { NSEventType::KeyDown } else { NSEventType::KeyUp };
-        let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(ty, NSPoint::new(0.0, 0.0), NSEventModifierFlags::empty(), ts, wn, None, &s, &s, false, code)
+        let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(ty, NSPoint::new(0.0, 0.0), mods, ts, wn, None, &s, &p, false, code)
             .ok_or("could not make the key event")?;
         if down {
             v.keyDown(&e);
@@ -115,6 +157,15 @@ pub fn key(v: &WKWebView, ch: &str, code: u16) -> Result<(), &'static str> {
             v.keyUp(&e);
         }
     }
+    Ok(())
+}
+
+/// Select everything in the focused field or page (cmd+a). A key event cannot do it: Select All is
+/// a menu command, so it is sent to the tab's view only, as AppKit's menu would.
+pub fn select_all(v: &WKWebView) -> Result<(), &'static str> {
+    MainThreadMarker::new().ok_or("not on the main thread")?;
+    // SAFETY: main thread; WKWebView answers NSResponder's selectAll: with a nil sender.
+    let () = unsafe { msg_send![v, selectAll: std::ptr::null::<objc2::runtime::AnyObject>()] };
     Ok(())
 }
 

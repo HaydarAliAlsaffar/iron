@@ -218,3 +218,6 @@ Left on screen: the "Spike17 wants to access files managed by iCloud Drive" prom
 
 ## 18 Real popups: a child webview as WebKit's own popup, 29/11/26
 Result: **PASS, 3 runs** (fresh controller on the offered configuration twice, offered controller once). Run: `spikes/18-popups/run.sh` (details in its README). Patched tauri-runtime-wry 2.12.5 (32 lines) hands WebKit a child view built inline in `on_new_window`. window.open keeps opener and name; form POST target=_blank, a new named target and `window.open('', name)` then POST each arrive once with the body; window.close() closes the popup; a denied popup gives the page null and no request. Findings: WebKit also calls `webViewDidClose:` for a page with one history entry (Iron must close only its popups); a saved pointer map went stale (address reuse), so find the tab by its live view; wry's delegate class is named `wry::wkwebview::class::wry_web_view_ui_delegate::WryWebViewUIDelegate0.57.3`. Form target=_blank gets no opener (WebKit's implicit noopener).
+
+## 19 upload_file hand test page, 30/11/26
+Not run yet: a page for Ali's hand test of the upload_file tool in Iron Dev after merge. `spikes/19-upload/README.md` says how to serve it and what to try (plain and hidden file fields, a disabled one, a text field; the page shows name, size and SHA-256). The automated checks are the AGENT_ACT upload lines.

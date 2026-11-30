@@ -434,6 +434,14 @@ pub fn agent_run_then(label: &str, op: &str, args: &serde_json::Value, want_nav:
     });
 }
 
+/// agent.js "fire" on page `nav`: a right click's events or choosing a list's option, which have no
+/// native event. Called right after Rust's last check; agent.js checks the element is the one it
+/// checked (and the option the same) and does nothing otherwise. The answer is not waited for.
+pub fn agent_fire(view: &WKWebView, nav: u64, args: &serde_json::Value) {
+    let js = format!("{AGENT_JS}({nav},\"fire\",{args})");
+    eval(view, &js, MAX_AGENT, |_| {});
+}
+
 /// What agent.js "rects" answers: the viewport size and the boxes of secret fields that hold a value.
 #[derive(Deserialize)]
 struct Rects {
@@ -457,7 +465,9 @@ fn parse_rects(text: &str) -> Result<shot::Mask, String> {
 /// page that changed meanwhile is stale. Sends exactly one answer. Main thread. `args` carries the
 /// secret word lists. `gen` is the page's store (0: a visible tab): the caller admits the first
 /// step, and each later hand-off to WebKit (the picture, the second look) is admitted on its own.
-pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<Result<Vec<u8>, String>>) {
+/// The answer also carries the page's CSS width then (agent_tools.rs turns screenshot pixels into
+/// page points with it).
+pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<Result<(Vec<u8>, f64), String>>) {
     AGENT_RUNS.fetch_add(1, Ordering::SeqCst);
     let Some((view, nav)) = TABS.with(|m| m.borrow().get(label).and_then(|t| Some((t.view.as_ref()?.load()?, t.gate.nav)))) else {
         let _ = reply.send(Err("no view".into()));
@@ -475,6 +485,7 @@ pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<R
             Err(e) => return drop(reply.send(Err(e))),
         };
         let (first_text, mask) = mask;
+        let cw = mask.w;
         #[cfg(feature = "selftest")]
         {
             *LAST_RECTS.lock().unwrap_or_else(|e| e.into_inner()) = mask.rects.clone();
@@ -497,7 +508,7 @@ pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<R
                     later_step();
                     eval(&v3, &js, MAX_AGENT, move |second| {
                         let _ = reply.send(match second {
-                            Ok(t) if t == first_text && current(&label) => Ok(jpeg.clone()),
+                            Ok(t) if t == first_text && current(&label) => Ok((jpeg.clone(), cw)),
                             _ => Err("the page moved while the picture was taken".into()),
                         });
                     });

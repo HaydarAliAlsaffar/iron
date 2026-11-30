@@ -44,11 +44,13 @@ mod fake_chrome;
 mod overlay;
 mod session;
 mod shield;
+mod sitezoom;
 mod sleep;
 mod suggest;
 mod sync;
 mod sync_app;
 mod tabs;
+mod upload;
 // User scripts and user CSS (Phase 7 item 3).
 #[cfg(target_os = "macos")]
 mod userscripts;
@@ -391,13 +393,15 @@ async fn watchdog_dismiss(webview: Webview, tab: u32) -> Result<(), String> {
 /// in the sidebar: only here is the page text read. With `act` ("Let Claude act") Claude gets Iron's
 /// agent tools instead of the page text, and the tab is shared with it. The answer streams on
 /// `on_event` as text pieces, then one done or error (see claude.rs). Returns the job's id.
+/// `history`: the chat's earlier turns as the pane shows them (claude.rs `earlier` caps and escapes
+/// them); empty for a new chat.
 #[tauri::command]
-async fn claude_ask(webview: Webview, tab: u32, question: String, act: bool, on_event: tauri::ipc::Channel<claude::Event>) -> Result<u64, String> {
+async fn claude_ask(webview: Webview, tab: u32, question: String, act: bool, history: Option<Vec<claude::Turn>>, on_event: tauri::ipc::Channel<claude::Event>) -> Result<u64, String> {
     tab_guard(&webview, tab)?;
     let app = webview.app_handle().clone();
     // ask() waits for the page text (or the share) and the spawn, so it runs on a blocking thread.
     tauri::async_runtime::spawn_blocking(move || {
-        claude::ask_job(&app, tab, &question, act, move |e| {
+        claude::ask_job(&app, tab, &question, act, &history.unwrap_or_default(), move |e| {
             let _ = on_event.send(e);
         })
     })
@@ -464,12 +468,12 @@ async fn agent_answer(webview: Webview, id: u64, choice: String) -> Result<(), S
 /// (`n`, so an older report arriving late is dropped). Rust keeps only each
 /// button's x and width; the row they sit on is Rust's own.
 #[tauri::command]
-async fn agent_bar(webview: Webview, id: u64, seq: u64, n: u64, buttons: Vec<confirm::Button>, origin: f64) -> Result<(), String> {
+async fn agent_bar(webview: Webview, id: u64, seq: u64, n: u64, buttons: Vec<confirm::Button>, origin: f64, detail: Option<f64>) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
     if buttons.len() > 4 {
         return Err("Bad bar size.".into());
     }
-    confirm::set_buttons(id, seq, n, &buttons, origin)
+    confirm::set_buttons(id, seq, n, &buttons, origin, detail)
 }
 
 /// The agent activity log (memory only), oldest first.
@@ -880,6 +884,8 @@ fn main() {
             tabs::layout(app.handle())?;
             #[cfg(target_os = "macos")]
             menu::sync_profiles(app.handle());
+            #[cfg(target_os = "macos")]
+            menu::sync_uploads(app.handle());
             // A switch relaunches from the old Iron (`open -n`, profiles.rs `relaunch`): bring the window forward.
             if picked.switched && !hidden {
                 let _ = win.set_focus();

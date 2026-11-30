@@ -8,6 +8,7 @@ npm run tauri build -- --config '{"identifier":"app.iron.dev","productName":"Iro
 OUT="src-tauri/target/release/bundle/macos/Iron Dev.app"
 osascript -e 'tell application id "app.iron.dev" to quit' 2>/dev/null || true
 ditto "$OUT" "/Applications/Iron Dev.app"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$OUT" || true
 rm -rf "$OUT"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Iron Dev.app"
 echo "Installed /Applications/Iron Dev.app"

@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Iron upload test</title>
+<style>
+  body { font: 15px -apple-system, sans-serif; margin: 32px; max-width: 640px; }
+  .drop { display: inline-block; padding: 10px 16px; border: 2px dashed #888; border-radius: 8px; cursor: pointer; }
+  pre { background: #f3f3f3; padding: 12px; border-radius: 6px; white-space: pre-wrap; }
+</style>
+<h1>Iron upload test</h1>
+<p>Plain file field: <input id="plain" type="file" aria-label="Plain file field"></p>
+<p>Hidden field behind a button (like most upload sites):
+  <label class="drop">Choose a clip<input id="hidden" type="file" accept="video/*" aria-label="Clip upload" style="display:none"></label></p>
+<p>Turned off (Claude must be refused): <input id="off" type="file" aria-label="Turned off field" disabled></p>
+<p>Not a file field (Claude must be refused): <input id="text" aria-label="Text field"></p>
+<h2>What the page got</h2>
+<pre id="out">Nothing yet.</pre>
+<script>
+  var out = document.getElementById("out");
+  ["plain", "hidden"].forEach(function (id) {
+    var el = document.getElementById(id);
+    el.addEventListener("change", function () {
+      var f = el.files[0];
+      if (!f) return;
+      out.textContent = id + ": " + f.name + ", " + f.size + " bytes, type " + (f.type || "none") + "\nSHA-256: working...";
+      f.arrayBuffer()
+        .then(function (b) { return crypto.subtle.digest("SHA-256", b); })
+        .then(function (h) {
+          var hex = Array.from(new Uint8Array(h), function (x) { return x.toString(16).padStart(2, "0"); }).join("");
+          out.textContent = id + ": " + f.name + ", " + f.size + " bytes, type " + (f.type || "none") + "\nSHA-256: " + hex;
+        });
+    });
+  });
+</script>

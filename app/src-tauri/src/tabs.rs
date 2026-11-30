@@ -79,15 +79,24 @@ pub const GUARD: Duration = Duration::from_secs(2);
 pub static STEPS_STOPPED: AtomicUsize = AtomicUsize::new(0);
 
 /// The navigation stop, pure: is a navigation to `url` at `now` cancelled? Only inside the guard
-/// time and only for a path that looks like a purchase, a send or a delete (risk.rs). The one
-/// address Ali let through with Continue passes once.
-fn guard_stops(guard: Option<Instant>, now: Instant, pass: &mut Option<String>, url: &Url) -> bool {
-    if !guard.is_some_and(|g| now < g) || !crate::risk::risky_path(url) {
+/// time and only for a path that looks like a purchase, a send or a delete (risk.rs), or a form sent
+/// again (`resubmit`: a reload or Back onto a POST result). The one address Ali let through with
+/// Continue passes once.
+fn guard_stops(guard: Option<Instant>, now: Instant, pass: &mut Option<String>, url: &Url, resubmit: bool) -> bool {
+    if !guard.is_some_and(|g| now < g) || !(resubmit || crate::risk::risky_path(url)) {
         return false;
     }
-    // Continue lets the same place through once, whatever its query (a page may add a timestamp).
-    let place = |u: &Url| (u.scheme().to_string(), u.host_str().map(str::to_string), u.port_or_known_default(), u.path().to_string());
-    if pass.as_deref().and_then(|p| Url::parse(p).ok()).is_some_and(|p| place(&p) == place(url)) {
+    // Continue lets that exact address through once: the query too (/delete?id=2 is not ?id=1), not
+    // the fragment. A page that adds a timestamp asks again.
+    let exact = |u: &Url| {
+        let mut u = u.clone();
+        u.set_fragment(None);
+        if crate::agent_tools::act_control("anyquery") {
+            u.set_query(None);
+        }
+        u
+    };
+    if pass.as_deref().and_then(|p| Url::parse(p).ok()).is_some_and(|p| exact(&p) == exact(url)) {
         *pass = None;
         return false;
     }
@@ -150,7 +159,7 @@ pub struct Tab {
     // How many navigation requests reached on_navigation (our load has started if this grew).
     #[serde(skip)]
     requests: u32,
-    // Page zoom, 1.0 is 100%. Per tab, not saved. The chrome shows it in the address bar.
+    // Page zoom, 1.0 is 100%. Per tab; the level for a site is saved in sitezoom.rs. The chrome shows it in the address bar.
     pub zoom: f64,
     /// The navigation stop (step 5): until this time, a navigation whose path looks like a purchase,
     /// a send or a delete is cancelled. Set by an agent click or Enter that did not ask.
@@ -169,6 +178,9 @@ pub struct Tab {
     /// The job shared or opened this tab itself (not one Ali had shared): it is unshared when the job ends.
     #[serde(skip)]
     added: bool,
+    /// Claude opened this tab (open_agent), so tabs_close may close it. Never a tab Ali shared.
+    #[serde(skip)]
+    opened: bool,
     /// A hidden page (Phase 4): an agent tab Claude opened with `hidden`. It has no place in the strip,
     /// history, the saved session, Home or the closed stack, and its view is never shown. Its data
     /// store is the in-memory one of its owner (`job`; mac/stores.rs).
@@ -224,11 +236,16 @@ pub struct Tab {
     /// the commit count then. Spent by one popup; void after a commit, a switch or ACTIVATION.
     #[serde(skip)]
     act: Option<(Instant, u32)>,
+    /// A local page macOS handed over (`open_file`): the one real file path this tab may load on
+    /// file:. Cleared when the tab commits a web page. Such a tab never sleeps, is not saved in the
+    /// session and does not go on the closed stack.
+    #[serde(skip)]
+    file: Option<std::path::PathBuf>,
 }
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, job: 0, added: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, job: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, file: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -516,6 +533,70 @@ pub fn check_target(app: &AppHandle, url: &Url) -> Result<(), String> {
     }
 }
 
+/// A local web page: a file: URL on this Mac whose real path (symlinks resolved) is a regular file
+/// ending in .html, .htm or .xhtml, in a folder that is not too broad to share (`broad_folder`).
+/// Returns that real path. Only links.rs calls it, for the macOS Opened event; every other way in
+/// keeps `check_target` (web only).
+pub fn local_page(url: &Url) -> Option<std::path::PathBuf> {
+    if url.scheme() != "file" {
+        return None;
+    }
+    // to_file_path refuses a file URL with a host other than localhost.
+    let given = url.to_file_path().ok()?;
+    let path = std::fs::canonicalize(&given).ok()?;
+    // The folder WebKit gets is the real file's folder. A symlinked folder (/tmp to /private/tmp) is
+    // fine, but a file symlink pointing into another folder would grant that folder: refused.
+    let same_folder = std::fs::canonicalize(given.parent()?).ok().as_deref() == path.parent();
+    #[cfg(feature = "selftest")]
+    let same_folder = same_folder || crate::links::control("linkfolder");
+    if !same_folder {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+    let ok = path.to_str().is_some() && matches!(ext.as_str(), "html" | "htm" | "xhtml") && !broad_folder(path.parent()?, home.as_deref()) && std::fs::metadata(&path).ok()?.is_file();
+    ok.then_some(path)
+}
+
+/// WebKit lets a local page read its whole folder and every folder inside it (measured: the
+/// selftest's neighbours and a subfolder script load even when only the file is granted). So a page
+/// directly in the home folder, in a folder above it, at the top of a drive or of the data volume,
+/// or anywhere in a Time Machine backup is refused. Folders are compared by identity (device and
+/// inode), not by name, so a firmlink path (/System/Volumes/Data/Users/<me>) cannot get round it.
+/// Anything unknown (no home, a folder that cannot be read) is refused too.
+#[cfg(unix)]
+fn broad_folder(folder: &std::path::Path, home: Option<&std::path::Path>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    if folder.components().any(|c| matches!(c.as_os_str().to_str(), Some(".timemachine" | ".MobileBackups" | "Backups.backupdb"))) {
+        return true;
+    }
+    let (Some(home), Some(me)) = (home, id(folder)) else { return true };
+    let mut banned = vec![];
+    for a in home.ancestors() {
+        match id(a) {
+            Some(x) => banned.push(x),
+            None => return true,
+        }
+    }
+    let drives: Vec<_> = ["/Volumes", "/System/Volumes/Data"].iter().filter_map(|p| id(Path::new(p))).collect();
+    banned.contains(&me) || drives.contains(&me) || folder.parent().and_then(id).is_some_and(|p| drives.contains(&p))
+}
+#[cfg(not(unix))]
+fn broad_folder(_: &std::path::Path, _: Option<&std::path::Path>) -> bool {
+    true
+}
+
+/// May a tab whose handed-over file is `file` load `u` on file:? Only that exact path.
+fn file_allowed(u: &Url, file: Option<&std::path::Path>) -> bool {
+    #[cfg(feature = "selftest")]
+    if u.scheme() == "file" && crate::links::control("anyfile") {
+        return true;
+    }
+    u.scheme() == "file" && file.is_some_and(|f| u.to_file_path().is_ok_and(|p| p == f))
+}
+
 // ---- the agent group (Phase 3 step 3) ----
 
 /// One tab of the agent group, as Claude's tools see it. Memory only, no webview calls.
@@ -698,7 +779,7 @@ fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(
             return Err(format!("Claude can have {MAX_AGENT_TABS} tabs at most."));
         }
         let freeze = share_freezes(on, agent_on, starting);
-        (t.agent, t.allowed, t.once, t.frozen) = (on, None, false, freeze);
+        (t.agent, t.allowed, t.once, t.frozen, t.opened) = (on, None, false, freeze, false);
         if let Some(seen) = side {
             (t.job, t.added) = (crate::agent::job_of(seen), !was_agent);
         } else if !on {
@@ -759,7 +840,7 @@ pub fn clear_agent(app: &AppHandle) {
         let gone = take_hidden(i, |_| true);
         let mut any = !gone.is_empty();
         for t in i.tabs.iter_mut().filter(|t| t.agent) {
-            (t.agent, t.allowed, t.frozen, t.once, any) = (false, None, false, false, true);
+            (t.agent, t.allowed, t.frozen, t.once, t.opened, any) = (false, None, false, false, false, true);
             (t.guard, t.nav_pass, t.stopped, t.job, t.added) = (None, None, None, 0, false);
         }
         (gone, any)
@@ -1011,7 +1092,7 @@ pub fn end_job(app: &AppHandle, job: u64) {
         let mut any = !gone.is_empty();
         for t in i.tabs.iter_mut().filter(|t| t.job == job) {
             if t.added {
-                (t.agent, t.allowed, t.frozen, t.once, any) = (false, None, false, false, true);
+                (t.agent, t.allowed, t.frozen, t.once, t.opened, any) = (false, None, false, false, false, true);
                 (t.guard, t.nav_pass, t.stopped) = (None, None, None);
             }
             (t.job, t.added) = (0, false);
@@ -1039,6 +1120,10 @@ pub fn arm_guard(app: &AppHandle, id: u32, pass: Option<String>) {
 }
 
 /// The address the navigation stop cancelled in tab `id` since it was armed, if any (taken once).
+pub fn has_stopped(app: &AppHandle, id: u32) -> bool {
+    with(app, |i| i.tabs.iter().any(|t| t.id == id && t.stopped.is_some()))
+}
+
 pub fn take_stopped(app: &AppHandle, id: u32) -> Option<String> {
     with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.stopped.take()))
 }
@@ -1077,7 +1162,7 @@ pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) 
         }
         i.next += 1;
         // A tab the sidebar job opens is that job's own, from its first moment.
-        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, allowed: Some(origin), once, job, added: job != 0, hidden, store, ..Tab::blank(i.next) });
+        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, allowed: Some(origin), once, job, added: job != 0, opened: true, hidden, store, ..Tab::blank(i.next) });
         Ok(i.next)
     })?;
     // The store goes to `build` as it was taken here, never read back from the list, so a page torn
@@ -1179,6 +1264,25 @@ fn last_look(look: impl FnOnce() -> bool) -> bool {
     look()
 }
 
+/// Inside on_navigation: does WebKit send a form again (vendored wry, Mac only)?
+fn resubmits() -> bool {
+    #[cfg(target_os = "macos")]
+    return tauri_runtime_wry::wry::navigation_resubmits() && !crate::agent_tools::act_control("noresubmit");
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Set the origin agent tab `id` may commit next (Back and Forward, checked by the caller), under
+/// the operation lock and with the same owner checks as `agent_navigate`. Returns what it was, so a
+/// step that did not go can put it back. None: the tab is not Claude's to use.
+pub fn set_allowed(app: &AppHandle, id: u32, seen: u64, allowed: Option<String>, once: bool) -> Option<(Option<String>, bool)> {
+    let _op = op_lock(app);
+    with(app, |i| {
+        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && !t.frozen && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store))?;
+        Some((std::mem::replace(&mut t.allowed, allowed), std::mem::replace(&mut t.once, once)))
+    })
+}
+
 /// Selftest only: hold `agent_navigate` after its checks and before the navigation, and how many
 /// times it was held.
 #[cfg(feature = "selftest")]
@@ -1211,6 +1315,69 @@ pub fn stop_loading(app: &AppHandle, id: u32) {
 pub fn open(app: &AppHandle, url: Url) -> Result<u32, String> {
     let _op = op_lock(app);
     open_locked(app, url, None, vec![])
+}
+
+/// Open a local page macOS handed over (links.rs, the Opened event only) in a new active tab. The view
+/// starts on about:blank, then WebKit loads the file with read access to its folder (`load_file`).
+/// Not through wry's loadRequest: that sets no read scope at all (a precaution; not measured). Gets
+/// no capability, so no IPC.
+pub fn open_file(app: &AppHandle, url: &Url) -> Result<u32, String> {
+    let path = local_page(url).ok_or("not a local web page")?;
+    let target = Url::from_file_path(&path).map_err(|_| "not a local web page")?;
+    let _op = op_lock(app);
+    if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
+        return Err(TOO_MANY.into());
+    }
+    let id = with(app, |i| {
+        let id = reserve(i, &target, None, vec![], false);
+        if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id) {
+            t.file = Some(path.clone());
+        }
+        id
+    });
+    if let Err(e) = build(app, id, Url::parse("about:blank").map_err(|e| e.to_string())?, None, None) {
+        with(app, |i| i.tabs.retain(|t| t.id != id));
+        push(app);
+        return Err(e);
+    }
+    show_only(app, id)?;
+    load_file(app, id, &path)?;
+    Ok(id)
+}
+
+/// Load the tab's handed-over file once its about:blank has stopped loading, watched like any load.
+#[cfg(target_os = "macos")]
+fn load_file(app: &AppHandle, id: u32, path: &std::path::Path) -> Result<(), String> {
+    let w = webview(app, id)?;
+    let end = Instant::now() + Duration::from_secs(2);
+    while loading(&w) == Some(true) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Checked again right before each load Iron starts (open, Reload, Retry): the file may have been
+    // swapped for a symlink into another folder. Loads the page starts itself (location.reload, Back,
+    // Forward, a link to its own address) pass only the exact-path match in on_navigation, which runs
+    // on the main thread and does no file checks. shortcut: a swap between this check and WebKit's
+    // read is not caught; it needs local write access, which already means file access.
+    let still = Url::from_file_path(path).ok().and_then(|u| local_page(&u));
+    if still.as_deref() != Some(path) {
+        return Err("the local page changed or moved; it was not loaded".into());
+    }
+    // The folder: WebKit gives at least that even for the file alone (measured), so say so here.
+    let folder = path.parent().ok_or("not a local web page")?;
+    // Selftest control "widefile": the folder above it (the line on files outside the folder must fail).
+    #[cfg(feature = "selftest")]
+    let folder = if crate::links::control("widefile") { folder.parent().unwrap_or(folder) } else { folder };
+    let access = folder.to_path_buf();
+    let file = path.to_path_buf();
+    let watch = Watch::start(app, id);
+    w.with_webview(move |pw| crate::mac::load_file(pw.inner(), &file, &access)).map_err(|e| e.to_string())?;
+    watch.run(app, id);
+    Ok(())
+}
+// shortcut: no local pages on Windows yet (2c, Mac first). Upgrade: WebView2 with a folder scope.
+#[cfg(not(target_os = "macos"))]
+fn load_file(_: &AppHandle, _: u32, _: &std::path::Path) -> Result<(), String> {
+    Err("Not available on Windows yet.".into())
 }
 
 /// Open the home screen in a new active tab. No page, no webview: the chrome draws it.
@@ -1311,15 +1478,15 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             // to a site Ali blocked or to a host with a trailing dot, and every web one while the site
             // list is not in memory (from memory only, grants::nav_refusal).
             let refusal = crate::grants::nav_refusal(u);
-            let (found, frozen, stopped, blocked) = with(&nav_app, |i| {
-                i.tabs.iter_mut().find(|t| t.id == id).map_or((false, false, false, None), |t| {
+            let (found, frozen, stopped, blocked, file_ok) = with(&nav_app, |i| {
+                i.tabs.iter_mut().find(|t| t.id == id).map_or((false, false, false, None, false), |t| {
                     t.requests += 1;
-                    let stop = t.agent && !t.frozen && guard_stops(t.guard, Instant::now(), &mut t.nav_pass, u);
+                    let stop = t.agent && !t.frozen && guard_stops(t.guard, Instant::now(), &mut t.nav_pass, u, resubmits());
                     if stop {
                         t.stopped = Some(cap(u.as_str(), MAX_URL));
                         STEPS_STOPPED.fetch_add(1, Ordering::SeqCst);
                     }
-                    (true, t.agent && t.frozen, stop, if t.agent { refusal } else { None })
+                    (true, t.agent && t.frozen, stop, if t.agent { refusal } else { None }, file_allowed(u, t.file.as_deref()))
                 })
             });
             // A hidden page that left the list, or whose store was torn down, loads nothing more. Every
@@ -1340,7 +1507,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                     crate::agent_tools::note("blocked a request", u.as_str(), why);
                 }
             }
-            let ok = !frozen && !stopped && blocked.is_none() && tab_may_load(u, &origins);
+            let ok = !frozen && !stopped && blocked.is_none() && (tab_may_load(u, &origins) || file_ok);
             #[cfg(feature = "selftest")]
             if !ok && crate::selftest::probe_on() {
                 eprintln!("PROBE refused {u}");
@@ -1402,6 +1569,10 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 if !done {
                     t.commits += 1;
                     t.touched = false;
+                    // A web page here may not go back to the handed-over file.
+                    if url.starts_with("http:") || url.starts_with("https:") {
+                        t.file = None;
+                    }
                     quiet = std::mem::take(&mut t.woke);
                     // An agent tab that commits an origin Claude was not let into is frozen at once,
                     // in the same step as the commit, so no tool call can see it unfrozen.
@@ -1434,6 +1605,9 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 // Clicks from before this page may no longer start a download.
                 crate::downloads::committed(wv.app_handle(), wv.label());
                 crate::shield::committed(wv.app_handle(), wv.label(), &url);
+                if !hidden {
+                    apply_site_zoom(&wv, &url);
+                }
             }
             // A borrowed page that committed another host closes (the backstop behind the list).
             if !done && commit_host.as_deref().is_some_and(|h| !Url::parse(&url).is_ok_and(|u| crate::borrow::same_host(&u, h))) {
@@ -2016,9 +2190,11 @@ fn saved_addr(t: &Tab) -> String {
 
 /// The tabs as a session file holds them.
 pub fn session_snapshot(app: &AppHandle) -> crate::session::Session {
+    // Local pages are never saved, so never restored.
+    let kept = |t: &&Tab| !t.hidden && t.file.is_none();
     with(app, |i| crate::session::Session {
-        tabs: i.tabs.iter().filter(|t| !t.hidden).map(saved_addr).collect(),
-        active: i.active.and_then(|a| i.tabs.iter().filter(|t| !t.hidden).position(|t| t.id == a)).unwrap_or(0),
+        tabs: i.tabs.iter().filter(kept).map(saved_addr).collect(),
+        active: i.active.and_then(|a| i.tabs.iter().filter(kept).position(|t| t.id == a)).unwrap_or(0),
         closed: i.closed.iter().map(|c| c.1.clone()).collect(),
     })
 }
@@ -2096,6 +2272,28 @@ pub fn set_overlay(app: &AppHandle, px: u32, left: u32, top: u32) -> Result<(), 
     }
 }
 
+/// tabs_close refused: the tab is not one Claude opened (or not the caller's).
+pub const NOT_OPENED: &str = "Claude may close only tabs it opened.";
+/// tabs_close refused: the window would have no tab left.
+pub const LAST_TAB: &str = "Iron does not close the last tab.";
+
+/// tabs_close: close agent tab `id` if Claude opened it, the caller owns it and Stop was not pressed.
+/// Never a tab Ali shared, never the window's last tab.
+pub fn close_opened(app: &AppHandle, id: u32, seen: u64) -> Result<(), &'static str> {
+    let _op = op_lock(app);
+    let found = with(app, |i| {
+        let shown = i.tabs.iter().filter(|t| !t.hidden).count();
+        i.tabs.iter().find(|t| t.id == id).map(|t| (t.agent && t.opened && owned_by_caller(t.job, seen), t.hidden || shown > 1))
+    });
+    match found {
+        None => Err(crate::agent_tools::GONE),
+        Some((false, _)) => Err(NOT_OPENED),
+        Some((_, false)) => Err(LAST_TAB),
+        Some(_) if crate::agent::stopped(seen) => Err(crate::confirm::STOPPED),
+        Some(_) => close_locked(app, id).map_err(|_| crate::agent_tools::GONE),
+    }
+}
+
 /// Close a tab. If it was active, the tab that slides into its place (same index,
 /// or the new last one) becomes active.
 pub fn close(app: &AppHandle, id: u32) -> Result<(), String> {
@@ -2130,7 +2328,8 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
         }
         // A failed tab, or one that never committed, reopens on what we tried to load. A
         // committed address that hit the display cap may be cut, so use the target then too.
-        if !gone.home && !gone.hidden {
+        // A local page leaves none either: reopening it would fail and block the stack.
+        if !gone.home && !gone.hidden && gone.file.is_none() {
             let url = saved_addr(&gone);
             push_recent(&mut i.recent, Recent { id: gone.id, url: url.clone(), title: gone.title.clone(), from: gone.from.clone() });
             push_closed(&mut i.closed, gone.id, url, gone.from.clone());
@@ -2172,6 +2371,8 @@ pub fn gestured(app: &AppHandle) {
         i.tabs.iter_mut().filter(|t| Some(t.id) == active).for_each(|t| {
             t.touched = true;
             t.act = Some((now, t.commits));
+            // Ali used a tab Claude opened: it is his now, so tabs_close leaves it.
+            t.opened = t.opened && crate::agent_tools::act_control("keepopened");
         });
     });
 }
@@ -2208,7 +2409,8 @@ pub fn clear_activation(app: &AppHandle, id: u32) {
 
 /// Could this tab sleep, by what the tab list knows? Media and camera are asked later. Pure, so it has tests.
 fn may_sleep(t: &Tab, active: Option<u32>, now: Instant, idle: Duration, pressure: bool) -> bool {
-    let plain = !t.lazy && !t.asleep && !t.home && !t.hidden && !t.agent && !t.popup && !t.sealed && !t.frozen && !t.failed && !t.crashed && t.loaded && !t.url.is_empty();
+    // A local page never sleeps: the wake path takes web addresses only.
+    let plain = !t.lazy && !t.asleep && !t.home && !t.hidden && !t.agent && !t.popup && !t.sealed && !t.frozen && !t.failed && !t.crashed && t.loaded && !t.url.is_empty() && t.file.is_none();
     plain && active != Some(t.id) && !t.touched && (pressure || now.saturating_duration_since(t.seen) >= idle)
 }
 
@@ -2481,9 +2683,22 @@ fn zoom(app: &AppHandle, id: u32, dir: i32) -> Result<(), String> {
     let w = webview(app, id)?;
     let z = next_zoom(with(app, |i| i.tabs.iter().find(|t| t.id == id).map_or(1.0, |t| t.zoom)), dir);
     w.set_zoom(z).map_err(|e| e.to_string())?;
-    with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.zoom = z));
+    let url = with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id).map(|t| { t.zoom = z; t.url.clone() }).next());
+    if let Some(url) = url {
+        crate::sitezoom::save(app, &url, z);
+    }
     push(app);
     Ok(())
+}
+
+/// A page committed: show the saved zoom of its site (100% for none, Home and files).
+fn apply_site_zoom(wv: &Webview, url: &str) {
+    let app = wv.app_handle();
+    let Some(id) = wv.label().strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) else { return };
+    let z = crate::sitezoom::level_for(app, url);
+    if with(app, |i| i.tabs.iter().find(|t| t.id == id).is_some_and(|t| (t.zoom - z).abs() > 0.001)) && wv.set_zoom(z).is_ok() {
+        with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.zoom = z));
+    }
 }
 
 pub fn zoom_in(app: &AppHandle, id: u32) -> Result<(), String> {
@@ -2578,6 +2793,15 @@ pub fn print(_: &AppHandle) -> Result<(), String> {
 pub fn reload(app: &AppHandle, id: u32) -> Result<(), String> {
     let w = webview(app, id)?;
     let retry = with(app, |i| i.tabs.iter().find(|t| t.id == id).filter(|t| t.failed || t.url.is_empty()).map(|t| if t.crashed && !t.url.is_empty() { t.url.clone() } else { t.target.clone() }));
+    // A local page (the tab has not committed a web page since it was handed over) always reloads
+    // through `load_file`, failed or not, so the file checks run again. Never `navigate` or WebKit's
+    // reload. Selftest control "plainreload": the old way (WebKit's reload unless the tab failed).
+    let file = with(app, |i| i.tabs.iter().find(|t| t.id == id).and_then(|t| t.file.clone()));
+    #[cfg(feature = "selftest")]
+    let file = file.filter(|_| !crate::links::control("plainreload") || retry.is_some());
+    if let Some(path) = &file {
+        return load_file(app, id, path);
+    }
     let watch = Watch::start(app, id);
     match retry {
         Some(target) => {
@@ -2596,6 +2820,87 @@ pub fn reload(app: &AppHandle, id: u32) -> Result<(), String> {
 mod tests {
     use super::{cap, push_closed, push_recent, tab_may_load, Recent, CLOSED_MAX, RECENT_MAX};
     use tauri::Url;
+
+    #[test]
+    fn local_pages_and_the_one_file_a_tab_may_load() {
+        use super::{file_allowed, local_page};
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("iron-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder.html")).unwrap();
+        for f in ["a.html", "b.HTM", "c.xhtml", "d.txt", "e.html.txt", "noext"] {
+            std::fs::write(dir.join(f), "<p>x").unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("d.txt"), dir.join("link.html")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a.html"), dir.join("alias.txt")).unwrap();
+        let fu = |n: &str| Url::from_file_path(dir.join(n)).unwrap();
+        for good in ["a.html", "b.HTM", "c.xhtml"] {
+            assert_eq!(local_page(&fu(good)), Some(dir.join(good)), "{good}");
+        }
+        // A symlink in the same folder counts as what it points to.
+        assert_eq!(local_page(&fu("alias.txt")), Some(dir.join("a.html")));
+        // A file symlink into another folder would grant that folder: refused.
+        let other = dir.with_file_name(format!("iron-local-{}-other", std::process::id()));
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("secret.html"), "<p>x").unwrap();
+        std::os::unix::fs::symlink(other.join("secret.html"), dir.join("away.html")).unwrap();
+        assert_eq!(local_page(&fu("away.html")), None);
+        assert_eq!(local_page(&Url::from_file_path(other.join("secret.html")).unwrap()), Some(other.join("secret.html")));
+        // A plain file reached through a symlinked folder still opens, as its real path.
+        let via = dir.with_file_name(format!("iron-local-{}-via", std::process::id()));
+        let _ = std::fs::remove_file(&via);
+        std::os::unix::fs::symlink(&dir, &via).unwrap();
+        assert_eq!(local_page(&Url::from_file_path(via.join("a.html")).unwrap()), Some(dir.join("a.html")));
+        let _ = (std::fs::remove_file(&via), std::fs::remove_dir_all(&other));
+        for bad in ["d.txt", "e.html.txt", "noext", "folder.html", "link.html", "missing.html"] {
+            assert_eq!(local_page(&fu(bad)), None, "{bad}");
+        }
+        let a = format!("file://{}", dir.join("a.html").display());
+        for bad in [a.replace("file://", "file://evil.test"), a.replace("file://", "https://x.test"), "file:///etc/passwd".into(), "about:blank".into(), "data:text/html,x".into()] {
+            assert_eq!(local_page(&Url::parse(&bad).unwrap()), None, "{bad}");
+        }
+        // The tab's own file only: not a neighbour, not the folder, not a web address, not with no file.
+        let own = dir.join("a.html");
+        assert!(file_allowed(&fu("a.html"), Some(&own)));
+        assert!(file_allowed(&Url::parse(&format!("{a}#part")).unwrap(), Some(&own)));
+        for bad in [fu("b.HTM"), fu("folder.html"), Url::from_file_path(&dir).unwrap(), Url::parse("https://x.test/a.html").unwrap()] {
+            assert!(!file_allowed(&bad, Some(&own)), "{bad}");
+        }
+        assert!(!file_allowed(&fu("a.html"), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_too_broad_to_share() {
+        use super::broad_folder;
+        use std::path::Path;
+        // Real folders on this Mac: identity checks need them to exist.
+        let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+        let h = Some(home.as_path());
+        let hs = home.to_str().unwrap();
+        let firm = format!("/System/Volumes/Data{hs}");
+        let mut bad = vec![hs.to_string(), "/".into(), "/Users".into(), "/Volumes".into(), "/System/Volumes/Data".into(), "/System/Volumes/Data/Users".into()];
+        // The firmlink spelling of the home folder (the bypass a name check let through).
+        if Path::new(&firm).exists() {
+            bad.push(firm);
+        }
+        // The top of any mounted drive.
+        if let Some(d) = std::fs::read_dir("/Volumes").ok().and_then(|mut r| r.find_map(|e| e.ok())) {
+            bad.push(d.path().to_string_lossy().into_owned());
+        }
+        for b in &bad {
+            assert!(broad_folder(Path::new(b), h), "{b}");
+        }
+        // Time Machine paths are refused by name, even when missing; a missing folder is refused too.
+        for b in ["/Volumes/.timemachine/x/2026.backup/Users", "/Volumes/T/Backups.backupdb/m", "/.MobileBackups/x", "/no/such/folder"] {
+            assert!(broad_folder(Path::new(b), h), "{b}");
+        }
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        for ok in [home.join("Library"), tmp.clone()] {
+            assert!(!broad_folder(&ok, h), "{}", ok.display());
+        }
+        // No home known: every folder is refused.
+        assert!(broad_folder(&tmp, None));
+    }
 
     #[test]
     fn popup_frame_same_site() {
@@ -2648,19 +2953,22 @@ mod tests {
         let u = |s: &str| Url::parse(s).unwrap();
         let on = Some(now + GUARD);
         let mut none: Option<String> = None;
-        assert!(guard_stops(on, now, &mut none, &u("http://a.test/checkout/pay?x=1")), "a purchase path inside the 2 s");
-        assert!(guard_stops(on, now, &mut none, &u("http://a.test/t/1/reply")), "a send path");
-        assert!(guard_stops(on, now, &mut none, &u("http://a.test/%63heckout")), "an encoded path");
+        assert!(guard_stops(on, now, &mut none, &u("http://a.test/checkout/pay?x=1"), false), "a purchase path inside the 2 s");
+        assert!(guard_stops(on, now, &mut none, &u("http://a.test/t/1/reply"), false), "a send path");
+        assert!(guard_stops(on, now, &mut none, &u("http://a.test/%63heckout"), false), "an encoded path");
         let mut other = Some("http://b.test/checkout/pay?x=1".to_string());
-        assert!(guard_stops(on, now, &mut other, &u("http://a.test/checkout/pay?x=1")), "another host is not the same place");
-        assert!(!guard_stops(on, now, &mut none, &u("http://a.test/items/7")), "a plain path goes");
-        assert!(!guard_stops(on, now + Duration::from_secs(3), &mut none, &u("http://a.test/checkout")), "after the 2 s");
-        assert!(!guard_stops(None, now, &mut none, &u("http://a.test/checkout")), "not armed");
+        assert!(guard_stops(on, now, &mut other, &u("http://a.test/checkout/pay?x=1"), false), "another host is not the same place");
+        assert!(!guard_stops(on, now, &mut none, &u("http://a.test/items/7"), false), "a plain path goes");
+        assert!(!guard_stops(on, now + Duration::from_secs(3), &mut none, &u("http://a.test/checkout"), false), "after the 2 s");
+        assert!(!guard_stops(None, now, &mut none, &u("http://a.test/checkout"), true), "not armed");
+        assert!(guard_stops(on, now, &mut none, &u("http://a.test/items/7"), true), "a form sent again on a plain path");
+        assert!(!guard_stops(on, now + Duration::from_secs(3), &mut none, &u("http://a.test/items/7"), true), "a form sent again after the 2 s");
         // Continue: that one address passes once.
         let mut pass = Some("http://a.test/checkout/pay?x=1".to_string());
-        assert!(guard_stops(on, now, &mut pass, &u("http://a.test/checkout/other")), "another address is still stopped");
-        assert!(!guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=2&t=9")), "the same place, another query");
-        assert!(pass.is_none() && guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=1")), "used once");
+        assert!(guard_stops(on, now, &mut pass, &u("http://a.test/checkout/other"), false), "another address is still stopped");
+        assert!(guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=2&t=9"), false), "the same place, another query");
+        assert!(!guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=1#top"), false), "the same address, another fragment");
+        assert!(pass.is_none() && guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=1"), false), "used once");
     }
 
     #[test]
@@ -2678,7 +2986,8 @@ mod tests {
         assert!(!may_sleep(&t, Some(1), long_ago + Duration::from_secs(1799), idle, false));
         assert!(may_sleep(&t, Some(1), long_ago, idle, true));
         // Each reason on its own, with and without memory pressure.
-        let reasons: [fn(&mut Tab); 11] = [
+        let reasons: [fn(&mut Tab); 12] = [
+            |t| t.file = Some("/tmp/a.html".into()),
             |t| t.agent = true,
             |t| t.sealed = true,
             |t| t.hidden = true,

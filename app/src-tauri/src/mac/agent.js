@@ -8,6 +8,7 @@
   // State of this page in this world. A new page (new NAV) starts fresh, so old ids are gone.
   var S = window.__ironAgent;
   if (!S || S.nav !== NAV) S = window.__ironAgent = { nav: NAV, ids: new WeakMap(), refs: new Map(), next: 1 };
+  if (window.__ironUp && OP !== "upchunk" && OP !== "fire") window.__ironUp.parts = {};
   var LIMIT = 3000, t0 = performance.now(); // ms. The walks stop on their own, well under Rust's 5 s.
   function late() { return performance.now() - t0 > LIMIT; }
   // Strings are cut, then made well formed (a lone surrogate would break Rust's JSON parser).
@@ -158,6 +159,20 @@
     return el.isContentEditable ? W(textOf(el, 200), 200) : "";
   }
 
+  // A list's first 20 option texts (form_input picks one by its text or value). Never for a secret list.
+  function optionsOf(el) {
+    var o = el.options, out = [];
+    for (var i = 0; o && i < o.length && out.length < 20; i++) out.push(W(String(o[i].text).replace(/\s+/g, " ").trim(), 60));
+    return out;
+  }
+  // The option form_input asked for: its value exactly, else its text (spaces folded, any case).
+  function optionIndex(el, want) {
+    var o = el.options, w = String(want), lw = w.replace(/\s+/g, " ").trim().toLowerCase();
+    for (var i = 0; o && i < o.length && i < 5000; i++) if (!o[i].disabled && o[i].value === w) return i;
+    for (var j = 0; o && j < o.length && j < 5000; j++) if (!o[j].disabled && String(o[j].text).replace(/\s+/g, " ").trim().toLowerCase() === lw) return j;
+    return -1;
+  }
+
   // Ids are numbers that are never reused on a page. At most about 5,000 are alive: past that the
   // maps start over (old ids then say "gone"), with no scan.
   function idOf(el) {
@@ -187,11 +202,13 @@
       if (!el.matches(SEL)) continue;
       cand++;
       var role = roleOf(el);
-      if (!role || !shown(el)) continue;
+      // A file field is listed even when hidden: upload widgets hide it behind a styled button.
+      var fileField = el.localName === "input" && el.type === "file";
+      if (!role || (!shown(el) && !fileField)) continue;
       var b = el.getBoundingClientRect();
-      if (b.width <= 0 && b.height <= 0) continue;
+      if (b.width <= 0 && b.height <= 0 && !fileField) continue;
       var inView = b.bottom > 0 && b.right > 0 && b.top < vh && b.left < vw;
-      if (view && !inView) continue;
+      if (view && !inView && !fileField) continue;
       var t = el.localName, checked = null;
       if (t === "input" && (el.type === "checkbox" || el.type === "radio")) checked = !!el.checked;
       else if (el.hasAttribute("aria-checked")) checked = el.getAttribute("aria-checked") === "true";
@@ -201,6 +218,7 @@
         nm: W(el.getAttribute("name"), 60), d: W(el.id, 60), s: marked(el),
         h: t === "a" && typeof el.href === "string" ? W(el.href, 2000) : "",
         x: el.disabled === true || el.getAttribute("aria-disabled") === "true", c: checked, w: inView,
+        o: t === "select" && !secretCtl(el) ? optionsOf(el) : [],
       });
     }
     return out;
@@ -367,19 +385,128 @@
   }
   function isText(el) {
     var t = el.localName;
+    // A read-only field takes no typing, and its keys act on the page (Backspace may go back).
+    if (el.readOnly === true) return false;
     if (t === "input") return !/^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/.test(el.type);
     return t === "textarea" || el.isContentEditable;
   }
-  // The box of an element, its center, and what is on top at the center.
-  function where(el) {
+  // The box of an element, its center (or the point `pt` Claude named), and what is on top there.
+  function where(el, pt) {
     var b = el.getBoundingClientRect(), vw = innerWidth, vh = innerHeight;
-    var cx = b.left + b.width / 2, cy = b.top + b.height / 2;
+    var cx = pt ? pt[0] : b.left + b.width / 2, cy = pt ? pt[1] : b.top + b.height / 2;
     var o = { x: b.left, y: b.top, w: b.width, h: b.height, cx: cx, cy: cy, vw: vw, vh: vh };
     if (!shown(el) || b.width <= 0 || b.height <= 0) { o.hidden = true; return o; }
     if (cx < 0 || cy < 0 || cx >= vw || cy >= vh) { o.hidden = true; return o; }
-    var hit = document.elementFromPoint(cx, cy);
-    if (!hit || (hit !== el && !el.contains(hit) && hit.control !== el)) o.covered = hit ? (nameOf(hit) || hit.localName) : "";
+    var hit = deepAt(cx, cy);
+    if (!hit || (hit !== el && !within(el, hit) && hit.control !== el)) o.covered = hit ? (nameOf(hit) || hit.localName) : "";
     return o;
+  }
+  // What is drawn at a point, inside open shadow roots too (a click lands there, not on the host).
+  function deepAt(x, y) {
+    var hit = document.elementFromPoint(x, y);
+    for (var i = 0; hit && hit.shadowRoot && i < 20; i++) {
+      var inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  }
+  // Is `n` el or inside it, across shadow roots?
+  function within(el, n) {
+    for (var i = 0; n && i < 2000; i++) { if (n === el) return true; n = n.parentNode || n.host; }
+    return false;
+  }
+  function up(e) { return e.parentElement || (e.parentNode && e.parentNode.host) || null; }
+  // An element that may draw itself from a closed shadow root, which no script can read: a custom
+  // element with no open root, or a box that can hold a shadow root and has no children of its own
+  // (so what is drawn there is not its own text). shortcut: a guess, WebKit gives no way to see a
+  // closed root from outside; an empty styled box asks too.
+  var HOSTS = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
+  function opaque(el, pt) {
+    if (el.shadowRoot || el.isContentEditable) return false;
+    var custom = el.localName.indexOf("-") > 0;
+    var bare = A.oldopaque ? el.childNodes.length === 0 : !lightDrawn(el);
+    if (!custom && !(HOSTS.test(el.localName) && bare && el.getBoundingClientRect().width > 0)) return false;
+    if (!pt) return true;
+    var at = deepAt(pt[0], pt[1]);
+    return at === el || (custom && within(el, at));
+  }
+  // Is any of el's own children drawn? A closed root with no slot draws none of them, hidden or not.
+  // Past 200 children it says no, so a box that big asks.
+  function lightDrawn(el) {
+    if (el.childNodes.length > 200) return false;
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 1 && n.getClientRects().length) return true;
+      if (n.nodeType === 3 && /\S/.test(n.data)) {
+        var rg = document.createRange();
+        rg.selectNodeContents(n);
+        if (rg.getClientRects().length) return true;
+      }
+    }
+    return false;
+  }
+  // The focused element, inside open shadow roots and same-origin frames. `inFrame` is set when it
+  // is inside a frame (frame rules apply), and each frame's keydown and mouseup are counted too.
+  var inFrame = false;
+  function deepActive() {
+    var f = document.activeElement || document.body;
+    inFrame = false;
+    for (var i = 0; f && i < 20; i++) {
+      if (f.shadowRoot && f.shadowRoot.activeElement) { f = f.shadowRoot.activeElement; continue; }
+      var d = null;
+      try { d = (f.localName === "iframe" || f.localName === "frame") ? f.contentDocument : null; } catch (e) { d = null; }
+      if (d && d.activeElement) { count(d.defaultView); inFrame = true; f = d.activeElement; continue; }
+      break;
+    }
+    return f;
+  }
+  // Count trusted keydowns and mouseups in a window of this page (once per window).
+  function count(win) {
+    if (!win) return;
+    if (!window.__ironKeys) Object.defineProperty(window, "__ironKeys", { value: { n: 0, m: 0, wins: new WeakSet() } });
+    var K = window.__ironKeys;
+    if (WeakSet.prototype.has.call(K.wins, win)) return;
+    WeakSet.prototype.add.call(K.wins, win);
+    win.addEventListener("keydown", function (e) { if (e.isTrusted) K.n++; }, true);
+    win.addEventListener("mouseup", function (e) { if (e.isTrusted) K.m++; }, true);
+  }
+  // What is drawn at a page point, through open shadow roots and same-origin frames (at most 10
+  // frames, 20 roots each). `blind`: "limit" if a limit stopped the walk, "frame" if it stopped at a
+  // frame Iron cannot look into (another site's), else "".
+  function pierce(x, y) {
+    var d = document, h = null;
+    for (var i = 0; i < 10; i++) {
+      h = d.elementFromPoint(x, y);
+      var j = 0;
+      for (; h && h.shadowRoot && j < 20; j++) {
+        var n = h.shadowRoot.elementFromPoint(x, y);
+        if (!n || n === h) break;
+        h = n;
+      }
+      if (j >= 20) return { el: h, blind: "limit" };
+      if (!h || (h.localName !== "iframe" && h.localName !== "frame")) return { el: h, blind: "" };
+      var cd = null;
+      try { cd = h.contentDocument; } catch (er) { cd = null; }
+      if (!cd) return { el: h, blind: "frame" };
+      var r = h.getBoundingClientRect();
+      x -= r.left + h.clientLeft;
+      y -= r.top + h.clientTop;
+      d = cd;
+    }
+    return { el: h, blind: "limit" };
+  }
+  // Is a list drawn at this page point? Its native click opens a menu that waits for the real
+  // mouse. Past the limits Iron cannot tell, so it counts as one.
+  function listAt(x, y) {
+    var p = pierce(x, y);
+    if (p.blind === "limit") return true;
+    for (var e = p.el, k = 0; e && e.nodeType === 1 && k < 2000; e = up(e), k++) if (e.localName === "select") return true;
+    return false;
+  }
+  // A file field as upload's bar shows it: its facts (name, label) and what it accepts. Taken at the
+  // ask and compared again at the set, so a change to any of them while Ali reads the bar refuses.
+  function upFp(el) {
+    return JSON.stringify([facts(el), A.noaccept ? "" : String(el.accept)]);
   }
   function facts(el) {
     var t = el.localName, form = el.form || el.closest("form");
@@ -434,27 +561,174 @@
     setTimeout(function () { mo.disconnect(); }, 15000);
   }
 
+  // A point Claude named, in screenshot pixels (A.iw wide, taken at A.cw CSS pixels), as a CSS point
+  // in the viewport. null if the page is another width now (the picture is stale) or it is off the page.
+  function cssPoint(p) {
+    if (!(A.iw > 0 && A.cw > 0) || Math.abs(innerWidth - A.cw) > 0.5) return null;
+    var k = A.cw / A.iw, x = p[0] * k, y = p[1] * k;
+    return x >= 0 && y >= 0 && x < innerWidth && y < innerHeight ? [x, y] : null;
+  }
+  // The control at a point: the nearest one with a role above what is drawn there, else that element.
+  function controlAt(pt) {
+    var hit = deepAt(pt[0], pt[1]);
+    for (var e = hit, i = 0; e && e.nodeType === 1 && i < 2000; e = up(e), i++) if (roleOf(e)) return e;
+    return hit;
+  }
+
   if (OP === "facts") {
-    var fref = S.refs.get(A.id), fel = fref && fref.deref();
+    // The target: an id from read_page (A.id), a point (A.at), or the focused element (A.focus).
+    // A point or the focus gets an id here, so the last look can insist on the same element (A.want).
+    var fel = null, pt = null;
+    if (A.at) {
+      pt = cssPoint(A.at);
+      if (!pt) return JSON.stringify(A.iw > 0 && Math.abs(innerWidth - A.cw) > 0.5 ? { shot: true } : { hidden: true });
+      fel = controlAt(pt);
+    } else if (A.focus) {
+      fel = deepActive();
+    } else {
+      var fref = S.refs.get(A.id);
+      fel = fref && fref.deref();
+    }
     if (!fel || !fel.isConnected) return JSON.stringify({ gone: true });
-    if (A.scroll) fel.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-    var w = where(fel), text = isText(fel);
+    // Count the page's keydowns and mouseups from here on: the next key or the next click of a
+    // double click waits until the one before landed (WebKit queues input events).
+    count(window);
+    var mine = idOf(fel);
+    if (A.want && mine !== A.want) return JSON.stringify({ gone: true });
+    if (A.scroll && !pt && !A.focus) fel.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    var w = where(fel, pt), text = isText(fel);
+    // The keyboard does not care where the focused element is drawn.
+    if (A.focus) { delete w.hidden; delete w.covered; }
+    if (A.prep === "keep") w.focused = deepActive() === fel;
     // Right before typing: the cursor goes into the field, with its old text selected (it is replaced).
-    if (A.prep && !w.hidden && w.covered === undefined && text) {
+    else if (A.prep && !w.hidden && w.covered === undefined && (text || A.prep === "refocus")) {
       fel.focus({ preventScroll: true });
       if (A.prep === "focus") {
         if (typeof fel.select === "function") fel.select();
         else { var rg = document.createRange(); rg.selectNodeContents(fel); var sel = getSelection(); sel.removeAllRanges(); sel.addRange(rg); }
       }
-      var focused = document.activeElement === fel;
+      var focused = deepActive() === fel;
       // Looked at again after the focus, which page script may answer by changing things.
-      w = where(fel);
+      w = where(fel, pt);
       w.focused = focused;
     }
+    w.id = mine;
     w.text = text;
-    w.facts = facts(fel);
+    // By id, the click lands on what is drawn at the center: a control inside the element's open
+    // shadow root is the one whose words count.
+    var real = fel;
+    if (!pt && !A.focus && !w.hidden) {
+      var deep = controlAt([w.cx, w.cy]);
+      if (deep && deep !== fel && within(fel, deep) && !fel.contains(deep)) real = deep;
+    }
+    w.facts = facts(real);
+    w.facts.opaque = opaque(real, A.focus ? null : [w.cx, w.cy]) || (!!A.focus && inFrame);
+    w.keys = window.__ironKeys.n;
+    w.ups = window.__ironKeys.m;
+    if (fel.disabled) w.disabled = true;
+    // A file field: what it accepts (for the bar), and what the bar shows of it now, for upload's set.
+    // The bar names this field (fel, the one that gets the file), never an element drawn over it.
+    if (fel.localName === "input" && fel.type === "file") { w.accept = W(fel.accept, 100); w.uname = nameOf(fel); w.unm = fieldOf(fel).nm; w.ufp = upFp(fel); }
+    if (fel.localName === "input" && (fel.type === "checkbox" || fel.type === "radio")) w.checked = !!fel.checked;
+    else if (fel.hasAttribute("aria-checked")) w.checked = fel.getAttribute("aria-checked") === "true";
+    // Where the press really lands: the point, or the center of an element given by id.
+    var hp = pt || (A.focus || w.hidden ? null : [w.cx, w.cy]);
+    var ph = hp && !A.shallowdrag ? pierce(hp[0], hp[1]) : null;
+    var hit = (ph && ph.el) || fel;
+    // A press Iron cannot see into (another site's frame, or past the limits) may drag: refused.
+    if (ph && ph.blind) w.draggable = true;
+    // A press on a link or an image (or inside a draggable box) starts a system drag session: the
+    // element under the press and everything around it, across shadow roots.
+    for (var de = hit; de && de.nodeType === 1; de = up(de)) {
+      if (de.draggable || getComputedStyle(de).webkitUserDrag === "element") { w.draggable = true; break; }
+    }
+    // Pressing on selected text drags the text.
+    var gs = getSelection();
+    if (gs && !gs.isCollapsed && (gs.containsNode(hit, true) || gs.containsNode(fel, true))) w.draggable = true;
+    // A list under the press (in a same-origin frame or an open web component): no native click.
+    if (hp && listAt(hp[0], hp[1])) w.inlist = true;
+    // form_input on a list: the option, and its text in place of the value (the risk rules read it).
+    if (A.option != null) {
+      var oi = fel.localName === "select" && !secretCtl(fel) ? optionIndex(fel, A.option) : -1;
+      if (oi < 0) w.nooption = true;
+      else { w.facts.value = W(String(fel.options[oi].text).replace(/\s+/g, " ").trim(), 100); w.option = oi; }
+    }
+    // A drag: what is at the drop point.
+    if (A.to) {
+      var tp = cssPoint(A.to);
+      if (!tp) w.drop_off = true;
+      else { var dl = controlAt(tp); w.tx = tp[0]; w.ty = tp[1]; if (dl) { w.drop = facts(dl); w.drop.opaque = opaque(dl, tp); } }
+    }
     if (A.watch) watch();
     return JSON.stringify(w);
+  }
+  // An action that has no native event: a right click (the context menu events, so WebKit's own menu
+  // never opens) and choosing a list's option. Rust has done every check; the element must be the one
+  // it checked (A.want).
+  if (OP === "fire") {
+    var xr = S.refs.get(A.want), xe = xr && xr.deref();
+    if (!xe || !xe.isConnected) return JSON.stringify({ gone: true });
+    if (A.fire === "context") {
+      var mo = { bubbles: true, cancelable: true, composed: true, clientX: A.x, clientY: A.y, button: 2, buttons: 2 };
+      xe.dispatchEvent(new PointerEvent("pointerdown", mo));
+      xe.dispatchEvent(new MouseEvent("mousedown", mo));
+      mo.buttons = 0;
+      xe.dispatchEvent(new PointerEvent("pointerup", mo));
+      xe.dispatchEvent(new MouseEvent("mouseup", mo));
+      xe.dispatchEvent(new MouseEvent("contextmenu", mo));
+    } else if (A.fire === "upload") {
+      // The pieces Rust sent, as one File in a DataTransfer: the field gets it as if picked.
+      // The last look and the set in this one evaluation: the same field with the same facts (its
+      // form's address and method too), still a file field, not disabled.
+      var UP = window.__ironUp, parts = UP && UP.parts[A.key];
+      if (!parts || parts.length !== A.n || xe.localName !== "input" || xe.type !== "file" || xe.disabled || upFp(xe) !== A.ufp) return JSON.stringify({ gone: true });
+      var file = new File(parts, A.name, { type: A.type, lastModified: A.modified });
+      if (file.size !== A.size) return JSON.stringify({ gone: true });
+      var dt = new DataTransfer();
+      dt.items.add(file);
+      // This world's own setter: a page cannot swap it out.
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "files").set.call(xe, dt.files);
+      delete UP.parts[A.key];
+      xe.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      xe.dispatchEvent(new Event("change", { bubbles: true }));
+      return JSON.stringify({ took: file.size });
+    } else if (A.fire === "choose") {
+      var ci = xe.localName === "select" ? optionIndex(xe, A.option) : -1;
+      if (ci < 0 || ci !== A.index) return JSON.stringify({ gone: true });
+      // This world's own setter: a page cannot swap it out.
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "selectedIndex").set.call(xe, ci);
+      xe.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      xe.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    return JSON.stringify({ ok: true });
+  }
+  // upload_file: one piece of the file (base64), kept in Iron's world. A new transfer's first piece
+  // drops any older one, so at most one file waits on a page.
+  if (OP === "upchunk") {
+    if (!window.__ironUp) Object.defineProperty(window, "__ironUp", { value: { parts: {} } });
+    var UPC = window.__ironUp;
+    if (A.i === 0) { UPC.parts = {}; UPC.parts[A.key] = []; }
+    var list = UPC.parts[A.key];
+    if (!list || list.length !== A.i) return JSON.stringify({ ok: false });
+    var bin = atob(A.b64), arr = new Uint8Array(bin.length);
+    for (var bi = 0; bi < bin.length; bi++) arr[bi] = bin.charCodeAt(bi);
+    list.push(arr);
+    return JSON.stringify({ ok: true });
+  }
+  // upload_file's end: free the pieces (the preamble above already dropped them on this page).
+  if (OP === "upclear") return JSON.stringify({ ok: true });
+  if (OP === "keycount") return JSON.stringify(window.__ironKeys ? { n: window.__ironKeys.n, m: window.__ironKeys.m } : { n: 0, m: 0 });
+  // computer scroll at a point: the nearest box that scrolls under it, else the page.
+  if (OP === "wheel") {
+    var wp = cssPoint(A.at);
+    if (!wp) return JSON.stringify(A.iw > 0 && Math.abs(innerWidth - A.cw) > 0.5 ? { shot: true } : { gone: true });
+    var box = null;
+    for (var se = deepAt(wp[0], wp[1]); se && se.nodeType === 1 && se !== document.body && se !== document.documentElement; se = up(se)) {
+      var cs = getComputedStyle(se);
+      if ((A.dy && /(auto|scroll)/.test(cs.overflowY) && se.scrollHeight > se.clientHeight) || (A.dx && /(auto|scroll)/.test(cs.overflowX) && se.scrollWidth > se.clientWidth)) { box = se; break; }
+    }
+    (box || window).scrollBy({ top: A.dy, left: A.dx, behavior: "instant" });
+    return JSON.stringify({ els: controls(60, true), focus: focus(), s: scroll() });
   }
   if (OP === "state") {
     var st = { dirty: !!S.dirty, quiet: S.last ? Math.round(performance.now() - S.last) : 100000, focus: focus(), els: A.els ? controls(60, true) : [], s: scroll() };

@@ -7,8 +7,9 @@
 // Unix socket in the data folder and exits.
 //
 // Input is untrusted: web addresses only (tabs::check_target), at most MAX_INPUT bytes each, at
-// most MAX_QUEUED waiting. The socket is 0600 inside the 0700 data folder and every peer must be
-// our own user (getpeereid). No TCP port.
+// most MAX_QUEUED waiting. A local web page (tabs::local_page) is taken only from the Opened event in
+// the first Iron, never from the socket or the command line (DECISIONS 30/11/26). The socket is
+// 0600 inside the 0700 data folder and every peer must be our own user (getpeereid). No TCP port.
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,11 +59,11 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 
 /// Selftest negative controls: IRON_LINKS_CONTROL=<name> turns one fix off. Never in a normal build.
 #[cfg(feature = "selftest")]
-fn control(name: &str) -> bool {
+pub(crate) fn control(name: &str) -> bool {
     std::env::var("IRON_LINKS_CONTROL").is_ok_and(|v| v == name)
 }
 #[cfg(not(feature = "selftest"))]
-fn control(_: &str) -> bool {
+pub(crate) fn control(_: &str) -> bool {
     false
 }
 
@@ -100,13 +101,21 @@ fn log(msg: &str) {
     eprintln!("links: {msg}");
 }
 
-/// Queue addresses (web ones only) and wake the worker. Returns (accepted, dropped). Accepted means
-/// queued, not opened: the tab cap or a failed load can still stop it later.
-fn accept(urls: Vec<Url>, app: &AppHandle) -> (usize, usize) {
-    let (good, bad): (Vec<Url>, Vec<Url>) = urls.into_iter().partition(|u| u.as_str().len() <= MAX_INPUT && crate::tabs::check_target(app, u).is_ok());
+/// May this address be queued? Web addresses always; a file: URL on this Mac only when macOS handed it
+/// over. No disk access here (this runs on the event thread): the worker checks a file with
+/// `tabs::local_page` before it opens anything.
+fn admissible(u: &Url, web: bool, from_macos: bool) -> bool {
+    u.as_str().len() <= MAX_INPUT && (web || (from_macos && u.scheme() == "file" && u.to_file_path().is_ok()))
+}
+
+/// Queue addresses and wake the worker. `from_macos`: the Opened event in this (first) Iron, the only
+/// source a local page may come from. Returns (accepted, dropped). Accepted means queued, not opened:
+/// the tab cap or a failed load can still stop it later.
+fn accept(urls: Vec<Url>, app: &AppHandle, from_macos: bool) -> (usize, usize) {
+    let (good, bad): (Vec<Url>, Vec<Url>) = urls.into_iter().partition(|u| admissible(u, crate::tabs::check_target(app, u).is_ok(), from_macos));
     if !bad.is_empty() {
         REFUSED.fetch_add(bad.len(), Ordering::SeqCst);
-        log(&format!("refused {} address(es) that are not web addresses or are too long", bad.len()));
+        log(&format!("refused {} address(es) that are not web addresses (or local pages from macOS) or are too long", bad.len()));
     }
     let mut s = state();
     let before = s.queue.len();
@@ -128,7 +137,7 @@ pub fn opened(app: &AppHandle, urls: Vec<Url>) {
         merge(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()), urls);
         return;
     }
-    accept(urls, app);
+    accept(urls, app, true);
 }
 
 /// Session restore has finished: from now on queued addresses open. Runs on the start thread.
@@ -156,13 +165,22 @@ fn start_worker(app: &AppHandle) {
         };
         let total = batch.len();
         for (n, url) in batch.into_iter().enumerate() {
+            // A file: URL is only queued from the Opened event; here, off the event thread, it must be
+            // a local web page (`tabs::local_page`), or it is refused and counted before anything shows.
+            if url.scheme() == "file" && crate::tabs::local_page(&url).is_none() {
+                REFUSED.fetch_add(1, Ordering::SeqCst);
+                log("refused a file that is not a local web page Iron may open");
+                continue;
+            }
             // A closed (hidden) window comes back before the tab opens.
             #[cfg(target_os = "macos")]
             if !crate::mac::window::control("nolinkshow") && crate::mac::window::show(&app).is_err() {
                 log("a link was not opened: the window could not be shown");
                 continue;
             }
-            match crate::tabs::open(&app, url) {
+            // open_file checks the file again, under the tab lock, and again right before the load.
+            let opened = if url.scheme() == "file" { crate::tabs::open_file(&app, &url) } else { crate::tabs::open(&app, url) };
+            match opened {
                 Ok(_) => {}
                 Err(e) if e == crate::tabs::TOO_MANY => {
                     DROPPED.fetch_add(total - n, Ordering::SeqCst);
@@ -298,7 +316,9 @@ mod unix {
             return;
         };
         let urls = parse_lines(&buf);
-        let (accepted, dropped) = if urls.is_empty() { (0, 0) } else { accept(urls, app) };
+        // Never a local page from here: any process of ours can write to this socket. Selftest
+        // control "socketfile" lets them through (the socket line must then fail).
+        let (accepted, dropped) = if urls.is_empty() { (0, 0) } else { accept(urls, app, control("socketfile")) };
         if accepted > 0 {
             raise(app);
         }
@@ -447,6 +467,24 @@ mod tests {
         assert_eq!(l.iter().map(|x| x.host_str().unwrap()).collect::<Vec<_>>(), ["a.test", "b.test", "c.test"]);
         merge(&mut l, (0..40).map(|i| u(&format!("https://d.test/{i}"))));
         assert_eq!(l.len(), MAX_QUEUED);
+    }
+
+    #[test]
+    fn local_pages_only_from_macos() {
+        // No disk access: any file: URL on this Mac may be queued from the Opened event (the worker
+        // then checks it with tabs::local_page); the socket (from_macos false) may queue none.
+        for page in ["file:///Users/x/Downloads/p.html", "file:///etc/passwd", "file://localhost/tmp/a.html"] {
+            assert!(admissible(&u(page), false, true), "{page}");
+            assert!(!admissible(&u(page), false, false), "{page}");
+        }
+        // Not a file on this Mac, or not a file at all: refused even from macOS.
+        for bad in ["file://evil.test/x.html", "javascript:alert(1)", "data:text/html,x"] {
+            assert!(!admissible(&u(bad), false, true), "{bad}");
+        }
+        // Web addresses as before, with the length cap (files too).
+        assert!(admissible(&u("https://a.test/"), true, false));
+        assert!(!admissible(&u(&format!("https://a.test/{}", "x".repeat(MAX_INPUT))), true, true));
+        assert!(!admissible(&u(&format!("file:///tmp/{}.html", "x".repeat(MAX_INPUT))), false, true));
     }
 
     #[test]

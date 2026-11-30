@@ -6,12 +6,14 @@
   // chrome shows a pill for it and this pane shows it again when it opens.
   // An answer belongs to one tab and one document: App.svelte tells the task (claudeTask.svelte.ts)
   // about every tab or page change, also while this pane is closed, and the task drops the answer.
+  // The chat keeps its earlier turns, and each message sends them to Claude (what the pane shows is
+  // what Claude remembers). New chat clears it.
   // "Let Claude act" (off each time the pane opens) picks agent mode for the next question: Claude
   // gets Iron's agent tools instead of the page text, the tab is shared with it, and Iron asks before
   // risky steps in its own confirm bar. Its run belongs to the task, not the page, so a tab switch or
   // a new page does not stop or clear it.
   import { onMount } from 'svelte';
-  import { task, ask as send, stop, sync } from './claudeTask.svelte';
+  import { task, ask as send, stop, sync, newChat } from './claudeTask.svelte';
 
   let { tab, url, doc, title }: { tab: number | null; url: string; doc: number; title: string } = $props();
   let question = $state('');
@@ -82,6 +84,11 @@
       <span>Let Claude act</span>
     </label>
     <span class="hint">{act ? 'Clicks and types here. Asks first on risky steps.' : 'Sends this page’s text to Claude.'}</span>
+    {#if !task.busy && (task.history.length || task.question || task.answer || task.note)}
+      <button class="new" aria-label="New chat" title="New chat" onclick={newChat}>
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      </button>
+    {/if}
   </div>
 </div>
 
@@ -100,6 +107,8 @@
   .sq { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
   .under { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px; min-width: 0; }
   .under .hint { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .new { flex: none; width: 22px; height: 22px; display: grid; place-items: center; color: var(--text-2); }
+  .new:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .mode { flex: none; display: flex; align-items: center; gap: 6px; font-size: 12px; }
   .mode input { appearance: none; position: relative; width: 28px; height: 16px; margin: 0; border-radius: 8px; background: var(--hairline); transition: background-color 0.15s ease-out; }
   .mode input::after { content: ''; position: absolute; left: 2px; top: 2px; width: 12px; height: 12px; border-radius: 6px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); transition: transform 0.15s ease-out; }

@@ -485,6 +485,79 @@ pub fn list() -> Value {
                 "required": ["tab", "id", "text"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "computer",
+            "description": "Act on a shared tab with the mouse and keyboard. `coordinate` and `start_coordinate` are [x, y] pixels in this tab's latest screenshot (take one first); `ref` is an element id from read_page. left_click, double_click, triple_click (with `modifiers` such as \"shift\" or \"cmd\"), right_click and hover take `coordinate` or `ref`. type types `text` at the cursor. key presses space-separated keys in `text` (Enter, Tab, Escape, Backspace, Delete, Space, the arrows, Home, End, PageUp, PageDown, shift+Tab, cmd+a), `repeat` times. scroll scrolls at `coordinate` by `scroll_amount` ticks in `scroll_direction`. left_click_drag drags from `start_coordinate` to `coordinate`. wait waits `duration` seconds (at most 10). screenshot takes a picture. Iron asks the user first before a purchase, a send, a delete, a login or personal info, as for click and type. Password, card number and security code fields take no typing and no keys but Tab and Escape.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["left_click", "right_click", "double_click", "triple_click", "type", "key", "scroll", "hover", "left_click_drag", "wait", "screenshot"]},
+                    "tabId": {"type": "integer", "minimum": 0},
+                    "coordinate": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 2, "maxItems": 2},
+                    "start_coordinate": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 2, "maxItems": 2},
+                    "ref": {"type": "string", "pattern": "^[0-9]{1,15}\\.[0-9]{1,15}$"},
+                    "text": {"type": "string", "maxLength": MAX_TYPE},
+                    "modifiers": {"type": "string", "maxLength": 40},
+                    "repeat": {"type": "integer", "minimum": 1, "maximum": MAX_PRESSES},
+                    "scroll_direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                    "scroll_amount": {"type": "integer", "minimum": 1, "maximum": 10, "default": 3},
+                    "duration": {"type": "number", "minimum": 0, "maximum": MAX_WAIT}
+                },
+                "required": ["action", "tabId"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "navigate",
+            "description": "Go to an address in a shared tab (`tabId`), or in a new shared tab if there is no `tabId`; https:// is added when the address has none. \"back\" or \"forward\" (with `tabId`) goes through the tab's history. A site the user has not allowed yet is asked about first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "minLength": 1, "maxLength": nav::MAX_INPUT},
+                    "tabId": {"type": "integer", "minimum": 0}
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "form_input",
+            "description": "Set a form control by its `ref` from read_page: true or false for a checkbox or radio button, an option's value or text for a list (read_page shows each list's options), or the text for a text field (it replaces the field's text). Iron asks the user first as for click and type.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string", "pattern": "^[0-9]{1,15}\\.[0-9]{1,15}$"},
+                    "value": {"type": ["string", "boolean", "number"]},
+                    "tabId": {"type": "integer", "minimum": 0}
+                },
+                "required": ["ref", "value", "tabId"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "tabs_close",
+            "description": "Close a tab Claude opened. Tabs the user shared are never closed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"tabId": {"type": "integer", "minimum": 0}},
+                "required": ["tabId"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "upload_file",
+            "description": "Put a file from the user's Mac into a file field (<input type=file>) by its id from read_page (file fields show file_field: true, hidden ones too). `path` is the file's full path; it must be inside a folder the user approved for uploads, at most 200 MB. Paths are not resolved. Symlinks are refused. Start the path with the folder exactly as listed in Agent > Upload Folders. Iron asks the user every time, on every site.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": {"type": "integer", "minimum": 0},
+                    "id": {"type": "string", "pattern": "^[0-9]{1,15}\\.[0-9]{1,15}$"},
+                    "path": {"type": "string", "minLength": 1, "maxLength": crate::upload::MAX_PATH}
+                },
+                "required": ["tab", "id", "path"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -529,6 +602,32 @@ fn call_tool(name: &str, args: Option<&Value>, seen: u64) -> Reply {
         },
         "type" => match parse_type(args) {
             Ok(a) => with_app(|app| act(app, seen, &a)).unwrap_or_else(Reply::err),
+            Err(e) => Reply::err(e),
+        },
+        "computer" => match parse_computer(args) {
+            Ok(Computer::Act(a)) => with_app(|app| act(app, seen, &a)).unwrap_or_else(Reply::err),
+            Ok(Computer::Keys(tab, k)) => with_app(|app| keys(app, seen, tab, &k)).unwrap_or_else(Reply::err),
+            Ok(Computer::Wheel { tab, at, dx, dy }) => with_app(|app| wheel(app, seen, tab, at, dx, dy)).unwrap_or_else(Reply::err),
+            Ok(Computer::Shot(tab)) => with_app(|app| screenshot(app, seen, tab)).unwrap_or_else(Reply::err),
+            Ok(Computer::Wait(secs)) => wait_secs(seen, secs).unwrap_or_else(Reply::err),
+            Err(e) => Reply::err(e),
+        },
+        "navigate" => match parse_navigate(args) {
+            Ok(Navigate::Back(tab)) => with_app(|app| go_history(app, seen, tab, true)).unwrap_or_else(Reply::err),
+            Ok(Navigate::Forward(tab)) => with_app(|app| go_history(app, seen, tab, false)).unwrap_or_else(Reply::err),
+            Ok(Navigate::Open(a)) => with_app(|app| open_url(app, seen, a)).unwrap_or_else(Reply::err),
+            Err(e) => Reply::err(e),
+        },
+        "form_input" => match parse_form(args) {
+            Ok(a) => with_app(|app| act(app, seen, &a)).unwrap_or_else(Reply::err),
+            Err(e) => Reply::err(e),
+        },
+        "tabs_close" => match parse_close(args) {
+            Ok(tab) => with_app(|app| close_tab(app, seen, tab)).unwrap_or_else(Reply::err),
+            Err(e) => Reply::err(e),
+        },
+        "upload_file" => match parse_upload(args) {
+            Ok(a) => with_app(|app| upload_file(app, seen, &a)).unwrap_or_else(Reply::err),
             Err(e) => Reply::err(e),
         },
         _ => Reply::err(UNKNOWN),
@@ -898,6 +997,9 @@ struct RawEl {
     /// Marked by agent.js (Iron filled it, or it was type=password on this page): always secret.
     #[serde(default)]
     s: bool,
+    /// A list's first option texts (form_input picks by text or value). Never for a secret one.
+    #[serde(default)]
+    o: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -952,7 +1054,14 @@ fn element_json(e: &RawEl, nav: u64) -> Value {
     // A secret field never shows its value through its name either.
     let names_by_value = !pw_control("button") && secret && ((e.s && e.r == "button") || (!e.v.is_empty() && e.n.contains(&e.v)));
     let name = if names_by_value { String::new() } else { clean(&e.n, MAX_NAME) };
-    json!({"id": format!("{nav}.{}", e.i), "role": role, "name": name, "value": value, "href": link(&e.h), "disabled": e.x, "checked": e.c, "in_view": e.w})
+    let mut out = json!({"id": format!("{nav}.{}", e.i), "role": role, "name": name, "value": value, "href": link(&e.h), "disabled": e.x, "checked": e.c, "in_view": e.w});
+    if !secret && !e.o.is_empty() {
+        out["options"] = e.o.iter().take(20).map(|o| clean(o, 60)).collect();
+    }
+    if e.t == "file" {
+        out["file_field"] = json!(true);
+    }
+    out
 }
 
 fn pos_json(p: &RawPos) -> Value {
@@ -1249,6 +1358,18 @@ fn hidden_settle(app: &AppHandle, tab: u32, seen: u64) -> Result<(), &'static st
 /// turns it was held.
 #[cfg(feature = "selftest")]
 pub static PAUSE_SETTLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Selftest only: the next Back or Forward goes nowhere (no commit, as after a 204). WebKit serves
+/// Back from its page cache, so a real 204 cannot be made to happen on demand.
+#[cfg(feature = "selftest")]
+pub static SKIP_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn skip_go() -> bool {
+    #[cfg(feature = "selftest")]
+    return SKIP_GO.swap(false, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(feature = "selftest"))]
+    false
+}
 #[cfg(feature = "selftest")]
 pub static SETTLE_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1296,7 +1417,7 @@ pub fn jpeg_ok(b: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn take_picture(app: &AppHandle, b: &Bound, tab: u32, seen: u64) -> Result<Vec<u8>, &'static str> {
+fn take_picture(app: &AppHandle, b: &Bound, tab: u32, seen: u64) -> Result<(Vec<u8>, f64), &'static str> {
     let (tx, rx) = std::sync::mpsc::channel();
     let label = format!("tab-{tab}");
     let (app2, b, gen, conn) = (app.clone(), b.clone(), b.gen, conn_of(seen));
@@ -1319,7 +1440,7 @@ fn take_picture(app: &AppHandle, b: &Bound, tab: u32, seen: u64) -> Result<Vec<u
 }
 
 #[cfg(not(target_os = "macos"))]
-fn take_picture(_: &AppHandle, _: &Bound, _: u32, _: u64) -> Result<Vec<u8>, &'static str> {
+fn take_picture(_: &AppHandle, _: &Bound, _: u32, _: u64) -> Result<(Vec<u8>, f64), &'static str> {
     Err(NO_WINDOWS) // shortcut: 2c adds the Windows screenshot
 }
 
@@ -1327,13 +1448,18 @@ fn screenshot(app: &AppHandle, seen: u64, tab: u32) -> Result<Reply, &'static st
     let r = ready(app, tab, seen)?;
     let (t, host) = (&r.t, &r.host);
     // Secret fields on screen are painted over first; if that cannot be done, there is no picture.
-    let jpeg = take_picture(app, &r.bound, tab, seen).map_err(|e| if e == NO_ANSWER { NO_PICTURE } else { e })?;
+    let (jpeg, cw) = take_picture(app, &r.bound, tab, seen).map_err(|e| if e == NO_ANSWER { NO_PICTURE } else { e })?;
     same_page(app, &r, seen)?;
+    let (w, h) = jpeg_size(&jpeg).ok_or(NO_PICTURE)?;
     if !jpeg_ok(&jpeg) {
         return Err(NO_PICTURE);
     }
+    // computer's coordinates are pixels in this picture.
+    if !act_control("noshot") {
+        note_shot(tab, t.nav, f64::from(w), cw);
+    }
     note("screenshot", &t.url, &format!("{} KB", jpeg.len() / 1024));
-    let mut out = Reply::ok(host, &json!({"tab": t.id, "url": safe_url(&t.url), "title": clean(&t.title, MAX_TITLE), "loading": t.loading})).from(t.store);
+    let mut out = Reply::ok(host, &json!({"tab": t.id, "url": safe_url(&t.url), "title": clean(&t.title, MAX_TITLE), "loading": t.loading, "width": w, "height": h})).from(t.store);
     out.image = Some(base64(&jpeg));
     Ok(out)
 }
@@ -1357,6 +1483,14 @@ fn screenshot(app: &AppHandle, seen: u64, tab: u32) -> Result<Reply, &'static st
 
 /// Longest text for `type`, in characters.
 pub const MAX_TYPE: usize = 2000;
+/// Most key presses in one `computer` key call (the keys times `repeat`).
+pub const MAX_PRESSES: usize = 100;
+/// Longest `computer` wait, in seconds.
+pub const MAX_WAIT: f64 = 10.0;
+/// Largest coordinate Iron takes, in screenshot pixels.
+const MAX_COORD: f64 = 20_000.0;
+/// One scroll wheel tick, in CSS pixels.
+const TICK_PX: i64 = 100;
 /// How far a target may move between the question and the click, in CSS pixels.
 const MOVE_SLACK: f64 = 4.0;
 /// A page with no navigation counts as settled after this long with no change.
@@ -1372,9 +1506,34 @@ const NO_INPUT: &str = "Iron could not send the click or the keys to that tab.";
 pub const MOVED: &str = "The element moved or changed, so Iron did not act.";
 pub const RISK_CHANGED: &str = "The page changed what this action would do, so Iron did not act.";
 pub const STEP_LEFT: &str = "Iron stopped a page change after the action, and the user left it.";
-const STEP_AGAIN: &str = "Iron stopped another page change after the action, so it left it.";
+pub const STEP_AGAIN: &str = "Iron stopped another page change after the action, so it left it.";
 /// The bar's first reason on a site that asks before every action.
 const SITE_ASKS: &str = "This site asks before every action.";
+pub const NO_KEY: &str = "Iron presses only Enter, Tab, Escape, Backspace, Delete, Space, the arrows, Home, End, Page Up and Page Down (with shift; alt or cmd with the arrows, Backspace and Delete), and cmd+a.";
+pub const NO_CTRL_CLICK: &str = "Use right_click in place of ctrl with a click.";
+pub const TOO_MANY_KEYS: &str = "At most 100 key presses in one call.";
+pub const NO_LIST_KEYS: &str = "Use form_input to choose from a list.";
+pub const IN_FRAME: &str = "Iron cannot see inside that frame or box, so it does not type or press keys there.";
+/// plan's answer for cmd or alt with Left or Right outside a text field: keys go back or forward.
+const VIA_BACK: &str = "via back";
+const VIA_FORWARD: &str = "via forward";
+pub const NO_HISTORY_KEYS: &str = "Outside a text field Backspace goes back. Use navigate.";
+pub const NO_DROP: &str = "Iron does not drop into a text field.";
+pub const KEYS_LOST: &str = "The page did not take the last key or click in time.";
+const KEYS_STOPPED: &str = "Iron stops after a key that can send a form, follow a link or go back or forward.";
+pub const NO_SHOT: &str = "Coordinates are pixels in this tab's latest screenshot. Take a screenshot of this page first.";
+pub const OLD_SHOT: &str = "The page changed size since the screenshot. Take a new one.";
+const NOT_SETTABLE: &str = "form_input sets a list, a checkbox, a radio button or a text field.";
+pub const NO_OPTION: &str = "That list has no such option. read_page shows each list's options.";
+const NOT_CHECKABLE: &str = "That element is not a checkbox or a radio button.";
+const RADIO_OFF: &str = "A radio button goes off only when another one is chosen.";
+pub const NO_DRAG: &str = "Iron cannot drag a link, an image or a draggable item yet.";
+pub const NO_BACK: &str = "There is no page to go back to.";
+pub const NO_FORWARD: &str = "There is no page to go forward to.";
+const HISTORY_UNKNOWN: &str = "Iron cannot tell where that goes, so it did not go.";
+/// Why the navigation stop asks: a purchase, send or delete path, or a form sent again.
+// Short: the bar shows about 60 characters.
+const STOP_WHY: &str = "A purchase, send or delete, or a form sent again.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1392,14 +1551,85 @@ struct RawType {
     enter: Option<bool>,
 }
 
-/// A checked `click` (text None) or `type` call. `nav` and `n` are the id's page and element number.
+/// What an action aims at.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Aim {
+    /// An element id from read_page: its page number and element number.
+    Id(u64, u64),
+    /// A point in the tab's latest screenshot, in its pixels (Claude in Chrome's `coordinate`).
+    At(f64, f64),
+    /// The focused element (keys, and `computer` type).
+    Focus,
+}
+
+/// A key Iron presses. Never a printable character: typing goes through `type`, which checks the
+/// field and the text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Delete,
+    Space,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    /// cmd+a
+    SelectAll,
+}
+
+/// One key press and its modifier bits (shift 1, control 2, option 4, command 8; mac/input.rs `flags`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    pub key: Key,
+    pub mods: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button {
+    Left,
+    Right,
+}
+
+/// What Iron will do once the checks pass.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Doing {
+    /// Which button, how many clicks (2 double, 3 triple) and modifier bits.
+    Click { button: Button, count: u8, mods: u8 },
+    /// Type the text, then Enter if `enter`. `replace`: the field's text is selected first (`type`
+    /// and form_input); else it goes in at the cursor (`computer` type).
+    Type { text: String, enter: bool, replace: bool },
+    Key(Press),
+    Hover,
+    /// Press at the aim, release at this point of the screenshot.
+    Drag(f64, f64),
+    /// form_input with a text or a number: a list's option (its value or text) or a field's text.
+    Set(String),
+    /// form_input with true or false: a checkbox or radio button.
+    Check(bool),
+    /// A list's option, once the first look found the list.
+    Choose(String),
+}
+
+/// A checked action: `click`, `type`, form_input or one `computer` action.
 #[derive(Debug, PartialEq)]
 pub struct ActArgs {
     pub tab: u32,
-    pub nav: u64,
-    pub n: u64,
-    pub text: Option<String>,
-    pub enter: bool,
+    pub aim: Aim,
+    pub doing: Doing,
+}
+
+/// Typed text: at most 2,000 characters, with no control characters except new lines and tabs and
+/// no invisible ones (bidi marks could hide what it says).
+fn text_ok(s: &str) -> bool {
+    let bad_char = |c: char| (c.is_control() && c != '\n' && c != '\t') || confirm::invisible(c);
+    s.chars().count() <= MAX_TYPE && !s.chars().any(bad_char)
 }
 
 /// `click` takes `{tab, id}`.
@@ -1407,22 +1637,344 @@ pub fn parse_click(args: &Value) -> Result<ActArgs, &'static str> {
     strict(args)?;
     let raw = serde_json::from_value::<RawClick>(args.clone()).map_err(|_| BAD_ARGS)?;
     let (nav, n) = parse_id(&raw.id).ok_or(BAD_ARGS)?;
-    Ok(ActArgs { tab: raw.tab, nav, n, text: None, enter: false })
+    Ok(ActArgs { tab: raw.tab, aim: Aim::Id(nav, n), doing: Doing::Click { button: Button::Left, count: 1, mods: 0 } })
 }
 
-/// `type` takes `{tab, id, text, enter?}`. The text is at most 2,000 characters, with no control
-/// characters except new lines and tabs and no invisible ones (bidi marks could hide what it says).
-/// Empty text is allowed only with Enter.
+/// `type` takes `{tab, id, text, enter?}`. Empty text is allowed only with Enter.
 pub fn parse_type(args: &Value) -> Result<ActArgs, &'static str> {
     strict(args)?;
     let raw = serde_json::from_value::<RawType>(args.clone()).map_err(|_| BAD_ARGS)?;
     let (nav, n) = parse_id(&raw.id).ok_or(BAD_ARGS)?;
     let enter = raw.enter.unwrap_or(false);
-    let bad_char = |c: char| (c.is_control() && c != '\n' && c != '\t') || confirm::invisible(c);
-    if raw.text.chars().count() > MAX_TYPE || raw.text.chars().any(bad_char) || (raw.text.is_empty() && !enter) {
+    if !text_ok(&raw.text) || (raw.text.is_empty() && !enter) {
         return Err(BAD_ARGS);
     }
-    Ok(ActArgs { tab: raw.tab, nav, n, text: Some(raw.text), enter })
+    Ok(ActArgs { tab: raw.tab, aim: Aim::Id(nav, n), doing: Doing::Type { text: raw.text, enter, replace: true } })
+}
+
+fn key_named(s: &str) -> Option<Key> {
+    Some(match s {
+        "enter" | "return" => Key::Enter,
+        "tab" => Key::Tab,
+        "escape" | "esc" => Key::Escape,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "space" => Key::Space,
+        "up" | "arrowup" => Key::Up,
+        "down" | "arrowdown" => Key::Down,
+        "left" | "arrowleft" => Key::Left,
+        "right" | "arrowright" => Key::Right,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" | "page_up" => Key::PageUp,
+        "pagedown" | "page_down" => Key::PageDown,
+        _ => return None,
+    })
+}
+
+/// A modifier name as Claude in Chrome takes them: ctrl, shift, alt, cmd (or meta, win).
+fn mod_bit(s: &str) -> Option<u8> {
+    Some(match s {
+        "shift" => 1,
+        "ctrl" | "control" => 2,
+        "alt" | "option" => 4,
+        "cmd" | "command" | "meta" | "win" | "windows" => 8,
+        _ => return None,
+    })
+}
+
+/// `modifiers` on a click: names joined by "+", each once. "" is none.
+pub fn parse_mods(s: &str) -> Result<u8, &'static str> {
+    let mut m = 0;
+    for p in s.to_ascii_lowercase().split('+').filter(|p| !p.is_empty()) {
+        let b = mod_bit(p).ok_or(BAD_ARGS)?;
+        if m & b != 0 {
+            return Err(BAD_ARGS);
+        }
+        m |= b;
+    }
+    Ok(m)
+}
+
+/// `computer` key's text: space-separated keys ("Enter", "Tab", "shift+Tab", "cmd+a"), `repeat`
+/// times. A fixed list (fail closed): no printable characters (that is typing, which checks the
+/// field), no control chords, cmd only with a (Select All; never c, v or x: Ali's clipboard) or with
+/// the arrows, Backspace and Delete. At most 100 presses.
+pub fn parse_keys(text: &str, repeat: usize) -> Result<Vec<Press>, &'static str> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() || repeat == 0 {
+        return Err(BAD_ARGS);
+    }
+    if tokens.len().saturating_mul(repeat) > MAX_PRESSES {
+        return Err(TOO_MANY_KEYS);
+    }
+    let mut one = vec![];
+    for t in tokens {
+        let t = t.to_ascii_lowercase();
+        let parts: Vec<&str> = t.split('+').collect();
+        let (name, mods) = parts.split_last().ok_or(NO_KEY)?;
+        let mut m = 0u8;
+        for p in mods {
+            let b = mod_bit(p).ok_or(NO_KEY)?;
+            if m & b != 0 {
+                return Err(NO_KEY);
+            }
+            m |= b;
+        }
+        if *name == "a" && m == 8 {
+            one.push(Press { key: Key::SelectAll, mods: 0 });
+            continue;
+        }
+        let key = key_named(name).ok_or(NO_KEY)?;
+        let edits = matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Backspace | Key::Delete);
+        if m & 2 != 0 || (m & 12 != 0 && !edits) {
+            return Err(NO_KEY);
+        }
+        one.push(Press { key, mods: m });
+    }
+    Ok(one.repeat(repeat))
+}
+
+/// A checked `computer` call.
+#[derive(Debug, PartialEq)]
+pub enum Computer {
+    Act(ActArgs),
+    Keys(u32, Vec<Press>),
+    Wait(f64),
+    Shot(u32),
+    /// Scroll at a point of the screenshot, by pixels.
+    Wheel { tab: u32, at: (f64, f64), dx: i64, dy: i64 },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawComputer {
+    action: String,
+    #[serde(rename = "tabId")]
+    tab_id: u32,
+    coordinate: Option<[f64; 2]>,
+    start_coordinate: Option<[f64; 2]>,
+    text: Option<String>,
+    duration: Option<f64>,
+    scroll_direction: Option<String>,
+    scroll_amount: Option<f64>,
+    repeat: Option<f64>,
+    #[serde(rename = "ref")]
+    r: Option<String>,
+    modifiers: Option<String>,
+}
+
+fn point(c: [f64; 2]) -> Result<(f64, f64), &'static str> {
+    let ok = |v: f64| v.is_finite() && (0.0..=MAX_COORD).contains(&v);
+    if ok(c[0]) && ok(c[1]) {
+        Ok((c[0], c[1]))
+    } else {
+        Err(BAD_ARGS)
+    }
+}
+
+/// A whole number from `lo` to `hi`.
+fn whole(v: f64, lo: f64, hi: f64) -> Result<usize, &'static str> {
+    if v.fract() == 0.0 && (lo..=hi).contains(&v) {
+        Ok(v as usize)
+    } else {
+        Err(BAD_ARGS)
+    }
+}
+
+/// `computer` takes Claude in Chrome's arguments: `action`, `tabId`, and per action only the ones it
+/// uses (any other is an error): a click or hover takes `coordinate` or `ref` (and a left click
+/// `modifiers`), type `text`, key `text` and `repeat`, scroll `coordinate`, `scroll_direction` and
+/// `scroll_amount`, left_click_drag `start_coordinate` and `coordinate`, wait `duration`.
+pub fn parse_computer(args: &Value) -> Result<Computer, &'static str> {
+    strict(args)?;
+    let raw = serde_json::from_value::<RawComputer>(args.clone()).map_err(|_| BAD_ARGS)?;
+    let allowed: &[&str] = match raw.action.as_str() {
+        "left_click" | "double_click" | "triple_click" => &["coordinate", "ref", "modifiers"],
+        "right_click" | "hover" => &["coordinate", "ref"],
+        "type" => &["text"],
+        "key" => &["text", "repeat"],
+        "scroll" => &["coordinate", "scroll_direction", "scroll_amount"],
+        "left_click_drag" => &["start_coordinate", "coordinate"],
+        "wait" => &["duration"],
+        "screenshot" => &[],
+        _ => return Err(BAD_ARGS),
+    };
+    if args.as_object().is_some_and(|m| m.keys().any(|k| k != "action" && k != "tabId" && !allowed.contains(&k.as_str()))) {
+        return Err(BAD_ARGS);
+    }
+    let tab = raw.tab_id;
+    let aim = || -> Result<Aim, &'static str> {
+        match (raw.coordinate, raw.r.as_deref()) {
+            (Some(c), None) => point(c).map(|(x, y)| Aim::At(x, y)),
+            (None, Some(r)) => parse_id(r).map(|(nav, n)| Aim::Id(nav, n)).ok_or(BAD_ARGS),
+            _ => Err(BAD_ARGS),
+        }
+    };
+    let act = |aim: Aim, doing: Doing| Ok(Computer::Act(ActArgs { tab, aim, doing }));
+    let click = |count: u8| -> Result<Computer, &'static str> {
+        let mods = parse_mods(raw.modifiers.as_deref().unwrap_or(""))?;
+        // ctrl+click is a right click on a Mac: WebKit's own menu would open and hold the main thread.
+        if mods & 2 != 0 {
+            return Err(NO_CTRL_CLICK);
+        }
+        act(aim()?, Doing::Click { button: Button::Left, count, mods })
+    };
+    match raw.action.as_str() {
+        "left_click" => click(1),
+        "double_click" => click(2),
+        "triple_click" => click(3),
+        "right_click" => act(aim()?, Doing::Click { button: Button::Right, count: 1, mods: 0 }),
+        "hover" => act(aim()?, Doing::Hover),
+        "type" => match raw.text {
+            Some(t) if !t.is_empty() && text_ok(&t) => act(Aim::Focus, Doing::Type { text: t, enter: false, replace: false }),
+            _ => Err(BAD_ARGS),
+        },
+        "key" => {
+            let repeat = raw.repeat.map_or(Ok(1), |r| whole(r, 1.0, MAX_PRESSES as f64))?;
+            Ok(Computer::Keys(tab, parse_keys(raw.text.as_deref().ok_or(BAD_ARGS)?, repeat)?))
+        }
+        "scroll" => {
+            let at = point(raw.coordinate.ok_or(BAD_ARGS)?)?;
+            let px = whole(raw.scroll_amount.unwrap_or(3.0), 1.0, 10.0)? as i64 * TICK_PX;
+            let (dx, dy) = match raw.scroll_direction.as_deref().ok_or(BAD_ARGS)? {
+                "up" => (0, -px),
+                "down" => (0, px),
+                "left" => (-px, 0),
+                "right" => (px, 0),
+                _ => return Err(BAD_ARGS),
+            };
+            Ok(Computer::Wheel { tab, at, dx, dy })
+        }
+        "left_click_drag" => {
+            let from = point(raw.start_coordinate.ok_or(BAD_ARGS)?)?;
+            let to = point(raw.coordinate.ok_or(BAD_ARGS)?)?;
+            act(Aim::At(from.0, from.1), Doing::Drag(to.0, to.1))
+        }
+        "wait" => match raw.duration {
+            Some(d) if d.is_finite() && (0.0..=MAX_WAIT).contains(&d) => Ok(Computer::Wait(d)),
+            _ => Err(BAD_ARGS),
+        },
+        _ => Ok(Computer::Shot(tab)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawForm {
+    #[serde(rename = "ref")]
+    r: String,
+    value: Value,
+    #[serde(rename = "tabId")]
+    tab_id: u32,
+}
+
+/// form_input takes `{ref, value, tabId}`: true or false for a checkbox or radio button, a text or a
+/// number for a list (an option's value or text) or a text field.
+pub fn parse_form(args: &Value) -> Result<ActArgs, &'static str> {
+    strict(args)?;
+    let raw = serde_json::from_value::<RawForm>(args.clone()).map_err(|_| BAD_ARGS)?;
+    let (nav, n) = parse_id(&raw.r).ok_or(BAD_ARGS)?;
+    let doing = match raw.value {
+        Value::Bool(b) => Doing::Check(b),
+        Value::String(s) if text_ok(&s) => Doing::Set(s),
+        Value::Number(x) => Doing::Set(x.to_string()),
+        _ => return Err(BAD_ARGS),
+    };
+    Ok(ActArgs { tab: raw.tab_id, aim: Aim::Id(nav, n), doing })
+}
+
+/// A checked `upload_file` call: the tab, the element (page, number) and the path, still unchecked
+/// against the folders (upload.rs does that on the file itself).
+#[derive(Debug, PartialEq)]
+pub struct Upload {
+    pub tab: u32,
+    pub nav: u64,
+    pub n: u64,
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUpload {
+    tab: u32,
+    id: String,
+    path: String,
+}
+
+pub fn parse_upload(args: &Value) -> Result<Upload, &'static str> {
+    strict(args)?;
+    let raw = serde_json::from_value::<RawUpload>(args.clone()).map_err(|_| BAD_ARGS)?;
+    let (nav, n) = parse_id(&raw.id).ok_or(BAD_ARGS)?;
+    if raw.path.is_empty() || raw.path.len() > crate::upload::MAX_PATH || raw.path.chars().any(char::is_control) {
+        return Err(BAD_ARGS);
+    }
+    Ok(Upload { tab: raw.tab, nav, n, path: raw.path })
+}
+
+pub const NOT_FILE_INPUT: &str = "That element is not a file field (<input type=file>).";
+pub const FILE_INPUT_OFF: &str = "That file field is turned off (disabled).";
+
+/// upload_file's target: a file field that is not disabled. Pure, so it has tests.
+fn upload_target(p: &Probe) -> Result<(), &'static str> {
+    if p.facts.tag != "input" || p.facts.me.t != "file" {
+        return Err(NOT_FILE_INPUT);
+    }
+    if p.disabled {
+        return Err(FILE_INPUT_OFF);
+    }
+    Ok(())
+}
+
+/// The question: "Upload <name> to <host>?", the name cut so the whole fits the bar (about 60).
+fn upload_question(name: &str, host: &str) -> String {
+    let room = 58usize.saturating_sub("Upload  to ?".len() + host.chars().count()).max(12);
+    format!("Upload {} to {host}?", clean(name, room))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNavigate {
+    url: String,
+    #[serde(rename = "tabId")]
+    tab_id: Option<u32>,
+}
+
+/// A checked `navigate` call.
+#[derive(Debug, PartialEq)]
+pub enum Navigate {
+    Back(u32),
+    Forward(u32),
+    Open(OpenUrl),
+}
+
+/// navigate takes `{url, tabId?}`: "back" or "forward" (tabId needed), or an address (https:// is
+/// added when it has no scheme), opened like open_url (in tabId, else a new tab).
+pub fn parse_navigate(args: &Value) -> Result<Navigate, &'static str> {
+    strict(args)?;
+    let raw = serde_json::from_value::<RawNavigate>(args.clone()).map_err(|_| BAD_ARGS)?;
+    match (raw.url.as_str(), raw.tab_id) {
+        ("back", Some(t)) => Ok(Navigate::Back(t)),
+        ("forward", Some(t)) => Ok(Navigate::Forward(t)),
+        ("back" | "forward", None) => Err(BAD_ARGS),
+        (u, tab) => {
+            let u = if u.contains("://") { u.to_string() } else { format!("https://{u}") };
+            Ok(Navigate::Open(OpenUrl { url: parse_url(&u)?, tab, hidden: false, sign_in: false, wait: true }))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClose {
+    #[serde(rename = "tabId")]
+    tab_id: u32,
+}
+
+/// tabs_close takes `{tabId}`.
+pub fn parse_close(args: &Value) -> Result<u32, &'static str> {
+    strict(args)?;
+    serde_json::from_value::<RawClose>(args.clone()).map(|a| a.tab_id).map_err(|_| BAD_ARGS)
 }
 
 /// What agent.js "facts" answers about a target.
@@ -1440,10 +1992,42 @@ struct Probe {
     cy: f64,
     vw: f64,
     vh: f64,
+    /// The target's id on this page (agent.js gives a point or the focus one, so the last look can
+    /// insist on the same element).
+    id: u64,
     /// A text field (`type` needs one).
     text: bool,
     /// The cursor went into the field (`type`, right before the keys).
     focused: Option<bool>,
+    /// A checkbox or radio button's state (aria-checked too).
+    checked: Option<bool>,
+    /// A press on it would start a system drag (a link, an image, a draggable box).
+    draggable: bool,
+    /// form_input on a list: no option has that value or text, else the one it picked.
+    nooption: bool,
+    option: Option<u64>,
+    /// The page is another width than when the screenshot was taken.
+    shot: bool,
+    /// A click at the point would land on a list inside a same-origin frame.
+    inlist: bool,
+    /// The element is disabled (upload_file).
+    disabled: bool,
+    /// A file field: what it accepts (page text, for the bar), and its facts as agent.js wrote them
+    /// (the set compares them again in the same evaluation).
+    accept: String,
+    ufp: String,
+    /// A file field's own name and name attribute (the field that gets the file, for the bar).
+    uname: String,
+    unm: String,
+    /// The page's key presses and mouse releases so far (agent.js counts keydown and mouseup in
+    /// Iron's world), to wait for each key and each click of a double click.
+    keys: u64,
+    ups: u64,
+    /// A drag: the drop point is off the page, else where it is (CSS) and what is there.
+    drop_off: bool,
+    tx: f64,
+    ty: f64,
+    drop: Option<crate::risk::Facts>,
     facts: crate::risk::Facts,
     /// The gap above the page in the view (mac/input.rs `gap`), measured with this answer.
     #[serde(skip)]
@@ -1470,13 +2054,15 @@ fn with_gap(view: &objc2_web_kit::WKWebView, text: &str) -> String {
 }
 
 /// What a confirm is bound to besides the box: every fact about the target the risk rules read
-/// (the page-wide facts are checked again with `assess` right before the events go).
+/// (the page-wide facts are checked again with `assess` right before the events go), and a drag's
+/// drop target.
 fn fingerprint(p: &Probe) -> String {
     let f = &p.facts;
     let me = (&f.me.t, &f.me.a, &f.me.nm, &f.me.d, &f.me.im, &f.me.l);
     let what = (&f.tag, me, &f.role, &f.name, &f.icons, &f.value, &f.tokens);
     let goes = (&f.href, f.editable, f.field, f.submit, f.in_form, &f.action, &f.method, &f.override_method, &f.submitter);
-    format!("{what:?}{goes:?}")
+    let drop = p.drop.as_ref().map(|d| (&d.tag, &d.role, &d.name, &d.icons, &d.value, &d.tokens, &d.href, &d.action));
+    format!("{what:?}{goes:?}{drop:?}")
 }
 
 /// Did the box move or change size by more than 4 px?
@@ -1488,31 +2074,1036 @@ fn box_of(p: &Probe) -> [f64; 4] {
     [p.x, p.y, p.w, p.h]
 }
 
+/// Every reason the action asks for: each of its kinds on the target, and a drag's drop target as a click.
+fn reasons(p: &Probe, page: &Url, acts: &[crate::risk::Act]) -> Vec<crate::risk::Reason> {
+    let mut out = crate::risk::assess_all(&p.facts, page, acts);
+    for r in p.drop.iter().flat_map(|d| crate::risk::assess(d, page, crate::risk::Act::Click)) {
+        if !out.iter().any(|x| x.why == r.why) {
+            out.push(r);
+        }
+    }
+    out
+}
+
 /// The risk decision an action was allowed on, to check again with the last look's facts.
 #[derive(Clone)]
 struct Recheck {
     page: Url,
-    act: crate::risk::Act,
+    acts: Vec<crate::risk::Act>,
     /// The reasons Ali saw (or none, if nothing asked).
     approved: Vec<String>,
 }
 
 impl Recheck {
     /// No reason now that was not there before. Enter after Continue is checked as Enter.
-    fn allows(&self, f: &crate::risk::Facts) -> bool {
-        crate::risk::assess(f, &self.page, self.act).iter().all(|r| self.approved.contains(&r.why))
+    fn allows(&self, p: &Probe) -> bool {
+        reasons(p, &self.page, &self.acts).iter().all(|r| self.approved.contains(&r.why))
     }
 }
 
-/// What Iron will do once the checks pass.
-#[derive(Clone, Debug)]
-enum Do {
-    Click,
-    /// Type the text (it replaces the field's text), then Enter if true.
-    Type(String, bool),
-    /// Enter again, after Ali's Continue.
-    Enter,
+/// form_input once the first look has seen the target: a list's option or a field's text, or a
+/// checkbox click (None: it is already as asked). Every other action stays as it is.
+fn resolve(doing: &Doing, p: &Probe) -> Result<Option<Doing>, &'static str> {
+    Ok(Some(match doing {
+        Doing::Set(v) if p.facts.tag == "select" => {
+            if p.nooption {
+                return Err(NO_OPTION);
+            }
+            Doing::Choose(v.clone())
+        }
+        Doing::Set(v) if p.text => Doing::Type { text: v.clone(), enter: false, replace: true },
+        Doing::Set(_) => return Err(NOT_SETTABLE),
+        Doing::Check(on) => match p.checked {
+            None => return Err(NOT_CHECKABLE),
+            Some(c) if c == *on => return Ok(None),
+            Some(_) if !on && p.facts.me.t == "radio" => return Err(RADIO_OFF),
+            Some(_) => Doing::Click { button: Button::Left, count: 1, mods: 0 },
+        },
+        d => d.clone(),
+    }))
 }
+
+/// The kinds of action the risk rules check for `doing` on the probed target, or why Iron refuses.
+/// Pure. A key press is what it does: Enter or Space on a button or link is a click, Enter in a text
+/// field submits like Enter after typing, Space in one types a space, an arrow on a radio button
+/// picks another. Password, card and code fields take no keys but Tab and Escape (the type rule),
+/// lists take none that open or change them (form_input does), and a frame Iron cannot see into takes
+/// no typing and asks before Enter.
+fn plan(doing: &Doing, p: &Probe) -> Result<Vec<crate::risk::Act>, &'static str> {
+    use crate::risk::Act;
+    let f = &p.facts;
+    let frame = matches!(f.tag.as_str(), "iframe" | "frame") || f.opaque;
+    let canvas = f.tag == "canvas";
+    let refused = crate::risk::refuse_typing(&f.me);
+    let list = f.tag == "select";
+    Ok(match doing {
+        // A native click on a list (also one inside a same-origin frame) opens its menu, which waits
+        // for the real mouse: form_input chooses.
+        Doing::Click { button: Button::Left, .. } | Doing::Drag(..) if list || (p.inlist && !act_control("noinlist")) => return Err(NO_LIST_KEYS),
+        // A drag can carry a secret's text out, or text into a field past the type rules.
+        Doing::Drag(..) if refused => return Err(NO_TYPING),
+        Doing::Drag(..) if p.drop.as_ref().is_some_and(|d| d.editable || (d.field && d.tag != "select")) => return Err(NO_DROP),
+        Doing::Click { .. } | Doing::Drag(..) => vec![Act::Click],
+        Doing::Hover => vec![],
+        Doing::Choose(_) => vec![Act::Choose],
+        Doing::Type { enter, .. } => {
+            if frame {
+                return Err(IN_FRAME);
+            }
+            if !p.text {
+                return Err(NOT_FIELD);
+            }
+            if refused {
+                return Err(NO_TYPING);
+            }
+            vec![Act::Type { enter: *enter }]
+        }
+        Doing::Key(k) => {
+            if refused && !matches!(k.key, Key::Tab | Key::Escape) {
+                return Err(NO_TYPING);
+            }
+            // Outside a text field Backspace goes back; cmd or alt with Left or Right goes back or
+            // forward, which Iron does as navigate does, with its checks.
+            if !p.text && k.key == Key::Backspace {
+                return Err(NO_HISTORY_KEYS);
+            }
+            let history = !p.text && k.mods & 12 != 0 && matches!(k.key, Key::Left | Key::Right);
+            let arrows = matches!(k.key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+            match k.key {
+                // Any other key can change a list (Home, End, Page Down in a list box): form_input does.
+                Key::Tab | Key::Escape if list => vec![],
+                _ if list => return Err(NO_LIST_KEYS),
+                Key::Tab | Key::Escape => vec![],
+                Key::Backspace | Key::Delete | Key::Space | Key::SelectAll if frame => return Err(IN_FRAME),
+                // A list Iron cannot see inside a frame would open its menu. On a frame or a drawing
+                // Iron cannot tell if cmd+Left goes back or stays in the page: it is not sent.
+                _ if frame && arrows => return Err(IN_FRAME),
+                _ if canvas && history => return Err(IN_FRAME),
+                _ if history => return Err(if k.key == Key::Left { VIA_BACK } else { VIA_FORWARD }),
+                Key::Enter if p.text => vec![Act::Type { enter: true }],
+                Key::Enter if frame || canvas || (f.field && f.in_form) => vec![Act::Click, Act::Type { enter: true }],
+                Key::Enter => vec![Act::Click],
+                Key::Space if p.text => vec![Act::Type { enter: false }],
+                Key::Space => vec![Act::Click],
+                // On a mail or file site Delete removes the selected row.
+                Key::Delete if !p.text && !act_control("nodelkey") => vec![Act::Erase],
+                // A drawing Iron cannot read: every key asks.
+                _ if canvas => vec![Act::Click],
+                Key::Up | Key::Down | Key::Left | Key::Right if f.me.t == "radio" => vec![Act::Click],
+                _ => vec![],
+            }
+        }
+        Doing::Set(_) | Doing::Check(_) => return Err(BAD_ARGS),
+    })
+}
+
+/// Does this action start the 2 s navigation stop when nothing asked? Whatever can follow a link or
+/// submit a form.
+fn arms(doing: &Doing) -> bool {
+    match doing {
+        Doing::Click { .. } | Doing::Choose(_) | Doing::Drag(..) => true,
+        Doing::Type { enter, .. } => *enter,
+        Doing::Key(k) => matches!(k.key, Key::Enter | Key::Space),
+        Doing::Hover | Doing::Set(_) | Doing::Check(_) => false,
+    }
+}
+
+/// The confirm bar's action and the log's word.
+fn action_of(doing: &Doing) -> (Action, &'static str) {
+    match doing {
+        Doing::Click { button: Button::Right, .. } => (Action::Click, "right click"),
+        Doing::Click { count: 2, .. } => (Action::Click, "double click"),
+        Doing::Click { count: 3, .. } => (Action::Click, "triple click"),
+        Doing::Click { .. } | Doing::Check(_) => (Action::Click, "click"),
+        Doing::Type { .. } | Doing::Set(_) => (Action::Type, "type"),
+        Doing::Key(_) => (Action::Key, "key"),
+        Doing::Hover => (Action::Hover, "hover"),
+        Doing::Drag(..) => (Action::Drag, "drag"),
+        Doing::Choose(_) => (Action::Choose, "choose"),
+    }
+}
+
+/// Does the action send pointer events (so it needs the click point and nothing on top)?
+fn pointer(doing: &Doing) -> bool {
+    matches!(doing, Doing::Click { button: Button::Left, .. } | Doing::Hover | Doing::Drag(..))
+}
+
+/// How the last look gets the target ready: "focus" puts the cursor in and selects the text (it is
+/// replaced), "refocus" puts the focus back (Enter after Continue), "keep" checks the focus is there.
+fn prep_of(doing: &Doing, aim: &Aim) -> &'static str {
+    match (doing, aim) {
+        (Doing::Type { replace: true, .. }, _) => "focus",
+        (Doing::Type { .. }, _) | (Doing::Key(_), Aim::Focus) => "keep",
+        (Doing::Key(_), _) => "refocus",
+        _ => "",
+    }
+}
+
+/// Selftest negative control (IRON_ACT_CONTROL): "keyrisk" lets keys skip the risk rules, "noback"
+/// makes navigate back and forward do nothing, "nochoose" makes form_input on a list do nothing,
+/// "noshot" makes a screenshot not count for coordinates, "nodelkey" lets the Delete key go
+/// unasked, "nodest" skips the Back or Forward destination's grant, "noresubmit" lets a form
+/// resubmission through the navigation stop, "keepopened" keeps a tab Claude opened after Ali used
+/// it, "anyquery" lets Continue's pass ignore the query, "keepdest" keeps Back's destination allowed
+/// with no commit, "noinlist" ignores a list in a frame, "oldopaque" and "shallowdrag" bring back
+/// round 1's agent.js checks. Always false in a normal build.
+pub fn act_control(what: &str) -> bool {
+    cfg!(feature = "selftest") && std::env::var("IRON_ACT_CONTROL").is_ok_and(|v| v == what)
+}
+
+/// The latest screenshot of each tab (at most 64): its page (commit count), the picture's width in
+/// pixels and the page's CSS width then. Coordinates Claude sends are pixels in that picture.
+static SHOTS: Mutex<VecDeque<(u32, u32, f64, f64)>> = Mutex::new(VecDeque::new());
+
+fn shots() -> MutexGuard<'static, VecDeque<(u32, u32, f64, f64)>> {
+    SHOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn note_shot(tab: u32, nav: u32, iw: f64, cw: f64) {
+    let mut s = shots();
+    s.retain(|x| x.0 != tab);
+    if s.len() >= 64 {
+        s.pop_front();
+    }
+    s.push_back((tab, nav, iw, cw));
+}
+
+/// (picture width, page CSS width) of tab `tab`'s screenshot on page `nav`, or NO_SHOT.
+fn shot_of(tab: u32, nav: u32) -> Result<(f64, f64), &'static str> {
+    shots().iter().find(|x| x.0 == tab && x.1 == nav).map(|x| (x.2, x.3)).ok_or(NO_SHOT)
+}
+
+/// A JPEG's size in pixels (its start-of-frame marker). None if there is no such marker.
+pub fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    if !b.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    while i + 9 <= b.len() {
+        if b[i] != 0xFF {
+            return None;
+        }
+        let m = b[i + 1];
+        let len = usize::from(u16::from_be_bytes([b[i + 2], b[i + 3]]));
+        if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+            let h = u32::from(u16::from_be_bytes([b[i + 5], b[i + 6]]));
+            let w = u32::from(u16::from_be_bytes([b[i + 7], b[i + 8]]));
+            return Some((w, h));
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// The first facts answer, or the refusal Claude gets (gone, not on screen, covered, a stale picture).
+fn first_probe(answer: &str) -> Result<Probe, Reply> {
+    let p = parse_probed(answer).ok_or_else(|| Reply::err(BAD_ANSWER))?;
+    if p.shot {
+        return Err(Reply::err(OLD_SHOT));
+    }
+    if p.gone {
+        return Err(Reply::err(GONE_ELEMENT));
+    }
+    if p.hidden {
+        return Err(Reply::err(NOT_VISIBLE));
+    }
+    if let Some(name) = &p.covered {
+        let name = clean(name, confirm::MAX_TEXT);
+        let text = if name.is_empty() { "That element is covered by another element.".to_string() } else { format!("That element is covered by \"{name}\".") };
+        return Err(Reply { text, error: true, image: None, gens: Vec::new() });
+    }
+    Ok(p)
+}
+
+/// The agent.js arguments that name the target (and a drag's drop point) for a facts look.
+fn aim_args(aim: &Aim, doing: &Doing, shot: Option<(f64, f64)>) -> Value {
+    let (iw, cw) = shot.unwrap_or((0.0, 0.0));
+    let mut a = match aim {
+        Aim::Id(_, n) => json!({"id": n}),
+        Aim::At(x, y) => json!({"at": [x, y], "iw": iw, "cw": cw}),
+        Aim::Focus => json!({"focus": true}),
+    };
+    match doing {
+        Doing::Set(o) | Doing::Choose(o) => a["option"] = json!(o),
+        Doing::Drag(x, y) => {
+            a["to"] = json!([x, y]);
+            a["iw"] = json!(iw);
+            a["cw"] = json!(cw);
+        }
+        _ => {}
+    }
+    // Selftest controls that bring back the old agent.js checks.
+    for c in ["oldopaque", "shallowdrag"] {
+        if act_control(c) {
+            a[c] = json!(true);
+        }
+    }
+    a
+}
+
+/// An action looked at, decided and (if it asked) approved, ready to go.
+#[cfg(target_os = "macos")]
+struct Looked {
+    r: Ready,
+    nav: u64,
+    p: Probe,
+    doing: Doing,
+    check: Recheck,
+    bind: Binding,
+    asked: bool,
+    shot: Option<(f64, f64)>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn act(_: &AppHandle, _: u64, _: &ActArgs) -> Result<Reply, &'static str> {
+    Err(NO_WINDOWS) // shortcut: 2c adds Windows input
+}
+#[cfg(not(target_os = "macos"))]
+fn keys(_: &AppHandle, _: u64, _: u32, _: &[Press]) -> Result<Reply, &'static str> {
+    Err(NO_WINDOWS)
+}
+#[cfg(not(target_os = "macos"))]
+fn go_history(_: &AppHandle, _: u64, _: u32, _: bool) -> Result<Reply, &'static str> {
+    Err(NO_WINDOWS)
+}
+
+/// The first look, the risk rules and the question (steps 1 to 3 above). Ok(Err(reply)): a refusal
+/// about the target, or form_input with nothing to change (the tab's state).
+#[cfg(target_os = "macos")]
+fn look(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Result<Looked, Reply>, &'static str> {
+    use crate::risk;
+    let r = ready(app, a.tab, seen)?;
+    let page = Url::parse(&r.t.url).map_err(|_| NO_LOAD)?;
+    let shot = match (&a.aim, &a.doing) {
+        (Aim::At(..), _) | (_, Doing::Drag(..)) => Some(shot_of(a.tab, r.t.nav)?),
+        _ => None,
+    };
+    let want = match a.aim {
+        Aim::Id(nav, _) => Some(nav),
+        _ => None,
+    };
+    let mut args = aim_args(&a.aim, &a.doing, shot);
+    args["scroll"] = json!(matches!(a.aim, Aim::Id(..)));
+    args["pay"] = json!(risk::pay_list());
+    let (nav, answer) = run_job(app, &r.bound, a.tab, "facts", args, want, seen, |view, nav, text| Ok((nav, with_gap(view, &text))))?;
+    let p = match first_probe(&answer) {
+        Ok(p) => p,
+        Err(reply) => return Ok(Err(reply.from(r.bound.gen))),
+    };
+    let (_, what) = action_of(&a.doing);
+    let Some(doing) = resolve(&a.doing, &p)? else {
+        // form_input: already as asked. The tab's state, nothing sent.
+        let st = RawState { focus: None, ..Default::default() };
+        return Ok(Err(Reply::ok(&r.host, &act_json(&r.t, nav, &st, "none")).from(r.t.store)));
+    };
+    let (action, what) = (action_of(&doing).0, if matches!(a.doing, Doing::Set(_) | Doing::Check(_)) { what } else { action_of(&doing).1 });
+    if matches!(doing, Doing::Drag(..)) {
+        if p.draggable {
+            return Err(NO_DRAG);
+        }
+        if p.drop_off {
+            return Err(NOT_VISIBLE);
+        }
+    }
+    let acts = plan(&doing, &p).inspect_err(|e| {
+        if *e == NO_TYPING {
+            note(&format!("{what} refused"), &r.t.url, "a password, card number, security code or file field");
+        }
+    })?;
+    let acts = if act_control("keyrisk") && matches!(doing, Doing::Key(_)) { vec![] } else { acts };
+    let mut why = reasons(&p, &page, &acts);
+    if let Doing::Type { text, .. } = &doing {
+        why.extend(risk::typed(text));
+    }
+    let site_asks = r.verdict == Verdict::Ask;
+    let ask = site_asks || !why.is_empty();
+    let element = format!("{nav}.{}", p.id);
+    let bind = Binding { tab: a.tab, origin: r.bound.origin.clone(), nav, element, action, fingerprint: fingerprint(&p), gen: r.bound.gen };
+    let all: Vec<&str> = site_asks.then_some(SITE_ASKS).into_iter().chain(why.iter().map(|r| r.why.as_str())).collect();
+    note(&format!("{what} checked"), &r.t.url, &if ask { format!("asks: {}", all.join("; ")) } else { "no question".into() });
+    if ask {
+        let reason = if site_asks && why.is_empty() { SITE_ASKS.to_string() } else { risk::summary(&why) };
+        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page.clone(), reason, label: p.facts.name.clone(), risky: true };
+        let pass = confirm::ask(app, req, seen).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
+        same_page(app, &r, seen)?;
+        pass.spend(app, &bind).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
+    }
+    let check = Recheck { page: page.clone(), acts, approved: why.iter().map(|r| r.why.clone()).collect() };
+    Ok(Ok(Looked { r, nav, p, doing, check, bind, asked: ask, shot }))
+}
+
+/// Send what `look` approved (step 4). A double or triple click is that many single clicks, each
+/// checked again right before it goes.
+#[cfg(target_os = "macos")]
+fn send(app: &AppHandle, seen: u64, a: &ActArgs, l: &Looked) -> Result<(), &'static str> {
+    let (_, what) = action_of(&l.doing);
+    let arm = !l.asked && arms(&l.doing);
+    dispatch(app, &l.r, a.tab, l.nav, &a.aim, &l.doing, &l.p, &l.check, arm, None, l.shot, seen).inspect_err(|why| note(&format!("{what} cancelled"), &l.r.t.url, why))?;
+    let detail = match &l.doing {
+        Doing::Type { text, enter, .. } => format!("{} characters{}", text.chars().count(), if *enter { ", then Enter" } else { "" }),
+        Doing::Key(k) => format!("{:?}", k.key),
+        _ => "done".into(),
+    };
+    note(what, &l.r.t.url, &detail);
+    Ok(())
+}
+
+/// Every action but keys: look, send, settle (steps 1 to 6).
+#[cfg(target_os = "macos")]
+fn act(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Reply, &'static str> {
+    let l = match look(app, seen, a)? {
+        Ok(l) => l,
+        Err(reply) => return Ok(reply),
+    };
+    send(app, seen, a, &l)?;
+    after(app, seen, a, &l)
+}
+
+/// After the action: settle, and a stopped page change asks Ali (step 5 and 6).
+#[cfg(target_os = "macos")]
+fn after(app: &AppHandle, seen: u64, a: &ActArgs, l: &Looked) -> Result<Reply, &'static str> {
+    match settle_act(app, &l.r, a.tab, l.nav, seen)? {
+        Settled::Stopped(url) => {
+            let again = match &l.doing {
+                Doing::Type { enter: true, .. } => Doing::Key(Press { key: Key::Enter, mods: 0 }),
+                d => d.clone(),
+            };
+            continue_step(app, seen, &l.r, (l.nav, &a.aim), &again, &l.p, &l.check, &l.bind, &url, l.shot)
+        }
+        done => finish(app, &l.r, l.nav, done, seen),
+    }
+}
+
+/// `computer` key: each press goes to the focused element, and each is looked at, decided (and
+/// asked about) on its own, since a Tab moves the focus. A press that makes a new page ends the run.
+#[cfg(target_os = "macos")]
+fn keys(app: &AppHandle, seen: u64, tab: u32, presses: &[Press]) -> Result<Reply, &'static str> {
+    let mut last: Option<(ActArgs, Looked)> = None;
+    // agent.js's keydown count before the first key, and the keys sent since (Select All is a
+    // command, no keydown).
+    let (mut base, mut sent) = (0, 0);
+    let mut cut = false;
+    for (i, k) in presses.iter().enumerate() {
+        // The next look must see the focus after the last key: WebKit queues key events, so a look
+        // could run before an earlier key landed (a Tab into a form that posts, then Enter).
+        if let Some((_, l)) = &last {
+            if let Err(e) = landed(app, &l.r, tab, l.nav, "n", base + sent, seen) {
+                return Ok(Reply::err(&format!("{e} ({i} of {} keys were pressed.)", presses.len())));
+            }
+        }
+        let a = ActArgs { tab, aim: Aim::Focus, doing: Doing::Key(*k) };
+        let step = look(app, seen, &a).and_then(|l| match l {
+            Ok(l) => send(app, seen, &a, &l).map(|()| Ok(l)),
+            Err(reply) => Ok(Err(reply)),
+        });
+        let l = match step {
+            Ok(Ok(l)) => l,
+            // Some keys went already: say how many.
+            Ok(Err(reply)) if i > 0 => return Ok(Reply { text: format!("{} ({i} of {} keys were pressed.)", reply.text, presses.len()), ..reply }),
+            Ok(Err(reply)) => return Ok(reply),
+            Err(e) if e == VIA_BACK || e == VIA_FORWARD => {
+                let out = go_history(app, seen, tab, e == VIA_BACK)?;
+                return Ok(if i + 1 < presses.len() { Reply { text: format!("{}\n{KEYS_STOPPED}", out.text), ..out } } else { out });
+            }
+            Err(e) if i > 0 => return Ok(Reply::err(&format!("{e} ({i} of {} keys were pressed.)", presses.len()))),
+            Err(e) => return Err(e),
+        };
+        if i == 0 {
+            base = l.p.keys;
+        }
+        if k.key != Key::SelectAll {
+            sent += 1;
+        }
+        let navigated = group(app, seen).iter().any(|t| t.id == tab && u64::from(t.nav) != u64::from(l.r.t.nav));
+        // A key that can send a form or follow a link ends the run: the keys after it would land on
+        // a page about to change.
+        let submits = l.check.acts.iter().any(|x| matches!(x, crate::risk::Act::Click | crate::risk::Act::Choose | crate::risk::Act::Type { enter: true }));
+        cut = submits && i + 1 < presses.len();
+        last = Some((a, l));
+        if navigated || cut || tabs::has_stopped(app, tab) {
+            break;
+        }
+    }
+    let (a, l) = last.ok_or(BAD_ARGS)?;
+    let mut out = after(app, seen, &a, &l)?;
+    if cut {
+        out.text = format!("{}\n{KEYS_STOPPED}", out.text);
+    }
+    Ok(out)
+}
+
+/// Wait (at most 2 s) until the page has seen `want` keydowns (`what` "n") or mouseups ("m"):
+/// agent.js counts them in Iron's world. A page that stops them before Iron's listener, or never
+/// takes them, fails closed.
+#[cfg(target_os = "macos")]
+fn landed(app: &AppHandle, r: &Ready, tab: u32, nav: u64, what: &str, want: u64, seen: u64) -> Result<(), &'static str> {
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (_, answer) = run_script(app, &r.bound, tab, "keycount", json!({}), Some(nav), seen)?;
+        let n = serde_json::from_str::<Value>(&answer).ok().and_then(|v| v[what].as_u64()).ok_or(BAD_ANSWER)?;
+        if n >= want {
+            return Ok(());
+        }
+        if Instant::now() > end {
+            return Err(KEYS_LOST);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// navigate back or forward in tab `tab`, as Ali's Back button would (the page's own history).
+/// Before WebKit contacts anything, the item's address is read and checked as navigate checks an
+/// address: a blocked site is refused, a new site or one set to ask asks, and so does a purchase,
+/// send or delete address. Then the 2 s navigation stop runs, which also stops a form sent again;
+/// Continue lets that one address through.
+#[cfg(target_os = "macos")]
+fn go_history(app: &AppHandle, seen: u64, tab: u32, back: bool) -> Result<Reply, &'static str> {
+    let r = ready(app, tab, seen)?;
+    let what = if back { "back" } else { "forward" };
+    // SAFETY: main thread (the completion of an evaluateJavaScript call), a live view.
+    let (nav, item) = run_job(app, &r.bound, tab, "state", json!({"els": false}), None, seen, move |view, nav, _| Ok((nav, unsafe { history_item(view, back) }.unwrap_or_default())))?;
+    if item.is_empty() {
+        return Err(if back { NO_BACK } else { NO_FORWARD });
+    }
+    // An item Iron cannot read as a web address is not gone to.
+    let dest = Url::parse(&item).map_err(|_| HISTORY_UNKNOWN)?;
+    tabs::check_target(app, &dest).map_err(|_| HISTORY_UNKNOWN)?;
+    let origin = grants::origin_key(&dest).ok_or(HISTORY_UNKNOWN)?;
+    let shown = safe_url(&item);
+    let skip = act_control("nodest");
+    let verdict = if skip { Verdict::Act } else { grants::verdict(app, &dest, false) };
+    // Every `verdict` caller checks the Stop count after it.
+    if agent::stopped(seen) {
+        return Err(confirm::STOPPED);
+    }
+    let by_switch = !skip && grants::auto_grants(grants::anysite(), verdict, &dest, false) && confirm::switch_grant(&origin, seen, r.bound.gen);
+    let verdict = if by_switch {
+        note(ANY_SITE, &shown, ANY_SITE_WHY);
+        Verdict::Act
+    } else {
+        verdict
+    };
+    let bind = Binding { tab, origin: origin.clone(), nav, element: format!("{nav}.{what}"), action: Action::Open, fingerprint: what.into(), gen: r.bound.gen };
+    let ask = match verdict {
+        Verdict::Refuse => {
+            note(&format!("{what} refused"), &shown, "The site is blocked.");
+            return Err(SITE_REFUSED);
+        }
+        Verdict::NewSite => Some((Kind::Site, "Claude wants to open this page.")),
+        Verdict::Ask => Some((Kind::Once, SITE_ASKS)),
+        Verdict::Act if !skip && crate::risk::risky_path(&dest) => Some((Kind::Once, "It looks like a purchase, a send or a delete.")),
+        Verdict::Act => None,
+    };
+    let (mut once, mut pass) = (false, None);
+    if let Some((kind, reason)) = ask {
+        let req = Request { bind: bind.clone(), kind, url: dest.clone(), reason: reason.into(), label: what.into(), risky: kind != Kind::Site };
+        let p = confirm::ask(app, req, seen).inspect_err(|why| note(&format!("{what} not allowed"), &shown, why))?;
+        same_page(app, &r, seen)?;
+        once = approval_is_once(verdict, p.spend_lasting(app, &bind)?);
+        // Ali saw this address: the navigation stop lets it through once.
+        pass = Some(item.clone());
+    }
+    // The switch went off (or Stop came) since its grant: that grant is gone, so nothing goes.
+    if by_switch && !grants::in_session(&origin) {
+        note(&format!("{what} not allowed"), &shown, "Let Claude Visit Any Site was turned off.");
+        return Err(NOT_ALLOWED);
+    }
+    // The tab may commit the item's site now; put back as it was if nothing went.
+    let before = if skip { None } else { Some(tabs::set_allowed(app, tab, seen, Some(origin), once).ok_or(NOT_SHARED)?) };
+    let gone = match go_item(app, &r, seen, tab, back, &item, pass) {
+        // The navigation stop cancelled it: ask, as after a click, then go with that address let through.
+        Ok(Settled::Stopped(url)) => {
+            note("stopped a step", &safe_url(&url), STOP_WHY);
+            let ask = || -> Result<Settled, &'static str> {
+                let stop = Url::parse(&url).map_err(|_| STEP_LEFT)?;
+                let bind = Binding { origin: grants::origin_key(&stop).ok_or(STEP_LEFT)?, ..bind.clone() };
+                let req = Request { bind: bind.clone(), kind: Kind::Stop, url: stop, reason: STOP_WHY.into(), label: what.into(), risky: false };
+                let p = confirm::ask(app, req, seen).map_err(|why| if why == confirm::DENIED { STEP_LEFT } else { why })?;
+                same_page(app, &r, seen)?;
+                p.spend(app, &bind)?;
+                match go_item(app, &r, seen, tab, back, &item, Some(url.clone()))? {
+                    Settled::Stopped(_) => Err(STEP_AGAIN),
+                    done => Ok(done),
+                }
+            };
+            ask()
+        }
+        other => other,
+    };
+    match gone {
+        Ok(done) => {
+            // The origin stays allowed only if the tab committed the item itself. No commit (a 204,
+            // a cancelled load) or a commit elsewhere puts the old one back.
+            let exact = |u: &str| Url::parse(u).ok().map(|mut u| (u.set_fragment(None), u).1);
+            let landed = matches!(done, Settled::Navigated) && pick(&group(app, seen), tab).is_ok_and(|t| exact(&t.url).is_some() && exact(&t.url) == exact(&item));
+            if let Some((allowed, once)) = before.filter(|_| !landed && !act_control("keepdest")) {
+                tabs::set_allowed(app, tab, seen, allowed, once);
+            }
+            note(what, &shown, "done");
+            finish(app, &r, nav, done, seen)
+        }
+        Err(e) => {
+            if let Some((allowed, once)) = before {
+                tabs::set_allowed(app, tab, seen, allowed, once);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The back or forward item's address. None: there is none.
+///
+/// # Safety
+/// Main thread, a live view.
+#[cfg(target_os = "macos")]
+unsafe fn history_item(view: &objc2_web_kit::WKWebView, back: bool) -> Option<String> {
+    let list = view.backForwardList();
+    let item = if back { list.backItem() } else { list.forwardItem() }?;
+    item.URL().absoluteString().map(|u| u.to_string())
+}
+
+/// go_history's step: the item must still be `item`, then the navigation stop (with `pass`) and
+/// WebKit's own Back or Forward, then the settle (Stopped: the navigation stop cancelled it).
+#[cfg(target_os = "macos")]
+fn go_item(app: &AppHandle, r: &Ready, seen: u64, tab: u32, back: bool, item: &str, pass: Option<String>) -> Result<Settled, &'static str> {
+    let (app2, gen, want) = (app.clone(), r.bound.gen, item.to_string());
+    let off = act_control("noback") || skip_go();
+    let (nav, out) = run_job(app, &r.bound, tab, "state", json!({"els": false}), None, seen, move |view, nav, _| {
+        // SAFETY: main thread (the completion of an evaluateJavaScript call), a live view.
+        match unsafe { history_item(view, back) } {
+            None => return Ok((nav, "none".to_string())),
+            Some(u) if u != want => return Ok((nav, "moved".to_string())),
+            Some(_) => {}
+        }
+        let sent = agent::send_if_live(seen, gen, || {
+            if !tabs::may_act(&app2, tab, seen) {
+                return "unshared";
+            }
+            tabs::arm_guard(&app2, tab, pass);
+            if !off {
+                // SAFETY: as above; the navigation object WebKit returns is not needed.
+                unsafe {
+                    let _ = if back { view.goBack() } else { view.goForward() };
+                }
+            }
+            "done"
+        });
+        Ok((nav, sent.unwrap_or(if agent::stopped(seen) { "stopped" } else { "gone" }).to_string()))
+    })?;
+    match out.as_str() {
+        "done" => {}
+        "none" => return Err(if back { NO_BACK } else { NO_FORWARD }),
+        "moved" => return Err(MOVED),
+        "unshared" => return Err(NOT_SHARED),
+        "stopped" => return Err(confirm::STOPPED),
+        _ => return Err(GONE),
+    }
+    settle_act(app, r, tab, nav, seen)
+}
+
+/// `computer` scroll at a point of the screenshot: the box that scrolls under it, else the page.
+fn wheel(app: &AppHandle, seen: u64, tab: u32, at: (f64, f64), dx: i64, dy: i64) -> Result<Reply, &'static str> {
+    let r = ready(app, tab, seen)?;
+    let (iw, cw) = shot_of(tab, r.t.nav)?;
+    let (nav, answer) = run_script(app, &r.bound, tab, "wheel", json!({"at": [at.0, at.1], "iw": iw, "cw": cw, "dx": dx, "dy": dy}), None, seen)?;
+    same_page(app, &r, seen)?;
+    if serde_json::from_str::<Value>(&answer).is_ok_and(|v| v["shot"] == true) {
+        return Err(OLD_SHOT);
+    }
+    let data = shape_scroll(&answer, &r.t, nav).map_err(|e| if e == GONE_ELEMENT { NOT_VISIBLE } else { e })?;
+    note("scroll", &r.t.url, &format!("by {dx}, {dy} px at a point"));
+    Ok(Reply::ok(&r.host, &data).from(r.t.store))
+}
+
+/// `computer` wait: up to 10 s, in 50 ms slices so Stop is heard.
+fn wait_secs(seen: u64, secs: f64) -> Result<Reply, &'static str> {
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    loop {
+        if let Some(why) = halted(seen, 0) {
+            return Err(why);
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(Reply { text: format!("Waited {secs} seconds."), error: false, image: None, gens: Vec::new() });
+        }
+        std::thread::sleep(left.min(POLL));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn upload_file(_: &AppHandle, _: u64, _: &Upload) -> Result<Reply, &'static str> {
+    Err(NO_WINDOWS)
+}
+
+/// The size of each piece of a file on its way into Iron's world on the page.
+const UPLOAD_CHUNK: usize = 1 << 20;
+
+/// upload_file: the tab first, then the path as text and the file on disk (upload.rs), its hash,
+/// then the target (a file field that is not disabled), then Ali is asked on every site, every time,
+/// with the file, its size and the field in the bar. Only then are the bytes read again from the same
+/// open file (refused if they changed), sent in 1 MB pieces into Iron's private world, and put in the
+/// field with a DataTransfer in one evaluation that first checks it is still the same field (never
+/// the native picker, never the page's world). One log line per call: the name and size, never the
+/// folder; a refusal gives the fixed reason.
+#[cfg(target_os = "macos")]
+fn upload_file(app: &AppHandle, seen: u64, a: &Upload) -> Result<Reply, &'static str> {
+    // (page, "name (size bytes)") for the log, filled in as they become known.
+    let mut log = (String::new(), "-".to_string());
+    match upload_send(app, seen, a, &mut log) {
+        Ok((r, nav)) => {
+            note("upload_file", &log.0, &log.1);
+            let settled = settle_act(app, &r, a.tab, nav, seen)?;
+            finish(app, &r, nav, settled, seen)
+        }
+        Err(why) => {
+            note("upload_file refused", &log.0, &format!("{}: {why}", log.1));
+            Err(why)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn upload_send(app: &AppHandle, seen: u64, a: &Upload, log: &mut (String, String)) -> Result<(Ready, u64), &'static str> {
+    use crate::upload;
+    let max = if act_control("nosizecap") { u64::MAX / 2 } else { upload::MAX_BYTES };
+    // The tab first: a call on a tab it may not use learns nothing about the disk.
+    let r = ready(app, a.tab, seen)?;
+    log.0 = r.t.url.clone();
+    // The anypath control: "/" approved and no data root (a relative path matches no folder).
+    let (roots, data) = if act_control("anypath") { (upload::folder_id(std::path::Path::new("/")).into_iter().collect(), "none".into()) } else { (upload::roots(app), upload::data_root(app)) };
+    let strict = upload::Strict { text: !act_control("dotpath"), nofollow: !act_control("followlinks") };
+    let mut f = upload::open(&a.path, &roots, &data, max, strict)?;
+    log.1 = format!("{} ({} bytes)", clean(&f.name, 200), f.size);
+    // What Ali is asked about: the file as it is now, its size as hashed.
+    let (asked, size) = upload::hash(&mut f, max)?;
+    let page = Url::parse(&r.t.url).map_err(|_| NO_LOAD)?;
+    let args = json!({"id": a.n, "scroll": false, "pay": crate::risk::pay_list(), "noaccept": act_control("noaccept")});
+    let (nav, answer) = run_job(app, &r.bound, a.tab, "facts", args, Some(a.nav), seen, |view, nav, text| Ok((nav, with_gap(view, &text))))?;
+    let p = parse_probed(&answer).ok_or(BAD_ANSWER)?;
+    // A file field is often hidden behind a styled button: hidden or covered is fine, gone is not.
+    if p.gone {
+        return Err(GONE_ELEMENT);
+    }
+    if !act_control("anyinput") {
+        upload_target(&p)?;
+    }
+    let element = format!("{nav}.{}", p.id);
+    let bind = Binding { tab: a.tab, origin: r.bound.origin.clone(), nav, element, action: Action::Upload, fingerprint: fingerprint(&p), gen: r.bound.gen };
+    if !act_control("upnoask") {
+        let label = if act_control("nolabel") { String::new() } else { upload_label(&upload::shown(&f.path), size, &p) };
+        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page, reason: upload_question(&f.name, &r.host), label, risky: true };
+        let pass = confirm::ask(app, req, seen)?;
+        same_page(app, &r, seen)?;
+        pass.spend(app, &bind)?;
+    }
+    // The same open file again: refused if its bytes are not the ones Ali was asked about.
+    let bytes = upload::read(&mut f, max)?;
+    if upload::sha256(&bytes) != asked && !act_control("nohash") {
+        return Err(upload::CHANGED);
+    }
+    log.1 = format!("{} ({} bytes)", clean(&f.name, 200), bytes.len());
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let sent = upload_pieces(app, seen, a, &r, nav, key, &f, &bytes, &p);
+    // Always free the pieces (Stop, an error or a new page included); the answer above says whether
+    // the field took the file, whatever this cleanup does.
+    free_upload(app, a.tab, key);
+    sent.map(|()| (r, nav))
+}
+
+/// The pieces, then the set: the last checks (Stop, the share, the page) and the hand-off on the main
+/// thread under the Stop lock, and in agent.js the same field with the same facts, still a file
+/// field and not disabled, and the assignment, in one evaluation.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn upload_pieces(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key: u64, f: &crate::upload::Checked, bytes: &[u8], p: &Probe) -> Result<(), &'static str> {
+    use crate::upload;
+    // An empty file is one empty piece.
+    let pieces: Vec<&[u8]> = if bytes.is_empty() { vec![&[]] } else { bytes.chunks(UPLOAD_CHUNK).collect() };
+    for (i, c) in pieces.iter().enumerate() {
+        if let Some(why) = halted(seen, r.bound.gen) {
+            return Err(why);
+        }
+        let (_, ans) = run_script(app, &r.bound, a.tab, "upchunk", json!({"key": key, "i": i, "b64": upload::base64(c)}), Some(nav), seen)?;
+        if !ans.contains("\"ok\":true") {
+            return Err(MOVED);
+        }
+    }
+    let mut fire = json!({"fire": "upload", "want": p.id, "ufp": p.ufp, "key": key, "n": pieces.len(), "name": f.name, "type": upload::mime(&f.name), "size": bytes.len(), "modified": f.modified_ms, "pay": crate::risk::pay_list(), "noaccept": act_control("noaccept")});
+    if let (Some(o), Value::Object(extra)) = (fire.as_object_mut(), secret_args()) {
+        o.extend(extra);
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<crate::mac::channel::AgentAnswer>();
+    let (app2, tab, gen, b, conn, label) = (app.clone(), a.tab, r.bound.gen, r.bound.clone(), conn_of(seen), format!("tab-{}", a.tab));
+    app.run_on_main_thread(move || {
+        let tx2 = tx.clone();
+        let s = agent::send_if_live(seen, gen, || {
+            if !tabs::may_act(&app2, tab, seen) {
+                return "unshared";
+            }
+            if !still(&app2, tab, &b, seen, conn) {
+                return STALE;
+            }
+            crate::mac::channel::agent_run_then(&label, "fire", &fire, Some(nav), tx2, |_, n, t| Ok((n, t)));
+            "sent"
+        });
+        match s {
+            Some("sent") => {}
+            Some(other) => drop(tx.send(Err(other.into()))),
+            None => drop(tx.send(Err(if agent::stopped(seen) { "stopped" } else { "gone" }.into()))),
+        }
+    })
+    .map_err(|_| NOT_READY)?;
+    // Once handed off it runs: wait for what the field took, Stop or not.
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok((_, t))) => match serde_json::from_str::<Value>(&t).ok().and_then(|v| v["took"].as_u64()) {
+            Some(n) if n == bytes.len() as u64 => Ok(()),
+            _ => Err(MOVED),
+        },
+        Ok(Err(e)) => Err(match e.as_str() {
+            "unshared" => NOT_SHARED,
+            "stopped" => confirm::STOPPED,
+            e if e == STALE => PAGE_CHANGED,
+            _ => GONE,
+        }),
+        Err(_) => Err(NO_ANSWER),
+    }
+}
+
+/// The bar's second line for an upload: which file (the path, cut in the middle), how big, and which
+/// field (its name, or what it accepts). Plain text; the bar escapes it and wraps it (never cut).
+fn upload_label(path: &str, size: u64, p: &Probe) -> String {
+    let field = [&p.uname, &p.unm].into_iter().map(|t| clean(t, 30)).find(|t| !t.is_empty()).unwrap_or_else(|| "a file field".into());
+    let accept = clean(&p.accept, 24);
+    let accept = if accept.is_empty() { String::new() } else { format!(" (takes {accept})") };
+    format!("{}, {}, into {field}{accept}", crate::upload::short_path(&clean(path, 400), 40), crate::upload::size_text(size))
+}
+
+/// upload_file's end: drop the file's pieces from Iron's world on whatever page the tab shows now
+/// (a page that moved on also drops them when Iron next runs there, and closing the tab frees all).
+/// Not gated on Stop or the share, since it only frees Iron's own memory.
+#[cfg(target_os = "macos")]
+fn free_upload(app: &AppHandle, tab: u32, key: u64) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let label = format!("tab-{tab}");
+    if app.run_on_main_thread(move || crate::mac::channel::agent_run_then(&label, "upclear", &json!({"key": key}), None, tx, |_, n, t| Ok((n, t)))).is_ok() {
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+}
+
+/// tabs_close: a tab Claude opened (never one Ali shared), never the window's last tab. A sidebar job
+/// whose last own tab closes ends, as when Ali closes it.
+fn close_tab(app: &AppHandle, seen: u64, tab: u32) -> Result<Reply, &'static str> {
+    let url = group(app, seen).into_iter().find(|t| t.id == tab).map(|t| t.url).ok_or_else(|| gone_or(app, tab, seen, NOT_SHARED))?;
+    tabs::close_opened(app, tab, seen)?;
+    note("tabs_close", &url, &format!("tab {tab}"));
+    Ok(Reply { text: format!("Closed tab {tab}."), error: false, image: None, gens: Vec::new() })
+}
+
+/// The navigation stop cancelled `url`: ask Ali (Continue or Leave it). Continue runs the action
+/// once more, checked again, with a one-time pass for that address.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn continue_step(app: &AppHandle, seen: u64, r: &Ready, (nav, aim): (u64, &Aim), again: &Doing, p: &Probe, check: &Recheck, first: &Binding, url: &str, shot: Option<(f64, f64)>) -> Result<Reply, &'static str> {
+    let shown = safe_url(url);
+    note("stopped a step", &shown, "The page tried to go to a purchase, send or delete address.");
+    let target = Url::parse(url).map_err(|_| STEP_LEFT)?;
+    let origin = grants::origin_key(&target).ok_or(STEP_LEFT)?;
+    let bind = Binding { tab: r.t.id, origin, nav, ..first.clone() };
+    let req = Request { bind: bind.clone(), kind: Kind::Stop, url: target, reason: STOP_WHY.into(), label: p.facts.name.clone(), risky: false };
+    let pass = confirm::ask(app, req, seen).map_err(|why| {
+        note("step left", &shown, why);
+        if why == confirm::DENIED {
+            STEP_LEFT
+        } else {
+            why
+        }
+    })?;
+    same_page(app, r, seen)?;
+    pass.spend(app, &bind)?;
+    dispatch(app, r, r.t.id, nav, aim, again, p, check, true, Some(url.to_string()), shot, seen)?;
+    note("continued a step", &shown, "The user pressed Continue.");
+    match settle_act(app, r, r.t.id, nav, seen)? {
+        Settled::Stopped(_) => Err(STEP_AGAIN),
+        done => finish(app, r, nav, done, seen),
+    }
+}
+
+/// The result after an action: the state, with `changed` navigated, dom or none.
+#[cfg(target_os = "macos")]
+fn finish(app: &AppHandle, r: &Ready, nav: u64, done: Settled, seen: u64) -> Result<Reply, &'static str> {
+    match done {
+        Settled::Same(st) => {
+            same_page(app, r, seen)?;
+            let t = pick(&group(app, seen), r.t.id)?.clone();
+            Ok(Reply::ok(&r.host, &act_json(&t, nav, &st, if st.dirty { "dom" } else { "none" })).from(t.store))
+        }
+        Settled::Navigated | Settled::Stopped(_) => {
+            // The new page must be one Claude may read (a page on another site froze the tab).
+            let r2 = ready(app, r.t.id, seen)?;
+            let (nav2, answer) = run_script(app, &r2.bound, r2.t.id, "state", json!({"els": true}), None, seen)?;
+            same_page(app, &r2, seen)?;
+            let st: RawState = serde_json::from_str(&answer).map_err(|_| BAD_ANSWER)?;
+            Ok(Reply::ok(&r2.host, &act_json(&r2.t, nav2, &st, "navigated")).from(r2.t.store))
+        }
+    }
+}
+
+/// The last check and the events, in one main-thread turn: agent.js looks at the target again (and,
+/// to type, puts the cursor in it), and only if it is the same element in the same place with
+/// nothing on top does mac/input.rs send the events. `arm` starts the navigation stop first, with
+/// `pass` let through once. A double or triple click is that many turns, each checked.
+/// The click point needs the gap above the page, which is wrong for a moment while the view is
+/// resized (the confirm bar just closed): the page still has its old size. So the gap must match the
+/// one measured with the first look; if not, Iron waits 100 ms and looks again, for up to 2 s.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &Doing, first: &Probe, check: &Recheck, arm: bool, pass: Option<String>, shot: Option<(f64, f64)>, seen: u64) -> Result<(), &'static str> {
+    let gap1 = if pointer(doing) { first.gap.ok_or(NO_INPUT)? } else { first.gap.unwrap_or(0.0) };
+    let count = match doing {
+        Doing::Click { count, .. } => (*count).max(1),
+        _ => 1,
+    };
+    for i in 1..=count {
+        // Click 2 and 3 are looked at only once the click before reached the page.
+        if i > 1 {
+            landed(app, r, tab, nav, "m", first.ups + u64::from(i - 1), seen)?;
+        }
+        let mut tries = 0;
+        loop {
+            match dispatch_once(app, r, tab, nav, aim, doing, i, first, check, gap1, arm && i == 1, pass.clone(), shot, seen)?.as_str() {
+                "done" => break,
+                "resizing" if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                "unfocused" => return Err(NO_FOCUS),
+                "input" => return Err(NO_INPUT),
+                "risk" => return Err(RISK_CHANGED),
+                "stopped" => return Err(confirm::STOPPED),
+                "gone" => return Err(GONE),
+                "unshared" => return Err(NOT_SHARED),
+                _ => return Err(MOVED),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The key's characters, Mac key code and flags (arrows and the like are function keys).
+#[cfg(target_os = "macos")]
+fn key_event(k: Press) -> (&'static str, &'static str, u16, u8, bool) {
+    let shift = k.mods & 1 != 0;
+    let (ch, plain, code, f) = match k.key {
+        Key::Enter => ("\r", "\r", 36, false),
+        Key::Tab if shift => ("\u{19}", "\u{19}", 48, false),
+        Key::Tab => ("\t", "\t", 48, false),
+        Key::Escape => ("\u{1b}", "\u{1b}", 53, false),
+        Key::Backspace => ("\u{7f}", "\u{7f}", 51, false),
+        Key::Delete => ("\u{F728}", "\u{F728}", 117, true),
+        Key::Space => (" ", " ", 49, false),
+        Key::Up => ("\u{F700}", "\u{F700}", 126, true),
+        Key::Down => ("\u{F701}", "\u{F701}", 125, true),
+        Key::Left => ("\u{F702}", "\u{F702}", 123, true),
+        Key::Right => ("\u{F703}", "\u{F703}", 124, true),
+        Key::Home => ("\u{F729}", "\u{F729}", 115, true),
+        Key::End => ("\u{F72B}", "\u{F72B}", 119, true),
+        Key::PageUp => ("\u{F72C}", "\u{F72C}", 116, true),
+        Key::PageDown => ("\u{F72D}", "\u{F72D}", 121, true),
+        Key::SelectAll => ("a", "a", 0, false),
+    };
+    (ch, plain, code, k.mods, f)
+}
+
+#[cfg(target_os = "macos")]
+fn press_key(view: &objc2_web_kit::WKWebView, k: Press) -> Result<(), &'static str> {
+    use crate::mac::input;
+    if k.key == Key::SelectAll {
+        return input::select_all(view);
+    }
+    let (ch, plain, code, mods, function) = key_event(k);
+    let mut flags = input::flags(mods);
+    if function {
+        flags |= objc2_app_kit::NSEventModifierFlags::Function;
+    }
+    input::press(view, ch, plain, code, flags)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &Doing, click: u8, first: &Probe, check: &Recheck, gap1: f64, arm: bool, pass: Option<String>, shot: Option<(f64, f64)>, seen: u64) -> Result<String, &'static str> {
+    use crate::mac::input;
+    let prep = prep_of(doing, aim);
+    let ptr = pointer(doing);
+    let (fp, bx, app2, doing, check, gen, want) = (fingerprint(first), box_of(first), app.clone(), doing.clone(), check.clone(), r.bound.gen, first.id);
+    let mut args = aim_args(aim, &doing, shot);
+    for (k, v) in [("scroll", json!(false)), ("prep", json!(prep)), ("watch", json!(true)), ("pay", json!(crate::risk::pay_list())), ("want", json!(want))] {
+        args[k] = v;
+    }
+    let (_, out) = run_job(app, &r.bound, tab, "facts", args, Some(nav), seen, move |view, nav, text| {
+        let go = || -> Result<(), &'static str> {
+            let p: Probe = serde_json::from_str(&text).map_err(|_| "moved")?;
+            // Every click of a double or triple click: the same element, facts and place as Ali saw.
+            if p.gone || p.hidden || p.covered.is_some() || p.shot || p.id != want || fingerprint(&p) != fp || moved(box_of(&p), bx) {
+                return Err("moved");
+            }
+            // The facts were read after the cursor went in: a new reason (a form that now posts,
+            // a payment frame that just loaded) means Ali did not see this action.
+            if !check.allows(&p) {
+                return Err("risk");
+            }
+            if ptr && !input::gap(view, p.vw, p.vh).is_some_and(|g| (g - gap1).abs() <= 0.5) {
+                return Err("resizing");
+            }
+            if !prep.is_empty() && p.focused != Some(true) {
+                return Err("unfocused");
+            }
+            if matches!(doing, Doing::Drag(..)) && (p.draggable || p.drop_off) {
+                return Err("moved");
+            }
+            // A list appeared under the press since the first look: its menu would hold the main thread.
+            if p.inlist && !act_control("noinlist") && matches!(doing, Doing::Click { button: Button::Left, .. } | Doing::Drag(..)) {
+                return Err("moved");
+            }
+            hold_input();
+            // The Stop check, the store check and the send in one piece: a Stop or a teardown cannot
+            // land between them. The owner too: a tab the sidebar claimed since the pick gets no
+            // outside input (the claim takes this lock once after it, tabs.rs `share_with`).
+            let sent = agent::send_if_live(seen, gen, || {
+                if !tabs::may_act(&app2, tab, seen) {
+                    return Err("unshared");
+                }
+                if arm {
+                    tabs::arm_guard(&app2, tab, pass);
+                }
+                Ok(match &doing {
+                    Doing::Click { button: Button::Left, mods, .. } => input::click_n(view, p.cx, p.cy, p.vw, gap1, isize::from(click), *mods),
+                    // No native right click: WebKit's own menu would open and hold the main thread.
+                    Doing::Click { button: Button::Right, .. } => {
+                        crate::mac::channel::agent_fire(view, nav, &json!({"fire": "context", "want": want, "x": p.cx, "y": p.cy}));
+                        Ok(())
+                    }
+                    Doing::Type { text, enter, .. } => (if text.is_empty() { Ok(()) } else { input::insert_text(view, text) }).and_then(|()| if *enter { input::enter(view) } else { Ok(()) }),
+                    Doing::Key(k) => press_key(view, *k),
+                    Doing::Hover => input::hover(view, p.cx, p.cy, p.vw, gap1),
+                    Doing::Drag(..) => input::drag(view, (p.cx, p.cy), (p.tx, p.ty), p.vw, gap1),
+                    Doing::Choose(o) => {
+                        if !act_control("nochoose") {
+                            crate::mac::channel::agent_fire(view, nav, &json!({"fire": "choose", "want": want, "option": o, "index": p.option}));
+                        }
+                        Ok(())
+                    }
+                    Doing::Set(_) | Doing::Check(_) => Err("not resolved"),
+                })
+            })
+            .ok_or_else(|| if agent::stopped(seen) { "stopped" } else { "gone" })??;
+            sent.map_err(|_| "input")
+        };
+        Ok((nav, go().err().unwrap_or("done").to_string()))
+    })?;
+    Ok(out)
+}
+
 
 /// How an action ended.
 enum Settled {
@@ -1541,216 +3132,6 @@ fn act_json(t: &GroupTab, nav: u64, st: &RawState, changed: &str) -> Value {
     json!({"state": state, "scroll": pos_json(&st.s), "elements": st.els.iter().filter(|e| e.w).take(MAX_IN_VIEW).map(|e| element_json(e, nav)).collect::<Vec<_>>()})
 }
 
-/// The first facts answer, or the refusal Claude gets (gone, not on screen, covered).
-fn first_probe(answer: &str) -> Result<Probe, Reply> {
-    let p = parse_probed(answer).ok_or_else(|| Reply::err(BAD_ANSWER))?;
-    if p.gone {
-        return Err(Reply::err(GONE_ELEMENT));
-    }
-    if p.hidden {
-        return Err(Reply::err(NOT_VISIBLE));
-    }
-    if let Some(name) = &p.covered {
-        let name = clean(name, confirm::MAX_TEXT);
-        let text = if name.is_empty() { "That element is covered by another element.".to_string() } else { format!("That element is covered by \"{name}\".") };
-        return Err(Reply { text, error: true, image: None, gens: Vec::new() });
-    }
-    Ok(p)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn act(_: &AppHandle, _: u64, _: &ActArgs) -> Result<Reply, &'static str> {
-    Err(NO_WINDOWS) // shortcut: 2c adds Windows input
-}
-
-/// `click` and `type`.
-#[cfg(target_os = "macos")]
-fn act(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Reply, &'static str> {
-    use crate::risk;
-    let typing = a.text.is_some();
-    let what = if typing { "type" } else { "click" };
-    let r = ready(app, a.tab, seen)?;
-    let page = Url::parse(&r.t.url).map_err(|_| NO_LOAD)?;
-    let (nav, answer) = run_job(app, &r.bound, a.tab, "facts", json!({"id": a.n, "scroll": true, "pay": risk::pay_list()}), Some(a.nav), seen, |view, nav, text| Ok((nav, with_gap(view, &text))))?;
-    let p = match first_probe(&answer) {
-        Ok(p) => p,
-        Err(reply) => return Ok(reply.from(r.bound.gen)),
-    };
-    if typing && !p.text {
-        return Err(NOT_FIELD);
-    }
-    if typing && risk::refuse_typing(&p.facts.me) {
-        note("type refused", &r.t.url, "a password, card number, security code or file field");
-        return Err(NO_TYPING);
-    }
-    let kind = if typing { risk::Act::Type { enter: a.enter } } else { risk::Act::Click };
-    let mut reasons = risk::assess(&p.facts, &page, kind);
-    reasons.extend(a.text.as_deref().and_then(risk::typed));
-    let site_asks = r.verdict == Verdict::Ask;
-    let ask = site_asks || !reasons.is_empty();
-    let fp = fingerprint(&p);
-    let element = format!("{nav}.{}", a.n);
-    let action = if typing { Action::Type } else { Action::Click };
-    let bind = Binding { tab: a.tab, origin: r.bound.origin.clone(), nav, element, action, fingerprint: fp.clone(), gen: r.bound.gen };
-    let all: Vec<&str> = site_asks.then_some(SITE_ASKS).into_iter().chain(reasons.iter().map(|r| r.why.as_str())).collect();
-    note(&format!("{what} checked"), &r.t.url, &if ask { format!("asks: {}", all.join("; ")) } else { "no question".into() });
-    if ask {
-        let why = if site_asks && reasons.is_empty() { SITE_ASKS.to_string() } else { risk::summary(&reasons) };
-        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page.clone(), reason: why, label: p.facts.name.clone(), risky: true };
-        let pass = confirm::ask(app, req, seen).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
-        same_page(app, &r, seen)?;
-        pass.spend(app, &bind).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
-    }
-    let doing = match &a.text {
-        Some(t) => Do::Type(t.clone(), a.enter),
-        None => Do::Click,
-    };
-    // The stop guards a click or an Enter that Ali did not see.
-    let arm = !ask && (!typing || a.enter);
-    let check = Recheck { page: page.clone(), act: kind, approved: reasons.iter().map(|r| r.why.clone()).collect() };
-    dispatch(app, &r, a.tab, nav, a.n, &doing, &p, &check, arm, None, seen).inspect_err(|why| note(&format!("{what} cancelled"), &r.t.url, why))?;
-    let detail = match &a.text {
-        Some(t) => format!("{} characters{}", t.chars().count(), if a.enter { ", then Enter" } else { "" }),
-        None => "done".into(),
-    };
-    note(what, &r.t.url, &detail);
-    match settle_act(app, &r, a.tab, nav, seen)? {
-        Settled::Stopped(url) => {
-            let again = if typing { Do::Enter } else { Do::Click };
-            continue_step(app, seen, &r, (nav, a.n), &again, &p, &check, &bind, &url)
-        }
-        done => finish(app, &r, nav, done, seen),
-    }
-}
-
-/// The navigation stop cancelled `url`: ask Ali (Continue or Leave it). Continue runs the action
-/// once more, checked again, with a one-time pass for that address.
-#[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
-fn continue_step(app: &AppHandle, seen: u64, r: &Ready, (nav, n): (u64, u64), again: &Do, p: &Probe, check: &Recheck, first: &Binding, url: &str) -> Result<Reply, &'static str> {
-    let shown = safe_url(url);
-    note("stopped a step", &shown, "The page tried to go to a purchase, send or delete address.");
-    let target = Url::parse(url).map_err(|_| STEP_LEFT)?;
-    let origin = grants::origin_key(&target).ok_or(STEP_LEFT)?;
-    let bind = Binding { tab: r.t.id, origin, nav, ..first.clone() };
-    let req = Request { bind: bind.clone(), kind: Kind::Stop, url: target, reason: "It looks like a purchase, a send or a delete.".into(), label: p.facts.name.clone(), risky: false };
-    let pass = confirm::ask(app, req, seen).map_err(|why| {
-        note("step left", &shown, why);
-        if why == confirm::DENIED {
-            STEP_LEFT
-        } else {
-            why
-        }
-    })?;
-    same_page(app, r, seen)?;
-    pass.spend(app, &bind)?;
-    dispatch(app, r, r.t.id, nav, n, again, p, check, true, Some(url.to_string()), seen)?;
-    note("continued a step", &shown, "The user pressed Continue.");
-    match settle_act(app, r, r.t.id, nav, seen)? {
-        Settled::Stopped(_) => Err(STEP_AGAIN),
-        done => finish(app, r, nav, done, seen),
-    }
-}
-
-/// The result after an action: the state, with `changed` navigated, dom or none.
-#[cfg(target_os = "macos")]
-fn finish(app: &AppHandle, r: &Ready, nav: u64, done: Settled, seen: u64) -> Result<Reply, &'static str> {
-    match done {
-        Settled::Same(st) => {
-            same_page(app, r, seen)?;
-            let t = pick(&group(app, seen), r.t.id)?.clone();
-            Ok(Reply::ok(&r.host, &act_json(&t, nav, &st, if st.dirty { "dom" } else { "none" })).from(t.store))
-        }
-        Settled::Navigated | Settled::Stopped(_) => {
-            // The new page must be one Claude may read (a page on another site froze the tab).
-            let r2 = ready(app, r.t.id, seen)?;
-            let (nav2, answer) = run_script(app, &r2.bound, r2.t.id, "state", json!({"els": true}), None, seen)?;
-            same_page(app, &r2, seen)?;
-            let st: RawState = serde_json::from_str(&answer).map_err(|_| BAD_ANSWER)?;
-            Ok(Reply::ok(&r2.host, &act_json(&r2.t, nav2, &st, "navigated")).from(r2.t.store))
-        }
-    }
-}
-
-/// The last check and the native events, in one main-thread turn: agent.js looks at the target again
-/// (and, to type, puts the cursor in it), and only if it is the same element in the same place with
-/// nothing on top does mac/input.rs send the events. `arm` starts the navigation stop first, with
-/// `pass` let through once.
-/// The click point needs the gap above the page, which is wrong for a moment while the view is
-/// resized (the confirm bar just closed): the page still has its old size. So the gap must match the
-/// one measured with the first look; if not, Iron waits 100 ms and looks again, for up to 2 s.
-#[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
-fn dispatch(app: &AppHandle, r: &Ready, tab: u32, nav: u64, n: u64, doing: &Do, first: &Probe, check: &Recheck, arm: bool, pass: Option<String>, seen: u64) -> Result<(), &'static str> {
-    let gap1 = first.gap.ok_or(NO_INPUT)?;
-    for _ in 0..20 {
-        match dispatch_once(app, r, tab, nav, n, doing, first, check, gap1, arm, pass.clone(), seen)?.as_str() {
-            "done" => return Ok(()),
-            "resizing" => std::thread::sleep(Duration::from_millis(100)),
-            "unfocused" => return Err(NO_FOCUS),
-            "input" => return Err(NO_INPUT),
-            "risk" => return Err(RISK_CHANGED),
-            "stopped" => return Err(confirm::STOPPED),
-            "gone" => return Err(GONE),
-            "unshared" => return Err(NOT_SHARED),
-            _ => return Err(MOVED),
-        }
-    }
-    Err(MOVED)
-}
-
-#[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
-fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, n: u64, doing: &Do, first: &Probe, check: &Recheck, gap1: f64, arm: bool, pass: Option<String>, seen: u64) -> Result<String, &'static str> {
-    use crate::mac::input;
-    let prep = match doing {
-        Do::Click => "",
-        Do::Type(..) => "focus",
-        Do::Enter => "refocus",
-    };
-    let (fp, bx, app2, doing, check, gen) = (fingerprint(first), box_of(first), app.clone(), doing.clone(), check.clone(), r.bound.gen);
-    let args = json!({"id": n, "scroll": false, "prep": prep, "watch": true, "pay": crate::risk::pay_list()});
-    let (_, out) = run_job(app, &r.bound, tab, "facts", args, Some(nav), seen, move |view, nav, text| {
-        let go = || -> Result<(), &'static str> {
-            let p: Probe = serde_json::from_str(&text).map_err(|_| "moved")?;
-            if p.gone || p.hidden || p.covered.is_some() || fingerprint(&p) != fp || moved(box_of(&p), bx) {
-                return Err("moved");
-            }
-            // The facts were read after the cursor went in: a new reason (a form that now posts,
-            // a payment frame that just loaded) means Ali did not see this action.
-            if !check.allows(&p.facts) {
-                return Err("risk");
-            }
-            if !input::gap(view, p.vw, p.vh).is_some_and(|g| (g - gap1).abs() <= 0.5) {
-                return Err("resizing");
-            }
-            if !prep.is_empty() && p.focused != Some(true) {
-                return Err("unfocused");
-            }
-            hold_input();
-            // The Stop check, the store check and the send in one piece: a Stop or a teardown cannot
-            // land between them. The owner too: a tab the sidebar claimed since the pick gets no
-            // outside input (the claim takes this lock once after it, tabs.rs `share_with`).
-            let sent = agent::send_if_live(seen, gen, || {
-                if !tabs::may_act(&app2, tab, seen) {
-                    return Err("unshared");
-                }
-                if arm {
-                    tabs::arm_guard(&app2, tab, pass);
-                }
-                Ok(match doing {
-                    Do::Click => input::click(view, p.cx, p.cy, p.vw, gap1),
-                    Do::Type(t, enter) => (if t.is_empty() { Ok(()) } else { input::insert_text(view, &t) }).and_then(|()| if enter { input::enter(view) } else { Ok(()) }),
-                    Do::Enter => input::enter(view),
-                })
-            })
-            .ok_or_else(|| if agent::stopped(seen) { "stopped" } else { "gone" })??;
-            sent.map_err(|_| "input")
-        };
-        Ok((nav, go().err().unwrap_or("done").to_string()))
-    })?;
-    Ok(out)
-}
 
 /// agent.js "state" on page `nav`, and whether the view is still loading (a navigation may be on
 /// its way). PAGE_CHANGED if the page is a new one by now.
@@ -2115,18 +3496,18 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_names_the_seven_tools() {
+    fn tools_list_names_the_twelve_tools() {
         let l = list();
         let names: Vec<&str> = l.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, ["list_tabs", "open_url", "read_page", "scroll", "screenshot", "click", "type"]);
+        assert_eq!(names, ["list_tabs", "open_url", "read_page", "scroll", "screenshot", "click", "type", "computer", "navigate", "form_input", "tabs_close", "upload_file"]);
         assert!(l.as_array().unwrap().iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
     }
 
     #[test]
     fn click_and_type_arguments() {
-        assert_eq!(parse_click(&json!({"tab": 3, "id": "7.12"})), Ok(ActArgs { tab: 3, nav: 7, n: 12, text: None, enter: false }));
+        assert_eq!(parse_click(&json!({"tab": 3, "id": "7.12"})), Ok(ActArgs { tab: 3, aim: Aim::Id(7, 12), doing: Doing::Click { button: Button::Left, count: 1, mods: 0 } }));
         let t = parse_type(&json!({"tab": 3, "id": "7.12", "text": "مرحبا\nhi", "enter": true})).unwrap();
-        assert_eq!((t.text.as_deref(), t.enter), (Some("مرحبا\nhi"), true));
+        assert_eq!(t.doing, Doing::Type { text: "مرحبا\nhi".into(), enter: true, replace: true });
         assert!(parse_type(&json!({"tab": 3, "id": "7.12", "text": "", "enter": true})).is_ok(), "Enter alone");
         assert!(parse_type(&json!({"tab": 3, "id": "7.12", "text": "x".repeat(MAX_TYPE)})).is_ok());
         for bad in [
@@ -2154,21 +3535,272 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_a_fixed_list() {
+        let k = |key, mods| Press { key, mods };
+        assert_eq!(parse_keys("Enter", 1), Ok(vec![k(Key::Enter, 0)]));
+        assert_eq!(parse_keys("Tab shift+Tab cmd+a", 1), Ok(vec![k(Key::Tab, 0), k(Key::Tab, 1), k(Key::SelectAll, 0)]));
+        assert_eq!(parse_keys("ArrowDown", 3), Ok(vec![k(Key::Down, 0); 3]));
+        assert_eq!(parse_keys("cmd+Left alt+Backspace Escape PageDown", 1), Ok(vec![k(Key::Left, 8), k(Key::Backspace, 4), k(Key::Escape, 0), k(Key::PageDown, 0)]));
+        assert_eq!(parse_keys("Tab", 100).map(|v| v.len()), Ok(100));
+        // Letters are typing (it checks the field); no clipboard, no control chords, no app shortcuts.
+        for bad in ["a", "cmd+c", "cmd+v", "cmd+x", "ctrl+a", "ctrl+Left", "cmd+Enter", "alt+Tab", "cmd+w", "F5", "shift+shift+Tab", "hyper+Tab", "Enter+", "+"] {
+            assert_eq!(parse_keys(bad, 1), Err(NO_KEY), "{bad}");
+        }
+        assert_eq!(parse_keys("Tab", 101), Err(TOO_MANY_KEYS));
+        assert_eq!(parse_keys("Tab Tab", 51), Err(TOO_MANY_KEYS));
+        for (bad, n) in [("", 1), ("   ", 1), ("Tab", 0)] {
+            assert_eq!(parse_keys(bad, n), Err(BAD_ARGS), "{bad:?} {n}");
+        }
+        assert_eq!((parse_mods("shift+cmd"), parse_mods(""), parse_mods("Ctrl")), (Ok(9), Ok(0), Ok(2)));
+        assert!(parse_mods("hyper").is_err() && parse_mods("shift+shift").is_err());
+    }
+
+    #[test]
+    fn computer_arguments() {
+        let c = |v: Value| parse_computer(&v);
+        let act = |aim, doing| Ok(Computer::Act(ActArgs { tab: 2, aim, doing }));
+        let click = |count, mods| Doing::Click { button: Button::Left, count, mods };
+        assert_eq!(c(json!({"action": "left_click", "tabId": 2, "coordinate": [10, 20.5]})), act(Aim::At(10.0, 20.5), click(1, 0)));
+        assert_eq!(c(json!({"action": "double_click", "tabId": 2, "ref": "3.4", "modifiers": "shift"})), act(Aim::Id(3, 4), click(2, 1)));
+        assert_eq!(c(json!({"action": "triple_click", "tabId": 2, "ref": "3.4"})), act(Aim::Id(3, 4), click(3, 0)));
+        assert_eq!(c(json!({"action": "right_click", "tabId": 2, "ref": "3.4"})), act(Aim::Id(3, 4), Doing::Click { button: Button::Right, count: 1, mods: 0 }));
+        assert_eq!(c(json!({"action": "hover", "tabId": 2, "coordinate": [1, 2]})), act(Aim::At(1.0, 2.0), Doing::Hover));
+        assert_eq!(c(json!({"action": "type", "tabId": 2, "text": "hi"})), act(Aim::Focus, Doing::Type { text: "hi".into(), enter: false, replace: false }));
+        assert_eq!(c(json!({"action": "key", "tabId": 2, "text": "Enter", "repeat": 2})), Ok(Computer::Keys(2, vec![Press { key: Key::Enter, mods: 0 }; 2])));
+        assert_eq!(c(json!({"action": "scroll", "tabId": 2, "coordinate": [5, 5], "scroll_direction": "down"})), Ok(Computer::Wheel { tab: 2, at: (5.0, 5.0), dx: 0, dy: 300 }));
+        assert_eq!(c(json!({"action": "scroll", "tabId": 2, "coordinate": [5, 5], "scroll_direction": "left", "scroll_amount": 2})), Ok(Computer::Wheel { tab: 2, at: (5.0, 5.0), dx: -200, dy: 0 }));
+        assert_eq!(c(json!({"action": "left_click_drag", "tabId": 2, "start_coordinate": [1, 2], "coordinate": [30, 40]})), act(Aim::At(1.0, 2.0), Doing::Drag(30.0, 40.0)));
+        assert_eq!(c(json!({"action": "wait", "tabId": 2, "duration": 2.5})), Ok(Computer::Wait(2.5)));
+        assert_eq!(c(json!({"action": "wait", "tabId": 2, "duration": 0})), Ok(Computer::Wait(0.0)));
+        assert_eq!(c(json!({"action": "screenshot", "tabId": 2})), Ok(Computer::Shot(2)));
+        for bad in [
+            json!({"action": "left_click", "coordinate": [1, 2]}),
+            json!({"action": "left_click", "tab": 2, "coordinate": [1, 2]}),
+            json!({"action": "zoom", "tabId": 2}),
+            json!({"action": "scroll_to", "tabId": 2, "ref": "3.4"}),
+            json!({"action": "find", "tabId": 2}),
+            json!({"action": "left_click", "tabId": 2}),
+            json!({"action": "left_click", "tabId": 2, "coordinate": [1, 2], "ref": "3.4"}),
+            json!({"action": "left_click", "tabId": 2, "coordinate": [1, 2], "text": "x"}),
+            json!({"action": "left_click", "tabId": 2, "coordinate": [1, 2], "modifiers": "fn"}),
+            json!({"action": "left_click", "tabId": 2, "coordinate": [1, 2], "modifiers": "ctrl"}),
+            json!({"action": "double_click", "tabId": 2, "ref": "3.4", "modifiers": "shift+control"}),
+            json!({"action": "left_click", "tabId": 2, "coordinate": [-1, 2]}),
+            json!({"action": "left_click", "tabId": 2, "coordinate": [1]}),
+            json!({"action": "left_click", "tabId": 2, "coordinate": [1, 2, 3]}),
+            json!({"action": "left_click", "tabId": 2, "coordinate": [1e9, 2]}),
+            json!({"action": "left_click", "tabId": 2, "ref": "3"}),
+            json!({"action": "right_click", "tabId": 2, "ref": "3.4", "modifiers": "cmd"}),
+            json!({"action": "hover", "tabId": 2, "ref": "3.4", "modifiers": "cmd"}),
+            json!({"action": "type", "tabId": 2}),
+            json!({"action": "type", "tabId": 2, "text": ""}),
+            json!({"action": "type", "tabId": 2, "text": "pay\u{202E}evil"}),
+            json!({"action": "type", "tabId": 2, "text": "x".repeat(MAX_TYPE + 1)}),
+            json!({"action": "type", "tabId": 2, "text": "hi", "coordinate": [1, 2]}),
+            json!({"action": "key", "tabId": 2}),
+            json!({"action": "key", "tabId": 2, "text": "Tab", "repeat": 0}),
+            json!({"action": "key", "tabId": 2, "text": "Tab", "repeat": 1.5}),
+            json!({"action": "key", "tabId": 2, "text": "Tab", "coordinate": [1, 2]}),
+            json!({"action": "scroll", "tabId": 2, "coordinate": [1, 2]}),
+            json!({"action": "scroll", "tabId": 2, "coordinate": [1, 2], "scroll_direction": "diagonal"}),
+            json!({"action": "scroll", "tabId": 2, "coordinate": [1, 2], "scroll_direction": "up", "scroll_amount": 11}),
+            json!({"action": "scroll", "tabId": 2, "scroll_direction": "up"}),
+            json!({"action": "left_click_drag", "tabId": 2, "coordinate": [1, 2]}),
+            json!({"action": "wait", "tabId": 2}),
+            json!({"action": "wait", "tabId": 2, "duration": 10.5}),
+            json!({"action": "wait", "tabId": 2, "duration": -1}),
+            json!({"action": "screenshot", "tabId": 2, "coordinate": [1, 2]}),
+            json!({"action": "screenshot", "tabId": 2, "save_to_disk": true}),
+        ] {
+            assert!(c(bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(c(json!({"action": "key", "tabId": 2, "text": "cmd+v"})), Err(NO_KEY));
+    }
+
+    #[test]
+    fn form_input_navigate_and_close_arguments() {
+        let f = |v: Value| parse_form(&json!({"ref": "3.4", "value": v, "tabId": 1})).map(|a| a.doing);
+        assert_eq!(f(json!(true)), Ok(Doing::Check(true)));
+        assert_eq!(f(json!("Large")), Ok(Doing::Set("Large".into())));
+        assert_eq!(f(json!(2)), Ok(Doing::Set("2".into())));
+        for bad in [json!(null), json!([1]), json!({}), json!("a\u{0007}b"), json!("x".repeat(MAX_TYPE + 1))] {
+            assert_eq!(f(bad.clone()), Err(BAD_ARGS), "{bad}");
+        }
+        assert!(parse_form(&json!({"ref": "3.4", "value": true})).is_err());
+        assert!(parse_form(&json!({"ref": "3", "value": true, "tabId": 1})).is_err());
+        assert!(parse_form(&json!({"ref": "3.4", "value": true, "tabId": 1, "x": 1})).is_err());
+
+        assert_eq!(parse_navigate(&json!({"url": "back", "tabId": 1})), Ok(Navigate::Back(1)));
+        assert_eq!(parse_navigate(&json!({"url": "forward", "tabId": 1})), Ok(Navigate::Forward(1)));
+        assert_eq!(parse_navigate(&json!({"url": "back"})), Err(BAD_ARGS));
+        match parse_navigate(&json!({"url": "example.com/a"})) {
+            Ok(Navigate::Open(o)) => assert!(o.url.as_str() == "https://example.com/a" && o.tab.is_none() && o.wait && !o.hidden && !o.sign_in),
+            other => panic!("{other:?}"),
+        }
+        match parse_navigate(&json!({"url": "http://a.test/", "tabId": 4})) {
+            Ok(Navigate::Open(o)) => assert!(o.url.as_str() == "http://a.test/" && o.tab == Some(4)),
+            other => panic!("{other:?}"),
+        }
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "about:blank"] {
+            assert!(parse_navigate(&json!({"url": bad, "tabId": 1})).is_err(), "{bad}");
+        }
+        assert!(parse_navigate(&json!({"url": "a.test", "tab": 1})).is_err());
+
+        assert_eq!(parse_close(&json!({"tabId": 3})), Ok(3));
+        for bad in [json!({"tab": 3}), json!({"tabId": -1}), json!({"tabId": 3, "x": 1}), json!({})] {
+            assert_eq!(parse_close(&bad), Err(BAD_ARGS), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_key_counts_as_what_it_does() {
+        use crate::risk::{Act, Facts, Field};
+        let probe = |tag: &str, t: &str, text: bool| Probe { text, facts: Facts { tag: tag.into(), field: !t.is_empty(), me: Field { t: t.into(), ..Default::default() }, ..Default::default() }, ..Default::default() };
+        let key = |k| Doing::Key(Press { key: k, mods: 0 });
+        let text = probe("input", "text", true);
+        let button = probe("button", "", false);
+        let in_form = |mut p: Probe| {
+            p.facts.in_form = true;
+            p
+        };
+        let enter = Act::Type { enter: true };
+        assert_eq!(plan(&key(Key::Enter), &text), Ok(vec![enter]));
+        assert_eq!(plan(&key(Key::Enter), &button), Ok(vec![Act::Click]));
+        assert_eq!(plan(&key(Key::Enter), &in_form(probe("input", "checkbox", false))), Ok(vec![Act::Click, enter]));
+        assert_eq!(plan(&key(Key::Enter), &probe("iframe", "", false)), Ok(vec![Act::Click, enter]));
+        assert_eq!(plan(&key(Key::Space), &text), Ok(vec![Act::Type { enter: false }]));
+        assert_eq!(plan(&key(Key::Space), &button), Ok(vec![Act::Click]));
+        assert_eq!(plan(&key(Key::Down), &probe("input", "radio", false)), Ok(vec![Act::Click]));
+        for k in [Key::Tab, Key::Escape, Key::Down, Key::Home, Key::Backspace, Key::SelectAll] {
+            assert_eq!(plan(&key(k), &text), Ok(vec![]), "{k:?}");
+        }
+        // History keys: fine in a text field. Elsewhere Backspace is refused and cmd or alt with an
+        // arrow goes back or forward through navigate's checks, never natively.
+        let body = probe("body", "", false);
+        let press = |key, mods| Doing::Key(Press { key, mods });
+        for (k, want) in [(press(Key::Backspace, 0), NO_HISTORY_KEYS), (press(Key::Backspace, 1), NO_HISTORY_KEYS), (press(Key::Left, 8), VIA_BACK), (press(Key::Left, 4), VIA_BACK), (press(Key::Right, 4), VIA_FORWARD), (press(Key::Right, 9), VIA_FORWARD)] {
+            assert_eq!(plan(&k, &body), Err(want), "{k:?}");
+            assert!(plan(&k, &text).is_ok(), "{k:?}");
+        }
+        assert_eq!(plan(&key(Key::Left), &body), Ok(vec![]));
+        // Delete outside a text field removes a selected row on a mail or file site: it asks.
+        for m in [0, 1, 4, 8] {
+            assert_eq!(plan(&press(Key::Delete, m), &body), Ok(vec![Act::Erase]), "{m}");
+        }
+        assert_eq!(plan(&key(Key::Delete), &text), Ok(vec![]));
+        let why = reasons(&body, &Url::parse("https://mail.test/inbox").unwrap(), &[Act::Erase]);
+        assert_eq!(why.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![crate::risk::Kind::Delete]);
+        // A drawing Iron cannot read: clicks and keys ask, Tab and Escape do not, history keys are not sent.
+        let cv = probe("canvas", "", false);
+        for k in [Key::Down, Key::Home, Key::Backspace, Key::SelectAll] {
+            assert_eq!(plan(&key(k), &cv), if k == Key::Backspace { Err(NO_HISTORY_KEYS) } else { Ok(vec![Act::Click]) }, "{k:?}");
+        }
+        assert_eq!((plan(&key(Key::Tab), &cv), plan(&press(Key::Left, 8), &cv)), (Ok(vec![]), Err(IN_FRAME)));
+        assert!(!reasons(&cv, &Url::parse("https://draw.test/").unwrap(), &[Act::Click]).is_empty(), "a canvas click asks");
+        // Lists change only through form_input, where the option is checked.
+        let list = probe("select", "select", false);
+        for k in [Key::Enter, Key::Space, Key::Up, Key::Down, Key::Left, Key::Right, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::SelectAll] {
+            assert_eq!(plan(&key(k), &list), Err(NO_LIST_KEYS), "{k:?}");
+        }
+        assert_eq!((plan(&key(Key::Tab), &list), plan(&key(Key::Escape), &list)), (Ok(vec![]), Ok(vec![])));
+        // A native click on a list opens a menu that waits for the real mouse, also a list in a frame.
+        assert_eq!(plan(&Doing::Click { button: Button::Left, count: 1, mods: 0 }, &list), Err(NO_LIST_KEYS));
+        let framed = Probe { inlist: true, ..probe("iframe", "", false) };
+        assert_eq!((plan(&Doing::Click { button: Button::Left, count: 1, mods: 0 }, &framed), plan(&Doing::Drag(1.0, 2.0), &framed)), (Err(NO_LIST_KEYS), Err(NO_LIST_KEYS)));
+        assert_eq!(plan(&Doing::Click { button: Button::Right, count: 1, mods: 0 }, &list), Ok(vec![Act::Click]));
+        // Modifier clicks are plain checked clicks (agent tabs open no popups or downloads).
+        let cmd = Doing::Click { button: Button::Left, count: 1, mods: 8 };
+        assert_eq!(plan(&cmd, &button), Ok(vec![Act::Click]));
+        let link = Probe { facts: Facts { tag: "a".into(), role: "link".into(), href: "https://shop.test/x".into(), ..Default::default() }, ..Default::default() };
+        let submit = Probe { facts: Facts { tag: "button".into(), submit: true, in_form: true, ..Default::default() }, ..Default::default() };
+        assert_eq!((plan(&cmd, &link), plan(&Doing::Click { button: Button::Left, count: 2, mods: 1 }, &submit)), (Ok(vec![Act::Click]), Ok(vec![Act::Click])));
+        // Drags: never out of a secret field, never into a text field.
+        assert_eq!(plan(&Doing::Drag(1.0, 2.0), &probe("input", "password", true)), Err(NO_TYPING));
+        let into = |d: Probe| Probe { drop: Some(d.facts), ..probe("div", "", false) };
+        assert_eq!(plan(&Doing::Drag(1.0, 2.0), &into(probe("input", "text", true))), Err(NO_DROP));
+        assert_eq!(plan(&Doing::Drag(1.0, 2.0), &into(probe("div", "", false))), Ok(vec![Act::Click]));
+        // A closed custom element is like a frame: no typing, no editing keys.
+        let shut = Probe { facts: Facts { tag: "shut-box".into(), opaque: true, ..Default::default() }, ..Default::default() };
+        assert_eq!((plan(&key(Key::Delete), &shut), plan(&Doing::Type { text: "x".into(), enter: false, replace: false }, &shut)), (Err(IN_FRAME), Err(IN_FRAME)));
+        assert_eq!(plan(&key(Key::Enter), &shut), Ok(vec![Act::Click, enter]));
+        // Password, card and code fields: only Tab and Escape, as no typing goes in.
+        let pw = probe("input", "password", true);
+        for k in [Key::Enter, Key::Space, Key::Backspace, Key::Delete, Key::SelectAll, Key::Up] {
+            assert_eq!(plan(&key(k), &pw), Err(NO_TYPING), "{k:?}");
+        }
+        assert_eq!((plan(&key(Key::Tab), &pw), plan(&key(Key::Escape), &pw)), (Ok(vec![]), Ok(vec![])));
+        let frame = probe("iframe", "", false);
+        for k in [Key::Delete, Key::Space, Key::SelectAll, Key::Down, Key::Up, Key::Home, Key::PageDown] {
+            assert_eq!(plan(&key(k), &frame), Err(IN_FRAME), "{k:?}");
+        }
+        let typing = Doing::Type { text: "x".into(), enter: false, replace: false };
+        assert_eq!((plan(&typing, &frame), plan(&typing, &button), plan(&typing, &pw)), (Err(IN_FRAME), Err(NOT_FIELD), Err(NO_TYPING)));
+        assert_eq!(plan(&Doing::Hover, &button), Ok(vec![]));
+        assert_eq!(plan(&Doing::Drag(1.0, 2.0), &button), Ok(vec![Act::Click]));
+        assert_eq!(plan(&Doing::Set("x".into()), &list), Err(BAD_ARGS), "form_input is resolved first");
+
+        // Enter in a field of a checkout form asks, as Enter after `type` does; Tab there does not.
+        let page = Url::parse("https://shop.test/cart").unwrap();
+        let mut field = in_form(probe("input", "text", true));
+        (field.facts.method, field.facts.action) = ("post".into(), "https://shop.test/checkout".into());
+        let why = |d: &Doing| reasons(&field, &page, &plan(d, &field).unwrap()).into_iter().map(|r| r.kind).collect::<Vec<_>>();
+        assert!(why(&key(Key::Enter)).contains(&crate::risk::Kind::Purchase), "{:?}", why(&key(Key::Enter)));
+        assert!(why(&key(Key::Tab)).is_empty());
+        // Enter and Space can follow a link or send a form, so they start the navigation stop; hover never does.
+        assert!(arms(&key(Key::Enter)) && arms(&key(Key::Space)) && !arms(&key(Key::Tab)) && !arms(&Doing::Hover));
+    }
+
+    #[test]
+    fn form_input_resolves_on_the_first_look() {
+        use crate::risk::{Facts, Field};
+        let p = |tag: &str, t: &str, checked: Option<bool>| Probe { checked, facts: Facts { tag: tag.into(), me: Field { t: t.into(), ..Default::default() }, ..Default::default() }, ..Default::default() };
+        let set = Doing::Set("Large".into());
+        assert_eq!(resolve(&set, &p("select", "select", None)), Ok(Some(Doing::Choose("Large".into()))));
+        assert_eq!(resolve(&set, &Probe { nooption: true, ..p("select", "select", None) }), Err(NO_OPTION));
+        assert_eq!(resolve(&set, &Probe { text: true, ..p("input", "text", None) }), Ok(Some(Doing::Type { text: "Large".into(), enter: false, replace: true })));
+        assert_eq!(resolve(&set, &p("button", "", None)), Err(NOT_SETTABLE));
+        let click = Doing::Click { button: Button::Left, count: 1, mods: 0 };
+        assert_eq!(resolve(&Doing::Check(true), &p("input", "checkbox", Some(false))), Ok(Some(click.clone())));
+        assert_eq!(resolve(&Doing::Check(true), &p("input", "checkbox", Some(true))), Ok(None), "already on: nothing to do");
+        assert_eq!(resolve(&Doing::Check(false), &p("input", "checkbox", Some(true))), Ok(Some(click.clone())));
+        assert_eq!(resolve(&Doing::Check(false), &p("input", "radio", Some(true))), Err(RADIO_OFF));
+        assert_eq!(resolve(&Doing::Check(true), &p("input", "text", None)), Err(NOT_CHECKABLE));
+        assert_eq!(resolve(&click, &p("button", "", None)), Ok(Some(click.clone())));
+    }
+
+    #[test]
+    fn jpeg_size_reads_the_frame_header() {
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        j.extend([0u8; 14]);
+        j.extend([0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0x2C, 0x02, 0x80, 0x03]);
+        assert_eq!(jpeg_size(&j), Some((640, 300)));
+        assert_eq!(jpeg_size(&j[..j.len() - 3]), None, "cut short");
+        assert_eq!(jpeg_size(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x02, 0x00, 0x00, 0x00]), None, "a table is not a frame");
+    }
+
+    #[test]
     fn a_new_reason_at_the_last_look_cancels() {
         use crate::risk::{Act, Facts};
         let page = Url::parse("https://shop.test/items/7").unwrap();
         let plain = Facts { tag: "button".into(), role: "button".into(), name: "Next".into(), submit: true, in_form: true, method: "get".into(), action: "https://shop.test/next".into(), ..Default::default() };
-        let none = Recheck { page: page.clone(), act: Act::Click, approved: vec![] };
-        assert!(none.allows(&plain));
+        let p = |f: Facts| Probe { facts: f, ..Default::default() };
+        let none = Recheck { page: page.clone(), acts: vec![Act::Click], approved: vec![] };
+        assert!(none.allows(&p(plain.clone())));
         // The form now posts, or a payment frame loaded: Ali did not see that.
-        assert!(!none.allows(&Facts { method: "post".into(), ..plain.clone() }));
-        assert!(!none.allows(&Facts { hosts: vec!["js.stripe.com".into()], ..plain.clone() }));
+        assert!(!none.allows(&p(Facts { method: "post".into(), ..plain.clone() })));
+        assert!(!none.allows(&p(Facts { hosts: vec!["js.stripe.com".into()], ..plain.clone() })));
         // What Ali saw is still fine; a new reason on top is not.
         let seen = Recheck { approved: vec!["POST form".into()], ..none.clone() };
-        assert!(seen.allows(&Facts { method: "post".into(), ..plain.clone() }));
-        assert!(!seen.allows(&Facts { method: "post".into(), override_method: "delete".into(), ..plain.clone() }));
+        assert!(seen.allows(&p(Facts { method: "post".into(), ..plain.clone() })));
+        assert!(!seen.allows(&p(Facts { method: "post".into(), override_method: "delete".into(), ..plain.clone() })));
+        // A drag's drop target is checked too: a Delete button there is a new reason.
+        let drop = Probe { drop: Some(Facts { tag: "button".into(), role: "button".into(), name: "Delete account".into(), ..Default::default() }), ..p(plain.clone()) };
+        assert!(!none.allows(&drop));
+        // Every kind a key press counts as: Enter in a form field is a click and an Enter.
+        let field = Facts { tag: "input".into(), field: true, in_form: true, method: "post".into(), action: "https://shop.test/send".into(), ..Default::default() };
+        assert!(!Recheck { acts: vec![Act::Click, Act::Type { enter: true }], ..none.clone() }.allows(&p(field)));
         // The fingerprint covers what the rules read: an autocomplete or a formmethod change differs.
-        let p = |f: Facts| Probe { facts: f, ..Default::default() };
         let a = p(plain.clone());
         assert_ne!(fingerprint(&a), fingerprint(&p(Facts { method: "post".into(), ..plain.clone() })));
         assert_ne!(fingerprint(&a), fingerprint(&p(Facts { me: crate::risk::Field { a: "email".into(), ..Default::default() }, ..plain.clone() })));
@@ -2306,7 +3938,11 @@ mod tests {
         assert!(!is_secret_field("text", "email", "email", "email"));
         assert!(!is_secret_field("search", "", "", ""));
         // The masked value never shows; an empty one stays empty so Claude can see it is blank.
-        let el = |v: &str, t: &str, nm: &str| RawEl { i: 3, r: "textbox".into(), n: "Code".into(), v: v.into(), t: t.into(), a: String::new(), nm: nm.into(), d: String::new(), h: String::new(), x: false, c: None, w: true, s: false };
+        let el = |v: &str, t: &str, nm: &str| RawEl { i: 3, r: "textbox".into(), n: "Code".into(), v: v.into(), t: t.into(), a: String::new(), nm: nm.into(), d: String::new(), h: String::new(), x: false, c: None, w: true, s: false, o: vec![] };
+        // A list shows its options; a secret one never does.
+        let list = RawEl { r: "combobox".into(), o: vec!["Small".into(), "Large".into()], ..el("s", "select", "size") };
+        assert_eq!(element_json(&list, 1)["options"], json!(["Small", "Large"]));
+        assert!(element_json(&RawEl { nm: "card".into(), ..list }, 1).get("options").is_none());
         assert_eq!(element_json(&el("hunter2", "password", ""), 1)["value"], "[hidden]");
         assert_eq!(element_json(&el("", "password", ""), 1)["value"], "");
         assert_eq!(element_json(&el("4111", "text", "card_no"), 1)["value"], "[hidden]");
@@ -2446,5 +4082,57 @@ mod tests {
         // Nobody left to answer.
         drop(tx);
         assert_eq!(wait_answer(&rx, agent::stops(), 0), Err(NO_ANSWER));
+    }
+
+    #[test]
+    fn upload_takes_a_file_field_only() {
+        use crate::risk::{Facts, Field};
+        let probe = |tag: &str, t: &str, disabled: bool| Probe { disabled, facts: Facts { tag: tag.into(), me: Field { t: t.into(), ..Default::default() }, ..Default::default() }, ..Default::default() };
+        assert_eq!(upload_target(&probe("input", "file", false)), Ok(()));
+        assert_eq!(upload_target(&probe("input", "file", true)), Err(FILE_INPUT_OFF));
+        for (tag, t) in [("input", "text"), ("input", ""), ("button", ""), ("textarea", ""), ("div", "file"), ("select", "")] {
+            assert_eq!(upload_target(&probe(tag, t, false)), Err(NOT_FILE_INPUT), "{tag} {t}");
+        }
+
+        assert_eq!(parse_upload(&json!({"tab": 2, "id": "4.7", "path": "/Users/a/clip.mp4"})), Ok(Upload { tab: 2, nav: 4, n: 7, path: "/Users/a/clip.mp4".into() }));
+        let long = "/".repeat(crate::upload::MAX_PATH + 1);
+        for bad in [
+            json!({"tab": 2, "id": "4.7"}),
+            json!({"tab": 2, "id": "4.7", "path": ""}),
+            json!({"tab": 2, "id": "4.7", "path": "/a\nb"}),
+            json!({"tab": 2, "id": "4.7", "path": long}),
+            json!({"tab": 2, "id": "47", "path": "/a"}),
+            json!({"tab": -1, "id": "4.7", "path": "/a"}),
+            json!({"tab": 2, "id": "4.7", "path": "/a", "mime": "x"}),
+            json!({"tab": 2, "id": "4.7", "path": 5}),
+        ] {
+            assert_eq!(parse_upload(&bad), Err(BAD_ARGS), "{bad}");
+        }
+
+        assert_eq!(upload_question("arz-src-drizzle.mp4", "elevenlabs.io"), "Upload arz-src-drizzle.mp4 to elevenlabs.io?");
+        let q = upload_question(&"x".repeat(200), "elevenlabs.io");
+        assert!(q.chars().count() <= 60 && q.contains('\u{2026}') && q.ends_with(" to elevenlabs.io?"), "{q}");
+        // The bar's second line: path (cut in the middle), size, the field and what it takes.
+        let mut f = probe("input", "file", false);
+        f.uname = "Clip upload".into();
+        f.facts.name = "Covering box".into(); // an element drawn over the field is never named
+        f.accept = "video/*".into();
+        assert_eq!(upload_label("~/Movies/clip.mp4", 2_621_440, &f), "~/Movies/clip.mp4, 2.5 MB, into Clip upload (takes video/*)");
+        let mut g = probe("input", "file", false);
+        g.unm = "file\u{202e}gpj.exe".into();
+        let l = upload_label(&format!("~/{}/arz-src-drizzle.mp4", "deep/".repeat(20)), 5, &g);
+        assert!(l.starts_with("~/deep/") && l.contains("\u{2026}/arz-src-drizzle.mp4, 5 bytes, into filegpj.exe") && !l.contains('\u{202e}'), "{l}");
+        assert!(upload_label("/tmp/a.txt", 1, &probe("input", "file", false)).ends_with("into a file field"));
+        // The longest label fits the bar's limit, so the bar never cuts it (it wraps).
+        let mut h = probe("input", "file", false);
+        h.uname = "n".repeat(300);
+        h.accept = "a".repeat(300);
+        for size in [1023, 999_999, crate::upload::MAX_BYTES] {
+            let l = upload_label(&format!("/{}", "x".repeat(400)), size, &h);
+            assert!(l.chars().count() <= confirm::MAX_UPLOAD_LABEL, "{} {l}", l.chars().count());
+            assert_eq!(confirm::clean(&l, confirm::MAX_UPLOAD_LABEL), l);
+        }
+        // A page's file name cannot add lines or bidi turns to the bar.
+        assert!(!upload_question("a\u{202e}b\nc.mp4", "a.test").chars().any(|c| c.is_control() || c == '\u{202e}'));
     }
 }

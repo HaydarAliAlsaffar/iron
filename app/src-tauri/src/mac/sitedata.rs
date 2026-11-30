@@ -139,12 +139,14 @@ pub fn ask_and_clear(app: &AppHandle) {
     let (app2, stamp2) = (app.clone(), stamp.clone());
     match clear_key(app, key.clone(), move || crate::menu::active_site_stamp(&app2).as_ref() == Some(&stamp2)) {
         Ok(0) => {
+            crate::sitezoom::forget(app, &key);
             note("sitedata", "nothing to clear");
             if ask {
                 let _ = super::cookies::alert(app, "Nothing to Clear", &format!("Iron has no data stored for {key}."), &[]);
             }
         }
         Ok(_) => {
+            crate::sitezoom::forget(app, &key);
             // Removal is done. Reload only the page that was asked about.
             if crate::menu::active_site_stamp(app).as_ref() != Some(&stamp) {
                 note("sitedata", "site data cleared, the tab changed, no reload");

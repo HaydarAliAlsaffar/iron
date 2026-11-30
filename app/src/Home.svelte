@@ -6,7 +6,7 @@
   import { onMount } from 'svelte';
   import { hostOf } from './util';
 
-  type Site = { url: string; title: string };
+  type Site = { url: string; title: string; icon?: string };
   type Recent = { id: number; url: string; title: string };
   type Background = { mode: string; has_photo: boolean; photo: string | null };
 
@@ -33,7 +33,14 @@
   let fileInput: HTMLInputElement | undefined;
   let pickerBox: HTMLElement | undefined;
 
-  const favorites = $derived(bookmarks.slice(0, 16));
+  // Fixed shortcuts Ali asked for (30/11/26). Generic glyphs, not the sites' logos.
+  const SHORTCUTS: Site[] = [
+    { url: 'https://www.youtube.com/', title: 'YouTube', icon: 'M6 4.5v7l6-3.5z' },
+    { url: 'https://mail.google.com/', title: 'Gmail', icon: 'M2.5 4h11v8h-11zM2.5 4.5l5.5 4.5 5.5-4.5' },
+  ];
+  const favorites = $derived(
+    [...SHORTCUTS, ...bookmarks.filter((b) => !SHORTCUTS.some((s) => host(s.url) === host(b.url)))].slice(0, 16),
+  );
   const dark = $derived(bg.mode === 'dark' || bg.mode === 'photo' || (bg.mode === 'auto' && sysDark));
   const picture = $derived(bg.mode === 'photo' && bg.photo ? bg.photo : dark ? '/home/bg-dark.jpg' : '/home/bg-light.jpg');
   const clock = $derived(now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
@@ -120,7 +127,7 @@
     <div class="grid">
       {#each sites as s (s.url)}
         <button class="tile" title={s.url} onclick={() => onopen(s.url)}>
-          <span class="box">{letter(s.url)}</span>
+          <span class="box">{#if s.icon}<svg width="28" height="28" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><path d={s.icon} /></svg>{:else}{letter(s.url)}{/if}</span>
           <span class="name">{s.title || host(s.url)}</span>
         </button>
       {/each}
@@ -143,7 +150,7 @@
         <input aria-label="Search or enter website name" placeholder="Search or enter website name" spellcheck="false" autocomplete="off" bind:value={query} />
       </form>
 
-      {#if favorites.length}{@render tiles('Favorites', favorites)}{/if}
+      {@render tiles('Favorites', favorites)}
       {#if visited.length}{@render tiles('Most visited', visited)}{/if}
       {#if recent.length}
         <section class="card list" aria-label="Recently closed">

@@ -55,6 +55,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(2);
 pub const NO_CHROME: &str = "Passwords need Google Chrome. Iron runs it hidden, with its own empty profile.";
 pub const NO_MANIFEST: &str = "Turn on Passwords in iCloud settings.";
 pub const STOPPED: &str = "Passwords stopped. Try again.";
+/// A challenge or code step got no answer: on 30/11/26 the Passwords app was waiting for the Mac password.
+pub const LOCKED: &str = "Passwords stopped. If the Passwords app asks for your Mac password, enter it, then try again.";
 pub const BUSY: &str = "Passwords are busy. Try again.";
 pub const NO_LOGIN: &str = "No saved login for this site.";
 pub const TWO_PASSWORDS: &str = "This login has more than one saved password.";
@@ -1154,7 +1156,7 @@ fn pair(h: &H) -> Result<(), &'static str> {
         }
         if !step(h, "challenge", Value::Null, deadline) {
             crate::crumbs::note("passwords", "pairing: the challenge step failed");
-            break Err(STOPPED);
+            break Err(LOCKED);
         }
         let got = wait_state(h, &["MSG1Set"], deadline.min(Instant::now() + Duration::from_secs(10)));
         if got.as_deref() != Some("MSG1Set") {
@@ -1171,7 +1173,7 @@ fn pair(h: &H) -> Result<(), &'static str> {
         drop(code);
         if !sent {
             crate::crumbs::note("passwords", "pairing: the code step failed");
-            break Err(STOPPED);
+            break Err(LOCKED);
         }
         match wait_state(h, &["SessionKeySet", "NotInSession"], deadline.min(Instant::now() + Duration::from_secs(20))).as_deref() {
             Some("SessionKeySet") => {
