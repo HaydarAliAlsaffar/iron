@@ -21,6 +21,31 @@
   // A.sw and A.sp, so there is one list). Used here only to keep secret controls out of the text,
   // the names and the screenshot; Rust still hides their values.
   var SW = A.sw || [], SP = A.sp || [];
+  // Marked fields stay secret whatever type the page gives them later ("show password", a button):
+  // the fields Iron filled a password or a code into (mac/fill.js), and the inputs this world has seen
+  // as type=password on this page (a sweep at every run, then a watch on type changes). Both sets
+  // live in this world only. A.nomark, A.noseen, A.nobutton, A.noframes: selftest controls only.
+  var FILLED = A.nomark ? null : window.__ironFilled;
+  if (!window.__ironSeen) Object.defineProperty(window, "__ironSeen", { value: { els: new WeakSet(), docs: new WeakSet() } });
+  var SEEN = A.noseen ? null : window.__ironSeen;
+  function marked(el) { return (!!FILLED && WeakSet.prototype.has.call(FILLED, el)) || (!!SEEN && WeakSet.prototype.has.call(SEEN.els, el)); }
+  // Every input that is type=password now is marked, and from now on one that stops being one is
+  // marked as it changes (a password typed by hand, then shown by the site's eye button). A page
+  // that switches before Iron's first run on it is not caught: a known limit.
+  function sweep(doc) {
+    if (!SEEN || !doc) return;
+    var add = function (e) { WeakSet.prototype.add.call(SEEN.els, e); };
+    var p = doc.querySelectorAll("input[type=password]");
+    for (var i = 0; i < p.length && i < 2000; i++) add(p[i]);
+    if (WeakSet.prototype.has.call(SEEN.docs, doc)) return;
+    WeakSet.prototype.add.call(SEEN.docs, doc);
+    new MutationObserver(function (rs) {
+      for (var j = 0; j < rs.length; j++) if (String(rs[j].oldValue || "").toLowerCase() === "password") add(rs[j].target);
+    }).observe(doc, { subtree: true, attributes: true, attributeFilter: ["type"], attributeOldValue: true });
+  }
+  sweep(document);
+  // An input's type as the secret rules see it: "password" for a marked field.
+  function typeOf(el) { return marked(el) ? "password" : W(String(el.type).toLowerCase(), 20); }
   // The same split as risk.rs `words`: humps, and between letters and digits ("CVC2" is cvc, 2).
   function words(s) { return String(s || "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([a-zA-Z])([0-9])/g, "$1 $2").replace(/([0-9])([a-zA-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean); }
   function secretRule(type, ac, name, id) {
@@ -35,6 +60,7 @@
   // the page text and out of every name, so a card number in an editable box or a selected option
   // of an expiry select never reaches Claude.
   function secretCtl(el) {
+    if (marked(el)) return true;
     var t = el.localName;
     if (t !== "input" && t !== "textarea" && t !== "select" && !el.hasAttribute("contenteditable") && !/^(textbox|combobox|searchbox|spinbutton)$/.test(el.getAttribute("role") || "")) return false;
     return secretRule(t === "input" ? el.type : "", el.getAttribute("autocomplete"), el.getAttribute("name"), el.id);
@@ -114,7 +140,8 @@
       if (by) s = by.split(/\s+/).slice(0, 5).map(function (id) { var e = document.getElementById(id); return e ? textOf(e, 100) : ""; }).join(" ");
     }
     if (!s && el.labels && el.labels.length) s = textOf(el.labels[0], 100);
-    if (!s && el.localName === "input") s = /^(button|submit|reset)$/.test(el.type) ? el.value : el.type === "image" ? el.alt : "";
+    // A marked field never names itself by its value, whatever its type now.
+    if (!s && el.localName === "input") s = marked(el) && !A.nobutton ? "" : /^(button|submit|reset)$/.test(el.type) ? el.value : el.type === "image" ? el.alt : "";
     // Never the text of a field (a textarea's text, a select's options, an editable box): that is its value.
     if (!s && !/^(textarea|select|input)$/.test(el.localName) && !el.isContentEditable) s = textOf(el, 100);
     if (!s) s = el.getAttribute("title") || el.getAttribute("placeholder") || el.getAttribute("alt") || "";
@@ -126,7 +153,8 @@
     var t = el.localName;
     if (t === "textarea") return W(el.value, 200);
     if (t === "select") return el.selectedOptions && el.selectedOptions[0] ? W(el.selectedOptions[0].text, 200) : "";
-    if (t === "input") return /^(checkbox|radio|button|submit|reset|image|file)$/.test(el.type) ? "" : W(el.value, 200);
+    // A marked field's value goes to Rust whatever its type (Rust shows "[hidden]" or "").
+    if (t === "input") return /^(checkbox|radio|button|submit|reset|image|file)$/.test(el.type) && !marked(el) ? "" : W(el.value, 200);
     return el.isContentEditable ? W(textOf(el, 200), 200) : "";
   }
 
@@ -169,8 +197,8 @@
       else if (el.hasAttribute("aria-checked")) checked = el.getAttribute("aria-checked") === "true";
       out.push({
         i: idOf(el), r: role, n: nameOf(el), v: valueOf(el),
-        t: t === "input" ? W(el.type, 20) : "", a: W(el.getAttribute("autocomplete"), 40),
-        nm: W(el.getAttribute("name"), 60), d: W(el.id, 60),
+        t: t === "input" ? typeOf(el) : "", a: W(el.getAttribute("autocomplete"), 40),
+        nm: W(el.getAttribute("name"), 60), d: W(el.id, 60), s: marked(el),
         h: t === "a" && typeof el.href === "string" ? W(el.href, 2000) : "",
         x: el.disabled === true || el.getAttribute("aria-disabled") === "true", c: checked, w: inView,
       });
@@ -179,26 +207,65 @@
   }
 
   // The on-screen boxes of secret fields that hold something, for the screenshot (Rust paints them
-  // over). ok is false if there are too many fields to be sure (the screenshot is then refused).
-  // Fields inside other sites' frames cannot be seen from here: a known limit.
+  // over). ok is false if there are too many to be sure (the screenshot is then refused). A marked
+  // field is masked whatever its type. Frames: a same-origin frame is walked the same way (its
+  // fields' boxes moved to the top page's place); another site's frame is not walked.
   function rects() {
-    var out = [], ok = true, vw = innerWidth, vh = innerHeight;
+    var out = [], ok = true, vw = innerWidth, vh = innerHeight, seen = 0, hits = 0;
     t0 = performance.now();
-    // One bounded walk over every element, with the same classifier as the text and the names
-    // (fields, selects, editable boxes and the textbox-like roles). Over 300,000 elements, or
-    // over time: not sure, so ok is false.
-    var tw = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT), seen = 0;
-    for (var el = tw.currentNode; el; el = tw.nextNode()) {
-      if (++seen > 300000 || ((seen & 255) === 0 && late())) { ok = false; break; }
-      if (!secretCtl(el)) continue;
-      var t = el.localName;
-      var has = t === "select" || (t === "input" ? !/^(button|submit|reset|image|checkbox|radio|file|hidden)$/.test(el.type) && el.value !== "" : t === "textarea" ? el.value !== "" : !!el.firstChild);
-      if (!has || !shown(el)) continue;
-      var b = el.getBoundingClientRect();
-      if (b.width <= 0 || b.height <= 0 || b.bottom <= 0 || b.right <= 0 || b.top >= vh || b.left >= vw) continue;
-      if (out.length >= 200) { ok = false; break; }
-      out.push([b.left, b.top, b.width, b.height]);
+    function push(x, y, w, h) {
+      if (w <= 0 || h <= 0 || y + h <= 0 || x + w <= 0 || y >= vh || x >= vw) return;
+      if (out.length >= 200) { ok = false; return; }
+      out.push([x, y, w, h]);
     }
+    // One bounded walk over every element of `doc` (and of the frames in it, at most 3 deep), with
+    // the same classifier as the text and the names. Over 300,000 elements, or over time: not sure.
+    function walk(doc, dx, dy, depth) {
+      var tw = doc.createTreeWalker(doc.documentElement, NodeFilter.SHOW_ELEMENT);
+      for (var el = tw.currentNode; el && ok; el = tw.nextNode()) {
+        if (++seen > 300000 || ((seen & 255) === 0 && late())) { ok = false; break; }
+        var t = el.localName;
+        if ((t === "iframe" || t === "frame") && !A.noframes) {
+          // Another site's frame is not walked: Iron fills only the top frame, and a field there
+          // that Iron never saw is the accepted limit (masking it would hide every embed).
+          var inner = null;
+          try { inner = el.contentDocument; } catch (e) { inner = null; }
+          if (!inner || !inner.documentElement || !shown(el)) continue;
+          var fb = el.getBoundingClientRect(), n0 = out.length, h0 = hits;
+          sweep(inner);
+          if (depth < 3) walk(inner, dx + fb.left + el.clientLeft, dy + fb.top + el.clientTop, depth + 1);
+          // A frame drawn at another size than its content (a transform, zoom or padding, on it or
+          // above it) would move the boxes off the fields: it is masked whole if it holds one. Too
+          // deep to walk: masked whole.
+          if (depth >= 3 || (hits > h0 && !plainBox(el, fb) && !A.nooffset)) {
+            out.length = n0;
+            push(dx + fb.left, dy + fb.top, fb.width, fb.height);
+          }
+          continue;
+        }
+        if (!secretCtl(el)) continue;
+        var has = marked(el) && !A.nobutton ? true : t === "select" || (t === "input" ? !/^(button|submit|reset|image|checkbox|radio|file|hidden)$/.test(el.type) && el.value !== "" : t === "textarea" ? el.value !== "" : !!el.firstChild);
+        if (!has || !shown(el)) continue;
+        hits++; // counted before the screen check: a box mapped wrong may fall off screen
+        var b = el.getBoundingClientRect();
+        push(dx + b.left, dy + b.top, b.width, b.height);
+      }
+    }
+    // Is the frame drawn at its own size (rendered box = content plus borders, within 1 px, and
+    // no padding)? Then its content's boxes map by a plain shift.
+    function plainBox(el, fb) {
+      var cs = getComputedStyle(el), px = function (v) { return parseFloat(v) || 0; };
+      var w = el.clientWidth + px(cs.borderLeftWidth) + px(cs.borderRightWidth), h = el.clientHeight + px(cs.borderTopWidth) + px(cs.borderBottomWidth);
+      var pad = px(cs.paddingLeft) + px(cs.paddingTop) + px(cs.paddingRight) + px(cs.paddingBottom);
+      if (pad !== 0 || Math.abs(fb.width - w) > 1 || Math.abs(fb.height - h) > 1) return false;
+      // Same size is no proof (rotate(180deg) keeps it): any transform on the frame or above it is not plain.
+      for (var a = el; a && a.nodeType === 1; a = a.parentElement) {
+        var s = a === el ? cs : getComputedStyle(a);
+        if ((s.transform && s.transform !== "none") || (s.rotate && s.rotate !== "none") || (s.scale && s.scale !== "none") || (s.zoom && s.zoom !== "1" && s.zoom !== "normal")) return false;
+      }
+      return true;
+    }
+    walk(document, 0, 0, 0);
     return { ok: ok, w: vw, h: vh, r: out };
   }
 
@@ -266,7 +333,7 @@
   // A field as Rust's rules see it: never its value, only whether it holds something. `l`: its label
   // (the target and its form's fields only).
   function fieldOf(el, l) {
-    return { t: el.localName === "input" ? W(String(el.type).toLowerCase(), 20) : el.localName, a: W(attr(el, "autocomplete"), 60), nm: W(attr(el, "name"), 60), d: W(el.id, 60), im: W(attr(el, "inputmode"), 20), l: l ? labelOf(el) : "", f: filled(el) };
+    return { t: el.localName === "input" ? typeOf(el) : el.localName, a: W(attr(el, "autocomplete"), 60), nm: W(attr(el, "name"), 60), d: W(el.id, 60), im: W(attr(el, "inputmode"), 20), l: l ? labelOf(el) : "", f: filled(el) };
   }
   // Form properties through this world's own HTMLFormElement getters: a page's <input name=method>
   // cannot stand in for them.
@@ -321,14 +388,14 @@
     if (form) {
       // A submit button's formaction and formmethod win; Enter uses the default button's.
       var src = submit ? el : defaultButton(form);
-      if (src && !submit) sub = W([nameOf(src), src.localName === "input" ? src.value : "", tokensOf(src)].join(" "), 300);
+      if (src && !submit) sub = W([nameOf(src), src.localName === "input" && !marked(src) ? src.value : "", tokensOf(src)].join(" "), 300);
       action = abs((src && attr(src, "formaction").trim()) || formGet(form, "action") || location.href);
       method = String((src && attr(src, "formmethod").trim()) || formGet(form, "method") || "get").trim().toLowerCase();
       // The form's own controls, from this world's getter: fields outside it with form="id" count.
       var ctl = formGet(form, "elements") || [];
       for (var i = 0; i < ctl.length && i < 1000; i++) {
         var c = ctl[i], cn = c.localName, ct = String(c.type || "").toLowerCase();
-        if (cn === "input" && ct === "hidden") { if (!over && attr(c, "name") === "_method") over = String(c.value).trim().toLowerCase(); continue; }
+        if (cn === "input" && ct === "hidden") { if (!over && !marked(c) && attr(c, "name") === "_method") over = String(c.value).trim().toLowerCase(); continue; }
         if (c !== el && fields.length < 50 && (cn === "textarea" || cn === "select" || (cn === "input" && !/^(button|submit|reset|image)$/.test(ct)))) fields.push(fieldOf(c, true));
       }
       // Editable boxes are not form controls: the ones inside it.
@@ -346,7 +413,7 @@
     var ce = el.isContentEditable === true;
     return {
       tag: t, me: fieldOf(el, true), role: roleOf(el), name: nameOf(el), icons: iconsOf(el),
-      value: t === "input" && /^(button|submit|reset)$/.test(el.type) ? W(el.value, 100) : "",
+      value: t === "input" && /^(button|submit|reset)$/.test(el.type) && !marked(el) ? W(el.value, 100) : "",
       tokens: tokensOf(el), href: t === "a" ? abs(attr(el, "href")) : "",
       editable: t === "textarea" || ce, field: t === "select" || (t === "input" && !/^(button|submit|reset|image)$/.test(el.type)) || t === "textarea" || ce,
       submit: submit, in_form: !!form, action: action, method: method, override_method: W(over, 20), submitter: sub,

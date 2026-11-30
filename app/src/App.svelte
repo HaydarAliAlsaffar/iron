@@ -342,7 +342,7 @@
   // The page Claude's answer belongs to changed (tab, address or document): drop the answer, also
   // while the pane is closed.
   $effect(() => {
-    const [t, u, d] = [current && !current.home ? snap.active : null, current?.url ?? '', current?.doc ?? 0];
+    const [t, u, d] = [current ? snap.active : null, current?.url ?? '', current?.doc ?? 0];
     untrack(() => leaveClaude(t, u, d));
   });
 
@@ -601,7 +601,7 @@
     {:else if pane === 'sync'}
       <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
     {:else if pane === 'claude'}
-      <ClaudePanel tab={current && !current.home ? snap.active : null} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} />
+      <ClaudePanel tab={current ? snap.active : null} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} />
     {/if}
   </aside>
 {/if}

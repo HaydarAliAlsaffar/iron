@@ -180,8 +180,11 @@ pub struct Tab {
     /// A hidden page's store number (hidden.rs), set at creation and never changed. 0 for other tabs.
     #[serde(skip)]
     store: u64,
-    /// Iron filled a password here (Phase 5 step 4), or the tab was opened by one that had. Never
-    /// cleared: the tab can never join the agent group, be used by a job or be read by Claude.
+    /// Iron filled a password here (Phase 5 step 4), or in a tab of its popup family (`seal_if_same`),
+    /// or the tab was opened by one that was. Never cleared. Claude may still use the tab
+    /// (30/11/26): agent.js hides password fields and the fields Iron filled. The tab never sleeps
+    /// (its saved form state would hold the password). Any future Claude tool that runs page script
+    /// must refuse a sealed tab.
     #[serde(skip)]
     pub sealed: bool,
     /// The tabs that opened this one as a popup, oldest first (kept after they close), so a fill
@@ -213,11 +216,19 @@ pub struct Tab {
     /// Which wake is under way (each wake gets a new number; a late answer for an old one is ignored).
     #[serde(skip)]
     wake_gen: u32,
+    /// WebKit's own popup of another tab (`popup`): it has a live `window.opener` and only it may
+    /// close itself with window.close().
+    #[serde(skip)]
+    popup: bool,
+    /// One popup's worth of permission: when a real click or key press reached this tab's page, and
+    /// the commit count then. Spent by one popup; void after a commit, a switch or ACTIVATION.
+    #[serde(skip)]
+    act: Option<(Instant, u32)>,
 }
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, job: 0, added: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0 }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, job: 0, added: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -324,6 +335,15 @@ fn op_lock(app: &AppHandle) -> MutexGuard<'_, ()> {
     app.state::<Tabs>().inner().ops.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// The operation lock if it is free now (for the main thread, which must never wait for it).
+fn try_op_lock(app: &AppHandle) -> Option<MutexGuard<'_, ()>> {
+    match app.state::<Tabs>().inner().ops.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 // Cut to at most n characters (not bytes, so a multi-byte letter is never split).
 fn cap(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
@@ -363,7 +383,10 @@ fn push(app: &AppHandle) {
         let snap = snapshot(&app);
         // The field menu's cached names go with any tab that is no longer the allowed active one.
         #[cfg(target_os = "macos")]
-        crate::mac::names::prune(&app);
+        {
+            crate::mac::names::prune(&app);
+            crate::menu::sync_clear_site(&app, &snap);
+        }
         // A Claude answer belongs to the tab you are looking at: any other active tab stops it.
         crate::claude::active_is(snap.active);
         let _ = app.emit_to(CHROME, "tabs-changed", snap);
@@ -398,6 +421,9 @@ fn webview(app: &AppHandle, id: u32) -> Result<Webview, String> {
 
 /// Top edge of the tabs: under the address bar, and under any list the chrome has open.
 fn top(app: &AppHandle) -> f64 {
+    if crate::fullscreen::active() {
+        return 0.0; // page full screen: the tab covers the toolbar (fullscreen.rs)
+    }
     with(app, |i| i.top.max(DEFAULT_TOP) + if i.overlay >= OVERLAY_FULL { 0 } else { i.overlay }) as f64
 }
 
@@ -409,6 +435,9 @@ pub fn inset_top(app: &AppHandle) -> f64 {
 
 /// Left edge of the tabs: the sidebar width when it is open.
 fn left(app: &AppHandle) -> f64 {
+    if crate::fullscreen::active() {
+        return 0.0;
+    }
     with(app, |i| i.left) as f64
 }
 
@@ -517,9 +546,8 @@ fn group_tab(t: &Tab, active: Option<u32>) -> GroupTab {
 }
 
 /// The agent group, in tab order. Tabs outside it never show up here.
-/// A sealed tab is never in it, whatever its flags say (a second wall behind `share_with`).
 pub fn group(app: &AppHandle) -> Vec<GroupTab> {
-    with(app, |i| i.tabs.iter().filter(|t| t.agent && !t.sealed).map(|t| group_tab(t, i.active)).collect())
+    with(app, |i| i.tabs.iter().filter(|t| t.agent).map(|t| group_tab(t, i.active)).collect())
 }
 
 /// Is this tab in the agent group?
@@ -567,27 +595,29 @@ pub fn fill_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool {
 }
 
 /// The last check and the seal in one step under the tab lock: if the tab is still as `spot`
-/// recorded it, it is sealed for life and this is true. Quick, memory only (the main thread calls
-/// it right before the fill script goes to WebKit).
+/// recorded it, it is marked sealed for life and this is true. Quick, memory only (the main
+/// thread calls it right before the fill script goes to WebKit).
 pub fn seal_if_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool {
     with(app, |i| {
         let same = spot_of(i, spot.id, busy).as_ref() == Ok(spot);
         if same {
-            // Popups it opened before the fill (and theirs) are sealed in the same step. Each tab the
-            // seal reaches leaves Claude's group and its job: the fields an unshare clears.
-            for t in i.tabs.iter_mut().filter(|t| !t.hidden && (t.id == spot.id || t.from.contains(&spot.id))) {
+            // Its whole popup family is sealed in the same step: popups are WebKit's own, so a page can
+            // reach its opener, the popups it opened before the fill and their other popups through
+            // window.opener and the windows window.open returned. The family: every tab whose chain
+            // shares a tab with this one's (`from` plus itself). They stay in Claude's group if they
+            // were in it (30/11/26: only password fields are hidden from Claude).
+            let fam: Vec<u32> = i.tabs.iter().find(|t| t.id == spot.id).map(|t| [t.from.as_slice(), &[t.id]].concat()).unwrap_or_default();
+            for t in i.tabs.iter_mut().filter(|t| !t.hidden && (fam.contains(&t.id) || t.from.iter().any(|f| fam.contains(f)))) {
                 t.sealed = true;
                 i.sealed_ever.insert(t.id);
-                (t.agent, t.allowed, t.once, t.frozen, t.job, t.added) = (false, None, false, false, 0, false);
-                (t.guard, t.nav_pass, t.stopped) = (None, None, None);
             }
         }
         same
     })
 }
 
-/// After a seal (called off the main thread, after the fill step): the chrome and the layout show
-/// that the sealed tabs left Claude's group.
+/// After a seal (called off the main thread, after the fill step): the chrome and the layout are
+/// drawn again.
 pub fn sealed_now(app: &AppHandle) {
     if let Err(e) = layout(app) {
         eprintln!("tabs: layout after a seal: {e}");
@@ -596,6 +626,8 @@ pub fn sealed_now(app: &AppHandle) {
 }
 
 /// Did Iron fill a password in tab `id` (or in a tab that opened it, before or after the fill)?
+/// Selftest only for now: no Claude tool runs page script, so nothing else needs to ask.
+#[cfg(feature = "selftest")]
 pub fn is_sealed(app: &AppHandle, id: u32) -> bool {
     with(app, |i| i.tabs.iter().any(|t| t.id == id && t.sealed))
 }
@@ -637,8 +669,6 @@ pub fn share_for_sidebar(app: &AppHandle, id: u32, seen: u64) -> Result<(), Stri
 }
 
 pub const SHARE_STOPPED: &str = "Claude was stopped.";
-/// Sharing (or any Claude use of) a tab Iron filled a password in.
-pub const SEALED: &str = "Iron filled a password in this tab, so Claude can't use it.";
 
 fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(), String> {
     let _op = op_lock(app);
@@ -652,9 +682,6 @@ fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(
         let n = i.tabs.iter().filter(|t| t.agent).count();
         // A hidden page is never shared or unshared: unsharing would leave it as a non-agent tab.
         let t = i.tabs.iter_mut().find(|t| t.id == id && !t.hidden).ok_or("no such tab")?;
-        if on && t.sealed {
-            return Err(SEALED.to_string());
-        }
         if t.home || t.lazy || t.asleep || t.url.is_empty() {
             return Err("That tab has no page yet.".to_string());
         }
@@ -1056,7 +1083,7 @@ pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) 
     // The store goes to `build` as it was taken here, never read back from the list, so a page torn
     // down meanwhile is never built as a normal tab: `build` refuses a store that is not live (no view,
     // an error), and a view made just before the retire loads nothing (on_navigation) and is closed.
-    let watch = match build(app, id, url, hidden.then_some((job, store))) {
+    let watch = match build(app, id, url, hidden.then_some((job, store)), None) {
         Ok(w) => w,
         Err(e) => {
             with(app, |i| i.tabs.retain(|t| t.id != id));
@@ -1084,7 +1111,7 @@ fn owned_by_caller(tab_job: u64, seen: u64) -> bool {
 /// May the call with mark `seen` act on agent tab `id` now (shared, and its owner)? Quick, memory
 /// only: the main thread asks it right before Claude's native input.
 pub fn may_act(app: &AppHandle, id: u32, seen: u64) -> bool {
-    with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent && !t.sealed && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)))
+    with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)))
 }
 
 /// Selftest only: hold `agent_navigate` before it takes the operation lock (the unshare race check).
@@ -1111,7 +1138,7 @@ pub fn agent_navigate(app: &AppHandle, id: u32, url: Url, seen: u64, once: bool)
         // claimed since the caller picked it is not navigated.
         // A hidden page whose store was torn down is not navigated (its on_navigation refuses the
         // load too, if a retire lands after this look).
-        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && !t.sealed && !t.frozen && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)).ok_or("That tab is not shared with Claude.")?;
+        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && !t.frozen && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)).ok_or("That tab is not shared with Claude.")?;
         (t.allowed, t.once) = (Some(origin), once);
         Ok(())
     })?;
@@ -1221,24 +1248,8 @@ fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>) 
     if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
         return Err(TOO_MANY.into());
     }
-    let id = with(app, |i| {
-        i.next += 1;
-        let target = url.as_str().to_string();
-        // A page Iron filled a password in may hand it to a tab it opens: that tab is sealed too.
-        let from = match opener.and_then(|o| i.tabs.iter().find(|t| t.id == o)) {
-            Some(t) => [t.from.as_slice(), &[t.id]].concat(),
-            None => chain,
-        };
-        // A tab whose opener chain holds a sealed tab, open or closed, is sealed too (a popup, or a
-        // reopened one). Under the same lock as the fill's seal, so one of the two sees the other.
-        let sealed = from.iter().any(|f| i.sealed_ever.contains(f));
-        if sealed {
-            i.sealed_ever.insert(i.next);
-        }
-        i.tabs.push(Tab { target, sealed, from, ..Tab::blank(i.next) });
-        i.next
-    });
-    let watch = match build(app, id, url, None) {
+    let id = with(app, |i| reserve(i, &url, opener, chain, false));
+    let watch = match build(app, id, url, None, None) {
         Ok(w) => w,
         Err(e) => {
             with(app, |i| i.tabs.retain(|t| t.id != id));
@@ -1251,9 +1262,35 @@ fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>) 
     Ok(id)
 }
 
+// A new tab in the list (no view yet). Under the tab lock.
+fn reserve(i: &mut Inner, url: &Url, opener: Option<u32>, chain: Vec<u32>, popup: bool) -> u32 {
+    i.next += 1;
+    let target = url.as_str().to_string();
+    // A page Iron filled a password in may hand it to a tab it opens: that tab is sealed too
+    // (it never sleeps; Claude may use it like any tab).
+    let from = match opener.and_then(|o| i.tabs.iter().find(|t| t.id == o)) {
+        Some(t) => [t.from.as_slice(), &[t.id]].concat(),
+        None => chain,
+    };
+    // A tab whose opener chain holds a sealed tab, open or closed, is sealed too (a popup, or a
+    // reopened one). Under the same lock as the fill's seal, so one of the two sees the other.
+    let sealed = from.iter().any(|f| i.sealed_ever.contains(f));
+    if sealed {
+        i.sealed_ever.insert(i.next);
+    }
+    i.tabs.push(Tab { target, sealed, from, popup, ..Tab::blank(i.next) });
+    i.next
+}
+
+#[cfg(target_os = "macos")]
+type Pre = crate::shield::TabConfig;
+#[cfg(not(target_os = "macos"))]
+type Pre = ();
+
 // Build the webview for a tab that is already in the list. Needs the operation lock. `hidden` is
 // Some((owner, store number)) for a hidden page, from the caller (open_agent), never read back.
-fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>) -> Result<Watch, String> {
+// `pre`: a popup's configuration, already made (`popup`); None for every other tab.
+fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Option<Pre>) -> Result<Watch, String> {
     let watch = Watch::start(app, id);
     let new_window_app = app.clone();
     let nav_app = app.clone();
@@ -1334,10 +1371,11 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>) -> Resu
             _ => false,
         })
         .initialization_script_for_all_frames(if no_init() { "" } else { crate::permissions::GEO_DENY_JS })
-        // The new window itself is always refused (it would be a webview with no checks).
-        // A good request becomes a normal tab instead, built by `open`.
-        .on_new_window(move |url, _| {
-            from_page(&new_window_app, id, url);
+        // A good request becomes a tab that is WebKit's own popup (`popup`), built here like any tab.
+        // The answer is always Deny; the patched runtime then hands WebKit the popup's view, if one
+        // was named. Every refusal is a plain Deny: the page gets null, nothing loads.
+        .on_new_window(move |url, features| {
+            popup(&new_window_app, id, url, features);
             NewWindowResponse::Deny
         })
         // On the Mac "Started" fires when the page commits, so the address changes only then.
@@ -1349,6 +1387,12 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>) -> Resu
             // A freeze at this commit: (commit, freeze number, was frozen, job, store number).
             let mut froze: Option<(u32, u64, bool, u64, u64)> = None;
             let (mut revive, mut title, mut quiet) = (false, String::new(), false);
+            // A new page in a full-screen tab ends the full screen (before the tab lock is taken).
+            if !done {
+                if let Some(n) = wv.label().strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) {
+                    crate::fullscreen::tab_gone(wv.app_handle(), n);
+                }
+            }
             let hidden = is_hidden;
             update(wv.app_handle(), wv.label(), |t| {
                 t.url = url.clone();
@@ -1428,7 +1472,10 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>) -> Resu
     let win = app.get_window("main").ok_or("no main window")?;
     // Mac: a configuration with the rule lists already attached, so the first load is covered.
     #[cfg(target_os = "macos")]
-    let config = crate::shield::tab_config(app, &label(id), hidden)?;
+    let config = match pre {
+        Some(c) => c,
+        None => crate::shield::tab_config(app, &label(id), hidden)?,
+    };
     #[cfg(target_os = "macos")]
     let b = b.with_webview_configuration(config.for_builder());
     // A hidden page is never focused: wry activates the app only for a visible, focused view.
@@ -1482,7 +1529,7 @@ fn materialize(app: &AppHandle, id: u32) -> Result<(), String> {
     let url = Url::parse(&target).map_err(|e| e.to_string())?;
     check_target(app, &url)?;
     let started = Instant::now();
-    let watch = build(app, id, if saved.is_some() { Url::parse("about:blank").map_err(|e| e.to_string())? } else { url }, None)?;
+    let watch = build(app, id, if saved.is_some() { Url::parse("about:blank").map_err(|e| e.to_string())? } else { url }, None, None)?;
     let wake = with(app, |i| {
         i.tabs.iter_mut().find(|t| t.id == id).map_or(0, |t| {
             t.lazy = false;
@@ -1636,13 +1683,113 @@ fn confirm_wake(app: &AppHandle, id: u32, wake: u32, expect: String) {
     });
 }
 
-/// A page asked for a new window (target=_blank, window.open). Open a tab for it, but
-/// only after a real click or key press, for a web address, from the tab the user is
-/// looking at, and not too often. Runs on the main thread (where the current event is
-/// readable), so the tab is built on another thread.
-fn from_page(app: &AppHandle, opener: u32, url: Url) {
-    // A page in the agent group never opens a tab: an agent click must not become a popup.
-    let ok = !is_agent(app, opener) && gesture_now() && active(app) == Some(opener) && check_target(app, &url).is_ok() && {
+/// How long a real click or key press lets its tab open one popup (Chromium's transient activation
+/// lasts 5 s too, so a page may wait for a fetch first). Iron's own rule, weaker than WebKit's
+/// frame-aware activation: any frame of the page may spend it, once.
+const ACTIVATION: Duration = Duration::from_secs(5);
+/// A popup from a frame of another site must follow the click this closely.
+const FRAME_ACTIVATION: Duration = Duration::from_secs(1);
+
+/// Selftest negative controls (IRON_POPUP_CONTROL): `fake` builds the tab but never hands its view
+/// to WebKit (the old refusal), `token` skips the activation rule, `close` lets any tab close itself,
+/// `frame` skips the frame rule, `reseal` leaves the closed tab out of a reopened tab's chain.
+#[cfg(feature = "selftest")]
+fn popup_control(name: &str) -> bool {
+    std::env::var("IRON_POPUP_CONTROL").is_ok_and(|v| v == name)
+}
+#[cfg(not(feature = "selftest"))]
+fn popup_control(_: &str) -> bool {
+    false
+}
+
+/// Popups that closed themselves (window.close), and close requests ignored (not a popup). For the selftest.
+pub static POPUPS_CLOSED: AtomicUsize = AtomicUsize::new(0);
+pub static CLOSES_IGNORED: AtomicUsize = AtomicUsize::new(0);
+
+/// Schemeful same-site: the same scheme and the same registrable domain, or the same host when there
+/// is none (an IP address, localhost). Pure, so it has tests.
+fn same_site(scheme: &str, host: &str, page: &Url) -> bool {
+    let norm = |h: &str| h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    let (a, b) = (norm(host), norm(page.host_str().unwrap_or("")));
+    if a.is_empty() || b.is_empty() || !scheme.eq_ignore_ascii_case(page.scheme()) {
+        return false;
+    }
+    let ip = |h: &str| h.parse::<std::net::IpAddr>().is_ok();
+    if ip(&a) || ip(&b) {
+        return a == b;
+    }
+    match (psl::domain_str(&a), psl::domain_str(&b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Is this activation still good for a popup: minted on the page that is there now, after the tab
+/// was last shown, and at most ACTIVATION ago? Pure, so it has tests.
+fn activation_fresh(act: Option<(Instant, u32)>, commits: u32, seen: Instant, now: Instant) -> bool {
+    act.is_some_and(|(at, c)| c == commits && at >= seen && now.saturating_duration_since(at) <= ACTIVATION)
+}
+
+/// May tab `opener` open a popup now? It must be the active tab, a plain visible one (never an agent,
+/// hidden, frozen, home or unbuilt tab), with a fresh activation, which this spends. Under the tab lock.
+fn may_popup(i: &mut Inner, opener: u32, now: Instant, pretend: bool) -> bool {
+    let active = i.active;
+    let Some(t) = i.tabs.iter_mut().find(|t| t.id == opener) else { return false };
+    if Some(t.id) != active || t.agent || t.hidden || t.frozen || t.home || t.lazy {
+        return false;
+    }
+    if !pretend && !activation_fresh(t.act, t.commits, t.seen, now) {
+        return false;
+    }
+    t.act = None;
+    true
+}
+
+/// A page asked for a new window (window.open, a target=_blank or named link or form). Runs on the
+/// main thread inside WebKit's call. If allowed, the new tab's view is built here, on WebKit's offered
+/// configuration (with a fresh controller, so it gets every check a tab gets), and named for the
+/// patched runtime, which hands it to WebKit. WebKit then loads the request into it itself, so the
+/// POST body, the window name and window.opener are kept. Every refusal leaves no tab and no view,
+/// and the page gets null.
+fn popup(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::NewWindowFeatures) {
+    let opened = popup_try(app, opener, url, features);
+    (if opened { &TAB_POPUPS_OPENED } else { &TAB_POPUPS_REFUSED }).fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::NewWindowFeatures) -> bool {
+    // about:blank is window.open('', name), often followed by a form posting to that name. Every later
+    // load of the popup passes its own on_navigation like any tab's.
+    let blank = url.as_str() == "about:blank";
+    if url.as_str().len() > MAX_URL || !(blank || check_target(app, &url).is_ok()) {
+        crate::crumbs::note("popup", "refused: the address is not allowed");
+        return false;
+    }
+    // The frame that asked must be the top frame, or a frame of the same site as the page there: a
+    // frame from another site (an ad, an embed) must not spend a click made on the page.
+    let page = with(app, |i| i.tabs.iter().find(|t| t.id == opener).and_then(|t| Url::parse(&t.url).ok()));
+    // A frame of another site (Canvas embeds Pearson and the UTSA hub embeds Canvas links this way)
+    // may open one only right after the click, so a slow ad script in a frame cannot spend it.
+    let src = tauri_runtime_wry::wry::new_window_source();
+    let same = match &src {
+        Some(src) => src.main_frame || page.is_some_and(|p| same_site(&src.scheme, &src.host, &p)),
+        None => false,
+    };
+    if src.is_none() && !popup_control("frame") {
+        crate::crumbs::note("popup", "refused: no source frame");
+        return false;
+    }
+    if !same && !popup_control("frame") && !with(app, |i| i.tabs.iter().any(|t| t.id == opener && t.act.is_some_and(|(at, _)| at.elapsed() <= FRAME_ACTIVATION))) {
+        crate::crumbs::note("popup", "refused: a frame of another site, too long after the click");
+        return false;
+    }
+    // Never wait here: another thread may hold the lock while it waits for this (the main) thread.
+    let Some(_op) = try_op_lock(app) else {
+        crate::crumbs::note("popup", "refused: Iron was busy with another tab change");
+        return false;
+    };
+    let pretend = gesture_for_tests() || popup_control("token");
+    let allowed = with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() < max_tabs() && may_popup(i, opener, Instant::now(), pretend)) && {
         let mut last = LAST_POPUP.lock().unwrap_or_else(|e| e.into_inner());
         let ok = last.is_none_or(|t| t.elapsed() >= POPUP_GAP);
         if ok {
@@ -1650,31 +1797,83 @@ fn from_page(app: &AppHandle, opener: u32, url: Url) {
         }
         ok
     };
-    if !ok {
-        TAB_POPUPS_REFUSED.fetch_add(1, Ordering::SeqCst);
-        return;
+    if !allowed {
+        crate::crumbs::note("popup", "refused: no fresh click in the active tab, too many tabs, or too soon after the last popup");
+        return false;
     }
+    let id = with(app, |i| reserve(i, &url, Some(opener), vec![], true));
+    // Any step that fails takes the tab back out: its view if one was made, its shield and controller
+    // entries (forget is harmless when there are none), and its place in the list.
+    let undo = || {
+        if let Some(w) = app.get_webview(&label(id)) {
+            let _ = w.close();
+        }
+        crate::shield::forget(app, &label(id));
+        with(app, |i| i.tabs.retain(|t| t.id != id));
+        push(app);
+        false
+    };
+    let opener_view = objc2::rc::Retained::as_ptr(&features.opener().webview) as *mut objc2::runtime::AnyObject;
+    crate::mac::popup::ensure_close_hook(app, opener_view); // without it window.close() just does nothing
+    let Ok(config) = crate::shield::popup_config(app, &label(id), features.opener().target_configuration.clone()) else {
+        crate::crumbs::note("popup", "failed: the popup's settings could not be made (another profile's store?)");
+        return undo();
+    };
+    // about:blank, so the runtime starts no load of its own (WebKit loads the request).
+    let Ok(watch) = build(app, id, Url::parse("about:blank").expect("about:blank parses"), None, Some(config)) else { return undo() };
+    if show_only(app, id).is_err() {
+        return undo();
+    }
+    if !popup_control("fake") {
+        tauri_runtime_wry::use_popup_webview(&label(id));
+    }
+    watch.run(app, id);
+    true
+}
+
+// shortcut: no popups on Windows yet (2c needs the WebView2 side of the runtime patch).
+#[cfg(not(target_os = "macos"))]
+fn popup_try(_: &AppHandle, _: u32, _: Url, _: tauri::webview::NewWindowFeatures) -> bool {
+    false
+}
+
+/// WebKit's window.close() for a view (mac/popup.rs, main thread). Only a tab Iron opened as a popup
+/// closes, found by its live view, through the normal close path off this thread.
+pub fn popup_closed(app: &AppHandle, view: usize) {
+    let any = popup_control("close");
+    let ids: Vec<u32> = with(app, |i| i.tabs.iter().filter(|t| (t.popup || any) && !t.lazy && !t.hidden && !t.home).map(|t| t.id).collect());
+    let hit = ids.into_iter().find(|&id| app.get_webview(&label(id)).is_some_and(|w| view_ptr(&w) == Some(view)));
+    let Some(id) = hit else {
+        CLOSES_IGNORED.fetch_add(1, Ordering::SeqCst);
+        return;
+    };
+    POPUPS_CLOSED.fetch_add(1, Ordering::SeqCst);
     let app = app.clone();
     std::thread::spawn(move || {
-        let _op = op_lock(&app);
-        if open_locked(&app, url, Some(opener), vec![]).is_ok() {
-            TAB_POPUPS_OPENED.fetch_add(1, Ordering::SeqCst);
-        } else {
-            TAB_POPUPS_REFUSED.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = close(&app, id) {
+            eprintln!("tabs: window.close of a popup: {e}");
         }
     });
 }
 
-// Was the event being handled a real mouse click or key press in the last second?
-fn gesture_now() -> bool {
+// The view's WKWebView address. Main thread (with_webview runs inline there).
+#[cfg(target_os = "macos")]
+fn view_ptr(w: &Webview) -> Option<usize> {
+    let cell = std::sync::Arc::new(AtomicUsize::new(0));
+    let c = cell.clone();
+    w.with_webview(move |pw| c.store(pw.inner() as usize, Ordering::SeqCst)).ok()?;
+    Some(cell.load(Ordering::SeqCst)).filter(|&p| p != 0)
+}
+#[cfg(not(target_os = "macos"))]
+fn view_ptr(_: &Webview) -> Option<usize> {
+    None
+}
+
+// The selftest cannot make a real click while hidden, so it can pretend there was one.
+fn gesture_for_tests() -> bool {
     #[cfg(feature = "selftest")]
-    if GESTURE_FOR_TESTS.load(Ordering::SeqCst) {
-        return true;
-    }
-    // shortcut: no gesture check on Windows yet, so popups are refused there (2c).
-    #[cfg(target_os = "macos")]
-    return crate::mac::user_gesture_now();
-    #[cfg(not(target_os = "macos"))]
+    return GESTURE_FOR_TESTS.load(Ordering::SeqCst);
+    #[cfg(not(feature = "selftest"))]
     false
 }
 
@@ -1774,6 +1973,7 @@ pub fn switch(app: &AppHandle, id: u32) -> Result<(), String> {
 
 // Needs the operation lock held.
 fn show_only(app: &AppHandle, id: u32) -> Result<(), String> {
+    crate::fullscreen::shown(app, id);
     materialize(app, id)?;
     // A home tab has no webview: every page webview is hidden and the chrome shows the home screen.
     // A hidden page is never shown, whoever asks.
@@ -1905,6 +2105,7 @@ pub fn close(app: &AppHandle, id: u32) -> Result<(), String> {
 
 // Needs the operation lock held.
 fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
+    crate::fullscreen::tab_gone(app, id);
     // Close the webview first: if that fails, the state still matches what is on screen.
     // A restored tab that was never shown has no webview to close.
     match with(app, |i| i.tabs.iter().find(|t| t.id == id).map(|t| t.lazy || t.home)) {
@@ -1967,13 +2168,47 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
 pub fn gestured(app: &AppHandle) {
     with(app, |i| {
         let active = i.active;
-        i.tabs.iter_mut().filter(|t| Some(t.id) == active).for_each(|t| t.touched = true);
+        let now = Instant::now();
+        i.tabs.iter_mut().filter(|t| Some(t.id) == active).for_each(|t| {
+            t.touched = true;
+            t.act = Some((now, t.commits));
+        });
     });
+}
+
+/// How long a click or key press can pay for a page's full-screen request (popups keep ACTIVATION).
+const FS_ACTIVATION: Duration = Duration::from_secs(1);
+
+/// Is this activation good for a full-screen request: same page, after the tab was last shown, at most
+/// FS_ACTIVATION ago? Pure, so it has tests.
+fn fs_fresh(act: Option<(Instant, u32)>, commits: u32, seen: Instant, now: Instant) -> bool {
+    act.is_some_and(|(at, c)| c == commits && at >= seen && now.saturating_duration_since(at) <= FS_ACTIVATION)
+}
+
+/// May tab `id` take the window full screen now (fullscreen.rs)? The active, plain tab, after a real
+/// click or key press on this page. The click is SPENT (one entry per click, like a popup).
+pub fn may_fullscreen(app: &AppHandle, id: u32, need_gesture: bool) -> bool {
+    with(app, |i| {
+        let active = i.active;
+        i.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| {
+            let ok = Some(t.id) == active && !(t.agent || t.hidden || t.frozen || t.home || t.lazy) && (!need_gesture || fs_fresh(t.act, t.commits, t.seen, Instant::now()));
+            if ok {
+                t.act = None;
+            }
+            ok
+        })
+    })
+}
+
+/// Drop the tab's click credit (fullscreen.rs: a leave, so the click that got the page there, or one
+/// since, never buys a second entry).
+pub fn clear_activation(app: &AppHandle, id: u32) {
+    with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.act = None));
 }
 
 /// Could this tab sleep, by what the tab list knows? Media and camera are asked later. Pure, so it has tests.
 fn may_sleep(t: &Tab, active: Option<u32>, now: Instant, idle: Duration, pressure: bool) -> bool {
-    let plain = !t.lazy && !t.asleep && !t.home && !t.hidden && !t.agent && !t.sealed && !t.frozen && !t.failed && !t.crashed && t.loaded && !t.url.is_empty();
+    let plain = !t.lazy && !t.asleep && !t.home && !t.hidden && !t.agent && !t.popup && !t.sealed && !t.frozen && !t.failed && !t.crashed && t.loaded && !t.url.is_empty();
     plain && active != Some(t.id) && !t.touched && (pressure || now.saturating_duration_since(t.seen) >= idle)
 }
 
@@ -2079,13 +2314,21 @@ fn sleep_step(app: &AppHandle, w: &Webview, ptr: *mut std::ffi::c_void, id: u32,
 pub fn reopen(app: &AppHandle) -> Result<u32, String> {
     let _op = op_lock(app);
     let (id, url, from) = with(app, |i| i.closed.pop()).ok_or("no closed tabs")?;
-    let r = Url::parse(&url).map_err(|e| e.to_string()).and_then(|u| open_locked(app, u, None, from.clone()));
+    let r = Url::parse(&url).map_err(|e| e.to_string()).and_then(|u| open_locked(app, u, None, reopen_chain(&from, id)));
     match &r {
         // Id 0: an entry from a restored session, which has no Home row of its own.
         Ok(_) => with(app, |i| i.recent.retain(|e| if id == 0 { e.url != url } else { e.id != id })),
         Err(_) => with(app, |i| i.closed.push((id, url, from))),
     }
     r
+}
+
+// A reopened tab's chain: the closed tab's own chain and the closed tab itself, so a seal on either
+// (a sealed root tab, or a popup sealed after its opener closed) comes back with it. Id 0 is a
+// restored session entry, which has no id of its own.
+fn reopen_chain(from: &[u32], id: u32) -> Vec<u32> {
+    let own = (id != 0 && !popup_control("reseal")).then_some(id);
+    from.iter().copied().chain(own).collect()
 }
 
 /// Closed tabs for the home screen, newest first.
@@ -2098,7 +2341,7 @@ pub fn recent(app: &AppHandle) -> Vec<Recent> {
 pub fn reopen_recent(app: &AppHandle, id: u32) -> Result<u32, String> {
     let _op = op_lock(app);
     let (url, from) = with(app, |i| i.recent.iter().find(|e| e.id == id).map(|e| (e.url.clone(), e.from.clone()))).ok_or("that tab is no longer in the list")?;
-    let opened = open_locked(app, Url::parse(&url).map_err(|e| e.to_string())?, None, from)?;
+    let opened = open_locked(app, Url::parse(&url).map_err(|e| e.to_string())?, None, reopen_chain(&from, id))?;
     with(app, |i| {
         i.recent.retain(|e| e.id != id);
         i.closed.retain(|c| c.0 != id);
@@ -2353,6 +2596,49 @@ pub fn reload(app: &AppHandle, id: u32) -> Result<(), String> {
 mod tests {
     use super::{cap, push_closed, push_recent, tab_may_load, Recent, CLOSED_MAX, RECENT_MAX};
     use tauri::Url;
+
+    #[test]
+    fn popup_frame_same_site() {
+        use super::{reopen_chain, same_site};
+        let p = |s: &str| Url::parse(s).unwrap();
+        assert!(same_site("https", "login.pearson.com", &p("https://mylab.pearson.com/x")), "same registrable domain");
+        assert!(same_site("https", "a.example.co.uk", &p("https://b.example.co.uk/")), "under co.uk");
+        assert!(!same_site("https", "ads.other.com", &p("https://mylab.pearson.com/")), "another site");
+        assert!(!same_site("http", "mylab.pearson.com", &p("https://mylab.pearson.com/")), "another scheme");
+        assert!(!same_site("https", "a.co.uk", &p("https://b.co.uk/")), "a public suffix is not a site");
+        assert!(same_site("http", "127.0.0.1", &p("http://127.0.0.1:8080/")), "the same IP");
+        assert!(!same_site("http", "10.0.0.1", &p("http://127.0.0.1/")), "another IP, though psl would call both 0.1");
+        assert!(!same_site("http", "localhost", &p("http://127.0.0.1/")), "a name and an IP");
+        assert!(!same_site("https", "", &p("https://a.com/")), "an opaque origin");
+        assert!(same_site("https", "WWW.Example.com.", &p("https://example.com/")), "case and a trailing dot");
+        assert_eq!(reopen_chain(&[3, 5], 9), vec![3, 5, 9], "the closed tab itself joins its chain");
+        assert_eq!(reopen_chain(&[], 0), Vec::<u32>::new(), "a restored entry has no id");
+    }
+
+    #[test]
+    fn full_screen_credit_is_one_second() {
+        use super::fs_fresh;
+        use std::time::{Duration, Instant};
+        let (seen, at) = (Instant::now(), Instant::now() + Duration::from_millis(5));
+        assert!(fs_fresh(Some((at, 1)), 1, seen, at + Duration::from_millis(900)));
+        assert!(!fs_fresh(Some((at, 1)), 1, seen, at + Duration::from_millis(1100)), "older than 1 s");
+        assert!(!fs_fresh(Some((at, 1)), 2, seen, at), "a new page");
+        assert!(!fs_fresh(None, 1, seen, at));
+    }
+
+    #[test]
+    fn popup_activation() {
+        use super::{activation_fresh, ACTIVATION};
+        use std::time::{Duration, Instant};
+        let seen = Instant::now();
+        let at = seen + Duration::from_millis(10);
+        assert!(activation_fresh(Some((at, 3)), 3, seen, at + Duration::from_secs(2)), "same page, 2 s later");
+        assert!(activation_fresh(Some((at, 3)), 3, seen, at + ACTIVATION), "at the limit");
+        assert!(!activation_fresh(Some((at, 3)), 3, seen, at + ACTIVATION + Duration::from_millis(1)), "too old");
+        assert!(!activation_fresh(Some((at, 3)), 4, seen, at), "a commit since");
+        assert!(!activation_fresh(Some((at, 3)), 3, at + Duration::from_millis(1), at + Duration::from_millis(2)), "shown again since");
+        assert!(!activation_fresh(None, 3, seen, at), "no click");
+    }
 
     #[test]
     fn the_navigation_stop() {

@@ -4,7 +4,8 @@ use objc2_app_kit::NSWindow;
 use objc2_foundation::{ns_string, NSUserDefaults};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -62,6 +63,257 @@ pub fn apply(app: &AppHandle, a: Action) {
         Action::Zoom => w.performZoom(None),
         Action::Minimize => w.performMiniaturize(None),
         Action::Nothing => {}
+    }
+}
+
+// ---- Closing the last window ----
+// Safari's way: the red button hides the window and Iron keeps running with its menu bar. A Dock click,
+// File > New Window, New Tab, Reopen Closed Tab or a link from another app shows it again.
+
+/// False in test runs: nothing is shown or focused, and no frame is saved.
+pub static REAL: AtomicBool = AtomicBool::new(false);
+
+/// Selftest negative controls (IRON_WINDOW_CONTROL): killtabs, noshow, nolinkshow, nocancel, showignore.
+#[cfg(feature = "selftest")]
+pub fn control(name: &str) -> bool {
+    std::env::var("IRON_WINDOW_CONTROL").is_ok_and(|v| v.split(',').any(|x| x == name))
+}
+#[cfg(not(feature = "selftest"))]
+pub fn control(_: &str) -> bool {
+    false
+}
+
+/// The window is hidden by a close (the selftest reads it: a hidden test window is never visible anyway).
+/// Main thread only, like `GEN`.
+pub static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// One number for the window's show and hide. MAIN THREAD ONLY (read and written there, never by a
+/// worker): a close takes a new one when the request arrives; a show takes a newer one in the same main
+/// thread step that shows the window; the hide checks it and hides in one main thread step.
+static GEN: AtomicU64 = AtomicU64::new(0);
+/// Selftest only: wait this long before a hide, so a test can put a show in the gap.
+static HOLD_HIDE_MS: AtomicU64 = AtomicU64::new(0);
+/// Selftest only: the next show fails.
+static FAIL_SHOW: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+pub fn hold_hide_for_test(ms: u64) {
+    HOLD_HIDE_MS.store(ms, Ordering::SeqCst);
+}
+#[cfg(feature = "selftest")]
+pub fn fail_next_show_for_test() {
+    FAIL_SHOW.store(true, Ordering::SeqCst);
+}
+
+/// The notification observer's token, kept to remove it. Only touched on the main thread.
+struct Token(Mutex<Option<objc2::rc::Retained<objc2::runtime::AnyObject>>>);
+// SAFETY: the token is only stored, taken and removed on the main thread (see `Closing::unobserve`).
+unsafe impl Send for Token {}
+unsafe impl Sync for Token {}
+
+/// What a close waits for before it hides: media paused in every tab (a 300 ms cap), and, if the window
+/// was full screen, the real end of the exit (NSWindowDidExitFullScreenNotification).
+struct Closing {
+    app: AppHandle,
+    gen: u64,
+    left: AtomicUsize,
+    media_left: AtomicUsize,
+    media: AtomicBool,
+    fs: AtomicBool,
+    token: Token,
+}
+
+impl Closing {
+    fn tick(&self) {
+        if self.left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let (app, gen) = (self.app.clone(), self.gen);
+            let hold = HOLD_HIDE_MS.load(Ordering::SeqCst);
+            std::thread::spawn(move || {
+                if hold > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(hold));
+                }
+                let a = app.clone();
+                let _ = app.run_on_main_thread(move || hide_if_current(&a, gen));
+            });
+        }
+    }
+    fn media_done(&self) {
+        if !self.media.swap(true, Ordering::SeqCst) {
+            self.tick();
+        }
+    }
+    fn media_one_done(&self) {
+        if self.media_left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.media_done();
+        }
+    }
+    fn fs_done(&self) {
+        if !self.fs.swap(true, Ordering::SeqCst) {
+            self.tick();
+        }
+    }
+    /// Main thread: take the observer away (after it fired, or after the wait ran out).
+    fn unobserve(&self) {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject};
+        let Some(tok) = self.token.0.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        // SAFETY: documented Foundation call with the token addObserverForName returned.
+        unsafe {
+            if let Some(cls) = AnyClass::get(c"NSNotificationCenter") {
+                let nc: Retained<AnyObject> = msg_send![cls, defaultCenter];
+                let _: () = msg_send![&*nc, removeObserver: &*tok];
+            }
+        }
+    }
+}
+
+/// The close request (red button, Cmd+Shift+W), on the main thread. Safari's way: the window only hides.
+/// Tabs and pages stay, so the normal session saves keep the real tabs. Playing media is paused first
+/// (all frames, WebKit's own call). A full-screen window hides only after macOS finished leaving full
+/// screen; if that never happens the window is left as it is. A show that comes meanwhile cancels the hide.
+pub fn close_window(app: &AppHandle) {
+    if control("killtabs") {
+        for (k, w) in app.webviews() {
+            if k.starts_with("tab-") {
+                let _ = w.close();
+            }
+        }
+    }
+    let Some(win) = app.get_window("main") else { return };
+    let full = win.is_fullscreen().unwrap_or(false);
+    let tabs: Vec<_> = app.webviews().into_iter().filter(|(k, _)| k.starts_with("tab-")).map(|(_, w)| w).collect();
+    let c = Arc::new(Closing {
+        app: app.clone(),
+        gen: GEN.fetch_add(1, Ordering::SeqCst) + 1,
+        left: AtomicUsize::new(if full { 2 } else { 1 }),
+        media_left: AtomicUsize::new(tabs.len()),
+        media: AtomicBool::new(false),
+        fs: AtomicBool::new(!full),
+        token: Token(Mutex::new(None)),
+    });
+    if full {
+        observe_exit_fullscreen(&win, &c);
+        if win.set_fullscreen(false).is_err() {
+            crate::crumbs::note("window", "leaving full screen failed, the window stays");
+            c.unobserve();
+        } else {
+            let (c2, a) = (c.clone(), app.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                // No notification in 10 s: do not hide, leave the window as it is.
+                let _ = a.run_on_main_thread(move || {
+                    if !c2.fs.load(Ordering::SeqCst) {
+                        crate::crumbs::note("window", "full screen exit did not finish, the window stays");
+                        c2.unobserve();
+                    }
+                });
+            });
+        }
+    }
+    if tabs.is_empty() {
+        c.media_done();
+    }
+    for w in tabs {
+        let c1 = c.clone();
+        // An error here leaves this tab pending: the 300 ms cap below ends the wait.
+        let _ = w.with_webview(move |pw| pause_all(pw.inner(), c1));
+    }
+    let c3 = c.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        c3.media_done();
+    });
+}
+
+/// WebKit pauses all media in all frames of this tab, then calls back on the main thread.
+fn pause_all(ptr: *mut std::ffi::c_void, c: Arc<Closing>) {
+    use objc2_web_kit::WKWebView;
+    // SAFETY: `ptr` is the tab's WKWebView, given by `with_webview` on the main thread and alive for the
+    // call; the block is copied by WebKit and holds only an Arc.
+    let Some(wk) = (unsafe { ptr.cast::<WKWebView>().as_ref() }) else { return };
+    let c1 = c.clone();
+    let done = block2::RcBlock::new(move || c1.media_one_done());
+    unsafe { wk.pauseAllMediaPlaybackWithCompletionHandler(Some(&done)) };
+}
+
+/// Tell `c` when this window finished leaving full screen, once; then the observer is removed.
+fn observe_exit_fullscreen(win: &tauri::Window, c: &Arc<Closing>) {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+    let Ok(p) = win.ns_window() else { return };
+    let c1 = c.clone();
+    let block = block2::RcBlock::new(move |_n: *mut AnyObject| {
+        c1.fs_done();
+        c1.unobserve();
+    });
+    // SAFETY: documented Foundation calls. `p` is the live NSWindow (main thread); the center copies the
+    // block and the token it returns is kept in `c` and removed on the main thread.
+    unsafe {
+        let Some(cls) = AnyClass::get(c"NSNotificationCenter") else { return };
+        let nc: Retained<AnyObject> = msg_send![cls, defaultCenter];
+        let name = NSString::from_str("NSWindowDidExitFullScreenNotification");
+        let nil: *const AnyObject = std::ptr::null();
+        let tok: Retained<AnyObject> = msg_send![&*nc, addObserverForName: &*name, object: p as *mut AnyObject, queue: nil, usingBlock: &*block];
+        *c.token.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tok);
+    }
+}
+
+/// Main thread: hide, unless a later show took a newer generation. The check and the hide are one step.
+fn hide_if_current(app: &AppHandle, gen: u64) {
+    if GEN.load(Ordering::SeqCst) != gen {
+        return;
+    }
+    HIDDEN.store(true, Ordering::SeqCst);
+    if let Some(w) = app.get_window("main") {
+        let _ = w.hide();
+    }
+}
+
+/// Main thread: take a newer generation and show the window, in one step. The result is the real one.
+fn show_on_main(app: &AppHandle) -> Result<(), String> {
+    if control("noshow") {
+        return Ok(());
+    }
+    if !control("nocancel") {
+        GEN.fetch_add(1, Ordering::SeqCst);
+    }
+    if FAIL_SHOW.swap(false, Ordering::SeqCst) {
+        return Err("the window could not be shown".into());
+    }
+    let w = app.get_window("main").ok_or("there is no window")?;
+    HIDDEN.store(false, Ordering::SeqCst);
+    if REAL.load(Ordering::SeqCst) {
+        w.unminimize().map_err(|e| e.to_string())?;
+        w.show().map_err(|e| e.to_string())?;
+        w.set_focus().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Show the window again and wait for the answer, so the caller's tab action comes after it. Works from
+/// any thread (on the main thread it runs at once). Err (no window, a failed call, queue failure, or no
+/// answer in 5 s): the caller must not run its action. A fixed-text crumb is left.
+pub fn show(app: &AppHandle) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let a = app.clone();
+    let r = match app.run_on_main_thread(move || {
+        let _ = tx.send(show_on_main(&a));
+    }) {
+        Ok(()) => rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|_| Err("no answer".into())),
+        Err(_) => Err("queue failed".into()),
+    };
+    if r.is_err() {
+        crate::crumbs::note("window", "show failed");
+    }
+    r
+}
+
+/// The Dock icon was clicked (runs on the main thread already: shows right here).
+pub fn reopen(app: &AppHandle) {
+    if show_on_main(app).is_err() {
+        crate::crumbs::note("window", "show failed");
     }
 }
 

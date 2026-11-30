@@ -1,0 +1,58 @@
+--- a/src/lib.rs	2006-07-23 20:21:28
++++ b/src/lib.rs	2026-11-29 18:37:12
+@@ -436,7 +436,23 @@
+ }
+ 
+ pub struct WindowsStore(pub RefCell<BTreeMap<WindowId, WindowWrapper>>);
++
++// Iron patch (popups): an `on_new_window` handler may build a child webview on the offered
++// WebKit configuration, name it here and return Deny. The new window is then that webview.
++// Without this patch the same handler denies the popup (fail closed).
++#[cfg(target_os = "macos")]
++thread_local! {
++  static POPUP_WEBVIEW: RefCell<Option<String>> = const { RefCell::new(None) };
++}
+ 
++/// Iron patch: inside an `on_new_window` handler (main thread, macOS), after building a child
++/// webview with the opener's `target_configuration`, hand that webview to WebKit by its label.
++/// The handler must then return Deny. Ignored anywhere else.
++#[cfg(target_os = "macos")]
++pub fn use_popup_webview(label: &str) {
++  POPUP_WEBVIEW.with(|p| *p.borrow_mut() = Some(label.to_string()));
++}
++
+ // Deliberately does not borrow the inner `RefCell`: formatting can happen re-entrantly
+ // while the store is already borrowed (e.g. from an event loop callback),
+ // which would panic with "already borrowed".
+@@ -4841,6 +4857,8 @@
+       let Ok(url) = url.parse() else {
+         return wry::NewWindowResponse::Deny;
+       };
++      #[cfg(target_os = "macos")]
++      POPUP_WEBVIEW.with(|p| p.borrow_mut().take());
+       let response = new_window_handler(
+         url,
+         tauri_runtime::webview::NewWindowFeatures::new(
+@@ -4856,6 +4874,22 @@
+           },
+         ),
+       );
++      // Iron patch: a named child webview replaces a Deny; a missing one stays denied.
++      #[cfg(target_os = "macos")]
++      if let Some(label) = POPUP_WEBVIEW.with(|p| p.borrow_mut().take()) {
++        if matches!(response, tauri_runtime::webview::NewWindowResponse::Deny) {
++          let windows = context.main_thread.windows.0.borrow();
++          let found = windows
++            .values()
++            .flat_map(|w| w.webviews.iter())
++            .find(|w| w.label == label)
++            .map(|w| wry::WebViewExtMacOS::webview(&**w).as_super().into());
++          return match found {
++            Some(webview) => wry::NewWindowResponse::Create { webview },
++            None => wry::NewWindowResponse::Deny,
++          };
++        }
++      }
+       match response {
+         tauri_runtime::webview::NewWindowResponse::Allow => wry::NewWindowResponse::Allow,
+         #[cfg(desktop)]

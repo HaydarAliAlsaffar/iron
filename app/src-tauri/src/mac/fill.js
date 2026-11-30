@@ -24,8 +24,12 @@
 // CODE true (Phase 6 step 4): PASS is a verification code for the pinned code field (field.js kind
 // "code"). Only 4 to 10 ASCII digits go in, only into that field, only if its pin holds right now
 // ("filled:c"), and never more digits than its maxlength; anything else is "moved". Never Enter, never a submit.
+// Every field that gets a password or a code goes into window.__ironFilled (this world only, so the
+// page cannot see or change it). agent.js hides those fields from Claude whatever type they have later.
 (function (ORIGIN, USER, PASS, PIN, CODE) {
   if (window.top !== window || location.origin !== ORIGIN) return "origin";
+  if (!window.__ironFilled) Object.defineProperty(window, "__ironFilled", { value: new WeakSet() });
+  var secret = function (el) { WeakSet.prototype.add.call(window.__ironFilled, el); };
   var get = function (proto, name) { return Object.getOwnPropertyDescriptor(proto, name).get; };
   var qsa = Document.prototype.querySelectorAll;
   var active = get(Document.prototype, "activeElement");
@@ -64,6 +68,7 @@
     // A field with a maxlength shorter than the code would hold a cut code: nothing goes in.
     var ml = maxOf.call(c.code);
     if (ml >= 0 && PASS.length > ml) return used("moved");
+    secret(c.code);
     put(c.code, PASS);
     return used("filled:c");
   }
@@ -131,6 +136,7 @@
   // document (not moved into a frame or out of the page) and still of its type (`still`).
   // The password first: no page code has run since it was picked.
   if (!still(pw, /^password$/)) return used("moved");
+  secret(pw);
   put(pw, PASS);
   if (!user || !still(user, /^(text|email|tel)$/)) return used("filled:1");
   if (F) {

@@ -868,9 +868,16 @@ fn link(s: &str) -> String {
     safe_url(s)
 }
 
-/// What agent.js is told about secret names (one list for Rust and the script).
+/// What agent.js is told about secret names (one list for Rust and the script), and in a selftest
+/// build the negative controls that switch one of its marks off.
 fn secret_args() -> Value {
-    json!({"sw": SECRET_WORDS, "sp": SECRET_PARTS})
+    let mut a = json!({"sw": SECRET_WORDS, "sp": SECRET_PARTS});
+    for (flag, what) in [("nomark", "mark"), ("noseen", "seen"), ("nobutton", "button"), ("noframes", "frames"), ("nooffset", "offset")] {
+        if pw_control(what) {
+            a[flag] = Value::Bool(true);
+        }
+    }
+    a
 }
 
 // What mac/agent.js sends back. Every string is the page's; every number and flag is checked or cut here.
@@ -888,6 +895,9 @@ struct RawEl {
     x: bool,
     c: Option<bool>,
     w: bool,
+    /// Marked by agent.js (Iron filled it, or it was type=password on this page): always secret.
+    #[serde(default)]
+    s: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -918,15 +928,30 @@ struct RawScrolled {
     s: RawPos,
 }
 
+/// What a secret field's value becomes for Claude.
+pub const HIDDEN: &str = "[hidden]";
+
+/// Selftest negative control `IRON_PW_CONTROL=<what>`. Always false in a normal build.
+pub fn pw_control(what: &str) -> bool {
+    cfg!(feature = "selftest") && std::env::var("IRON_PW_CONTROL").is_ok_and(|v| v == what)
+}
+
 fn element_json(e: &RawEl, nav: u64) -> Value {
-    let value = if is_secret_field(&e.t, &e.a, &e.nm, &e.d) {
-        if e.v.is_empty() { "" } else { "[hidden]" }.to_string()
+    // A marked field (agent.js `s`: Iron filled it, or it was type=password on this page) is secret
+    // whatever its type now. agent.js sends its value whatever its type, so a filled one shows
+    // "[hidden]" and an empty one "". It keeps its label ("Confirm password"), but as a button (a
+    // button input names itself by its value) it has no name at all.
+    let off = pw_control("redact");
+    let secret = (e.s || is_secret_field(&e.t, &e.a, &e.nm, &e.d)) && !off;
+    let value = if secret {
+        if e.v.is_empty() { "" } else { HIDDEN }.to_string()
     } else {
         clean(&e.v, MAX_VALUE)
     };
     let role = ROLES.iter().find(|r| **r == e.r).copied().unwrap_or("generic");
     // A secret field never shows its value through its name either.
-    let name = if is_secret_field(&e.t, &e.a, &e.nm, &e.d) && !e.v.is_empty() && e.n.contains(&e.v) { String::new() } else { clean(&e.n, MAX_NAME) };
+    let names_by_value = !pw_control("button") && secret && ((e.s && e.r == "button") || (!e.v.is_empty() && e.n.contains(&e.v)));
+    let name = if names_by_value { String::new() } else { clean(&e.n, MAX_NAME) };
     json!({"id": format!("{nav}.{}", e.i), "role": role, "name": name, "value": value, "href": link(&e.h), "disabled": e.x, "checked": e.c, "in_view": e.w})
 }
 
@@ -1115,8 +1140,9 @@ fn run_job(
 ) -> Result<(u64, String), &'static str> {
     let (tx, rx) = std::sync::mpsc::channel();
     let label = format!("tab-{tab}");
-    args["sw"] = secret_args()["sw"].clone();
-    args["sp"] = secret_args()["sp"].clone();
+    if let (Some(a), Value::Object(extra)) = (args.as_object_mut(), secret_args()) {
+        a.extend(extra);
+    }
     hold(&HOLD_BEFORE_MS);
     let (app2, b, gen, conn) = (app.clone(), b.clone(), b.gen, conn_of(seen));
     app.run_on_main_thread(move || {
@@ -2280,7 +2306,7 @@ mod tests {
         assert!(!is_secret_field("text", "email", "email", "email"));
         assert!(!is_secret_field("search", "", "", ""));
         // The masked value never shows; an empty one stays empty so Claude can see it is blank.
-        let el = |v: &str, t: &str, nm: &str| RawEl { i: 3, r: "textbox".into(), n: "Code".into(), v: v.into(), t: t.into(), a: String::new(), nm: nm.into(), d: String::new(), h: String::new(), x: false, c: None, w: true };
+        let el = |v: &str, t: &str, nm: &str| RawEl { i: 3, r: "textbox".into(), n: "Code".into(), v: v.into(), t: t.into(), a: String::new(), nm: nm.into(), d: String::new(), h: String::new(), x: false, c: None, w: true, s: false };
         assert_eq!(element_json(&el("hunter2", "password", ""), 1)["value"], "[hidden]");
         assert_eq!(element_json(&el("", "password", ""), 1)["value"], "");
         assert_eq!(element_json(&el("4111", "text", "card_no"), 1)["value"], "[hidden]");
@@ -2289,6 +2315,18 @@ mod tests {
         let mut leaky = el("hunter2", "password", "");
         leaky.n = "hunter2".into();
         assert_eq!(element_json(&leaky, 1)["name"], "");
+        // A marked field (Iron filled it, or it was a password field) is hidden whatever its type now.
+        let marked = |v: &str, t: &str, r: &str, n: &str| RawEl { s: true, r: r.into(), n: n.into(), ..el(v, t, "q") };
+        let j = element_json(&marked("hunter2", "password", "textbox", "Password"), 1);
+        assert_eq!((j["value"].as_str(), j["name"].as_str()), (Some("[hidden]"), Some("Password")));
+        // Empty stays "", and a text field keeps its label so Claude can tell what it is.
+        let j = element_json(&marked("", "text", "textbox", "Confirm password"), 1);
+        assert_eq!((j["value"].as_str(), j["name"].as_str()), (Some(""), Some("Confirm password")));
+        let j = element_json(&marked("hunter2", "text", "textbox", "Confirm password"), 1);
+        assert_eq!((j["value"].as_str(), j["name"].as_str()), (Some("[hidden]"), Some("Confirm password")));
+        // A button input names itself by its value, which agent.js cuts differently: no name at all.
+        let j = element_json(&marked("hunter2", "button", "button", "hunter2 and mo"), 1);
+        assert_eq!((j["value"].as_str(), j["name"].as_str()), (Some("[hidden]"), Some("")));
     }
 
     #[test]

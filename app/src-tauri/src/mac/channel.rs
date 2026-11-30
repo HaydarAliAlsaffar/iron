@@ -192,7 +192,9 @@ pub fn wants_watchdog(url: &str) -> bool {
 }
 
 fn script(nav: u64, mode: &str) -> String {
-    format!("{JS}({nav},{})", serde_json::to_string(mode).unwrap_or_default())
+    // Selftest control: the text walk reads textareas again.
+    let js = if crate::agent_tools::pw_control("textarea") { JS.replace(", textarea: 1 }", " }") } else { JS.to_string() };
+    format!("{js}({nav},{})", serde_json::to_string(mode).unwrap_or_default())
 }
 
 struct Tab {
@@ -473,6 +475,10 @@ pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<R
             Err(e) => return drop(reply.send(Err(e))),
         };
         let (first_text, mask) = mask;
+        #[cfg(feature = "selftest")]
+        {
+            *LAST_RECTS.lock().unwrap_or_else(|e| e.into_inner()) = mask.rects.clone();
+        }
         let v3 = v2b.clone();
         shot_hold();
         let r2 = reply.clone();
@@ -506,6 +512,10 @@ pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<R
         }
     });
 }
+
+/// Selftest only: the boxes the last screenshot painted over (CSS px of the view).
+#[cfg(feature = "selftest")]
+pub static LAST_RECTS: std::sync::Mutex<Vec<[f64; 4]>> = std::sync::Mutex::new(Vec::new());
 
 /// Selftest only: hold the picture chain (main thread) after the first look and before the picture,
 /// how many times it was held, and how many later steps (picture, second look) went to WebKit.

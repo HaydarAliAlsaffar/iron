@@ -4,7 +4,7 @@
 // On Windows CmdOrCtrl means Ctrl.
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Url, Wry};
@@ -17,6 +17,7 @@ pub type Shortcut = (&'static str, &'static str, &'static str, bool);
 pub const SHORTCUTS: &[Shortcut] = &[
     ("new_tab", "New Tab", "CmdOrCtrl+T", true),
     ("reopen_tab", "Reopen Closed Tab", "CmdOrCtrl+Shift+T", true),
+    ("new_window", "New Window", "CmdOrCtrl+N", true),
     ("close_tab", "Close Tab", "CmdOrCtrl+W", true),
     // Window item: the standard Mac shortcut for closing the window. Cmd+W stays "close the tab".
     ("close_window", "Close Window", "CmdOrCtrl+Shift+W", true),
@@ -56,6 +57,9 @@ pub const SHORTCUTS: &[Shortcut] = &[
 ];
 
 const DARK_PAGES: &str = "dark_pages";
+/// History > Clear Data for This Site (mac/sitedata.rs). Enabled only while a web tab is shown.
+#[cfg(target_os = "macos")]
+const CLEAR_SITE: &str = "clear_site";
 /// View > Sleep Background Tabs (sleep.rs). Off by default.
 #[cfg(target_os = "macos")]
 pub const SLEEP_TABS: &str = "sleep_tabs";
@@ -166,7 +170,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &PredefinedMenuItem::bring_all_to_front(app, None)?,
         ],
     )?;
-    let file = submenu(app, "File", &["new_tab", "reopen_tab", "close_tab", "close_window", "focus_address", "bookmark", "print"])?;
+    let file = submenu(app, "File", &["new_window", "new_tab", "reopen_tab", "close_tab", "close_window", "focus_address", "bookmark", "print"])?;
     // Only Ali's own click reaches this item: no command or agent tool can start an import.
     #[cfg(target_os = "macos")]
     {
@@ -180,6 +184,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         file.append(&Submenu::with_id(app, PROFILE_MENU, "Profile", true)?)?;
         file.append(&Submenu::with_id(app, SYNC_MENU, "Sync", true)?)?;
     }
+    let history = submenu(app, "History", &["back", "forward", "history"])?;
+    #[cfg(target_os = "macos")]
+    {
+        history.append(&sep()?)?;
+        history.append(&MenuItem::with_id(app, CLEAR_SITE, "Clear Data for This Site\u{2026}", false, None::<&str>)?)?;
+    }
     Menu::with_items(
         app,
         &[
@@ -187,7 +197,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &file,
             &edit,
             &view,
-            &submenu(app, "History", &["back", "forward", "history"])?,
+            &history,
             &submenu(
                 app,
                 "Tabs",
@@ -206,6 +216,19 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 pub fn sync_anysite(app: &AppHandle) {
     if let Some(c) = check_item(app, crate::grants::ANYSITE_MENU) {
         let _ = c.set_checked(crate::grants::anysite());
+    }
+}
+
+/// Enable History > Clear Data for This Site only while the shown tab is a web page. Called whenever the tab list changes; the item is only touched when the answer changes.
+#[cfg(target_os = "macos")]
+pub fn sync_clear_site(app: &AppHandle, snap: &crate::tabs::Snapshot) {
+    static LAST: AtomicBool = AtomicBool::new(false);
+    let on = site_in(snap).is_some();
+    if LAST.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    if let Some(i) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(CLEAR_SITE)?.as_menuitem().cloned())) {
+        let _ = i.set_enabled(on);
     }
 }
 
@@ -362,6 +385,13 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
         std::thread::spawn(move || if reload { crate::userscripts::reload(&app) } else { crate::userscripts::open_folder() });
         return true;
     }
+    // The question waits for Ali: a thread of its own.
+    #[cfg(target_os = "macos")]
+    if id == CLEAR_SITE {
+        let app = app.clone();
+        std::thread::spawn(move || crate::mac::sitedata::ask_and_clear(&app));
+        return true;
+    }
     // Profile items show alerts that wait for Ali: a thread of their own.
     #[cfg(target_os = "macos")]
     if id.starts_with(PROFILE_USE) || id == PROFILE_NEW || id.starts_with(PROFILE_DELETE) {
@@ -453,7 +483,7 @@ pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String>
     let tab = crate::tabs::snapshot(app).tabs.into_iter().find(|t| t.id == id).ok_or("no such tab")?;
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let (to, text) = if tab.agent { ("off", "Stop Sharing with Claude") } else { ("on", "Share with Claude") };
-    let item = MenuItem::with_id(app, format!("share:{seq}:{id}:{to}"), text, !tab.home && !tab.lazy && !tab.sealed, None::<&str>).map_err(|e| e.to_string())?;
+    let item = MenuItem::with_id(app, format!("share:{seq}:{id}:{to}"), text, !tab.home && !tab.lazy, None::<&str>).map_err(|e| e.to_string())?;
     let menu = Menu::with_items(app, &[&item]).map_err(|e| e.to_string())?;
     *TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id));
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
@@ -465,8 +495,18 @@ fn log_choice(id: &str, latest: u64) -> bool {
 }
 
 /// The active tab and the http(s) host it shows right now.
-fn active_site(app: &AppHandle) -> Option<(u32, String)> {
+pub fn active_site(app: &AppHandle) -> Option<(u32, String)> {
+    site_in(&crate::tabs::snapshot(app))
+}
+
+/// The shown web tab, its host and how many pages it has committed (a changed count means it navigated).
+pub fn active_site_stamp(app: &AppHandle) -> Option<(u32, String, u32)> {
     let snap = crate::tabs::snapshot(app);
+    let (id, host) = site_in(&snap)?;
+    Some((id, host, snap.tabs.iter().find(|t| t.id == id)?.commits))
+}
+
+fn site_in(snap: &crate::tabs::Snapshot) -> Option<(u32, String)> {
     let t = snap.tabs.iter().find(|t| Some(t.id) == snap.active)?;
     let u = Url::parse(&t.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
     Some((t.id, u.host_str()?.to_ascii_lowercase()))
@@ -649,13 +689,25 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             sync_sleep(app);
             r
         }
+        // One window in Iron: show it (it may have been closed, which only hides it), or bring it forward.
+        "new_window" => {
+            #[cfg(target_os = "macos")]
+            crate::mac::window::show(app)?;
+            Ok(())
+        }
         "new_tab" => {
+            #[cfg(target_os = "macos")]
+            show_or_skip(app)?;
             tabs::open_home(app)?;
             focus_address(app)
         }
-        "reopen_tab" => tabs::reopen(app).map(|_| ()),
+        "reopen_tab" => {
+            #[cfg(target_os = "macos")]
+            show_or_skip(app)?;
+            tabs::reopen(app).map(|_| ())
+        }
         "close_tab" => tabs::close_active(app),
-        // Closing the only window quits Iron, as the red button does (tabs are saved at exit).
+        // The same as the red button: the window closes, Iron keeps running (mac/window.rs).
         "close_window" => app.get_window("main").map_or(Ok(()), |w| w.close().map_err(|e| e.to_string())),
         "focus_address" => focus_address(app),
         "downloads" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
@@ -686,6 +738,16 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             Some(n) if (1..=8).contains(&n) => tabs::nth(app, Some(n - 1)),
             _ => Ok(()), // disabled items (inspect)
         },
+    }
+}
+
+/// Show the window before a tab action. If it can not be shown the action is skipped (the test control
+/// `showignore` runs it anyway).
+#[cfg(target_os = "macos")]
+fn show_or_skip(app: &AppHandle) -> Result<(), String> {
+    match crate::mac::window::show(app) {
+        Err(_) if !crate::mac::window::control("showignore") => Err("the window could not be shown".into()),
+        _ => Ok(()),
     }
 }
 

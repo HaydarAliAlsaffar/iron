@@ -239,6 +239,15 @@ pub fn close(app: &AppHandle, refocus: bool, gen: u64) {
     let _ = app.emit_to(CHROME, "overlay-close", serde_json::json!({ "refocus": refocus, "gen": gen }));
 }
 
+/// Keep popover `gen` on screen through clicks on the page (fullscreen.rs: its notice must stay its
+/// full time). Only Rust closes it then. A newer popover is not touched.
+pub fn pin(gen: u64) {
+    let mut s = st();
+    if gen == generation() && s.want {
+        s.page_closes = false;
+    }
+}
+
 /// What the popover page shows now (it asks once when it loads, in case it missed the event).
 pub fn state() -> Option<Value> {
     st().spec.clone()

@@ -58,6 +58,14 @@ pub fn add(c: &Connection, url: &str, title: &str, at_ms: i64) -> rusqlite::Resu
         return Err(rusqlite::Error::InvalidParameterName("bad bookmark".into()));
     }
     let tx = write_tx(c)?;
+    let id = insert_in(&tx, url, title, at_ms)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// The body of `add`, inside the caller's transaction (also the sync record). Over the cap, a new
+/// address fails with StatementChangedRows(0) before anything is written.
+fn insert_in(tx: &Transaction, url: &str, title: &str, at_ms: i64) -> rusqlite::Result<i64> {
     let count: i64 = tx.query_row("SELECT count(*) FROM bookmarks", [], |r| r.get(0))?;
     let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)", [url], |r| r.get(0))?;
     if count >= MAX_BOOKMARKS && !known {
@@ -68,10 +76,32 @@ pub fn add(c: &Connection, url: &str, title: &str, at_ms: i64) -> rusqlite::Resu
          ON CONFLICT(url) DO UPDATE SET title = excluded.title",
         params![url, title, at_ms],
     )?;
-    crate::sync::record_add(&tx, url, title, at_ms)?;
-    let id = tx.query_row("SELECT id FROM bookmarks WHERE url = ?1", [url], |r| r.get(0))?;
+    crate::sync::record_add(tx, url, title, at_ms)?;
+    tx.query_row("SELECT id FROM bookmarks WHERE url = ?1", [url], |r| r.get(0))
+}
+
+/// Import: add every (url, title, at_ms) not bookmarked yet, in ONE transaction with the same sync
+/// records `add` writes. Returns (added, skipped); skipped are known addresses and ones over the cap.
+/// Any other error, or passing `deadline`, rolls everything back and is returned: no half imports.
+pub fn add_batch(c: &Connection, items: &[(String, String, i64)], deadline: std::time::Instant) -> rusqlite::Result<(usize, usize)> {
+    let tx = write_tx(c)?;
+    let (mut added, mut skipped) = (0, 0);
+    for (url, title, at) in items {
+        if std::time::Instant::now() > deadline {
+            return Err(rusqlite::Error::InvalidParameterName("import took too long".into()));
+        }
+        if valid(url, title).is_err() || tx.query_row("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)", [url], |r| r.get::<_, bool>(0))? {
+            skipped += 1;
+            continue;
+        }
+        match insert_in(&tx, url, title, *at) {
+            Ok(_) => added += 1,
+            Err(rusqlite::Error::StatementChangedRows(0)) => skipped += 1,
+            Err(e) => return Err(e),
+        }
+    }
     tx.commit()?;
-    Ok(id)
+    Ok((added, skipped))
 }
 
 pub fn remove(c: &Connection, id: i64) -> rusqlite::Result<usize> {

@@ -121,6 +121,34 @@ pub fn new_config(label: &str, hidden: Option<(u64, u64)>) -> Option<Retained<WK
             let store = super::stores::profile_store(mtm)?;
             config.setWebsiteDataStore(&store);
         }
+        attach(&config, label, hidden, mtm);
+        Some(config)
+    }
+}
+
+/// A popup (tabs.rs `popup`): WebKit's offered configuration, which must be used as it is (it ties
+/// the new view to its opener). It carries the opener's controller, so the popup gets a fresh one
+/// with everything a new tab gets. False (no popup) unless the offered store is the running
+/// profile's own store, the one every visible tab has. Main thread.
+pub fn popup_config(label: &str, config: &WKWebViewConfiguration) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    // SAFETY: main thread; reads, one plain object creation and one setter.
+    unsafe {
+        let Some(store) = super::stores::profile_store(mtm) else { return false };
+        if Retained::as_ptr(&config.websiteDataStore()) != Retained::as_ptr(&store) {
+            return false;
+        }
+        config.setUserContentController(&WKUserContentController::new(mtm));
+    }
+    attach(config, label, None, mtm);
+    true
+}
+
+// The rule lists, the dark and user scripts, the bridge and the field watch, on the controller of
+// a new tab's configuration, and the tab's entry. Main thread.
+fn attach(config: &WKWebViewConfiguration, label: &str, hidden: Option<(u64, u64)>, mtm: MainThreadMarker) {
+    // SAFETY: main thread; plain object creation and reads.
+    unsafe {
         let ucc = config.userContentController();
         LISTS.with(|l| {
             for list in l.borrow().iter().flatten() {
@@ -136,13 +164,16 @@ pub fn new_config(label: &str, hidden: Option<(u64, u64)>) -> Option<Retained<WK
             ucc.addUserScript(s);
         }
         super::channel::attach(label, &ucc, mtm); // the private-world bridge (channel.rs)
+        // Page full screen inside the Iron window, never WebKit's own window (pagefs.rs).
+        if hidden.is_none() {
+            super::pagefs::attach(config, label, mtm);
+        }
         // The login field watch (names.rs): visible tabs only, and only while a helper is paired.
         let field = if hidden.is_none() { super::names::script(mtm) } else { None };
         if let Some(s) = field.as_ref().filter(|_| super::names::on()) {
             ucc.addUserScript(s);
         }
         TABS.with(|t| t.borrow_mut().insert(label.to_string(), Tab { ucc, base: None, map: BTreeMap::new(), ready: false, dark_added, bare: None, hidden: hidden.is_some(), field, user_added }));
-        Some(config)
     }
 }
 

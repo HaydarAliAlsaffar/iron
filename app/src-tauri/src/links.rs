@@ -156,6 +156,12 @@ fn start_worker(app: &AppHandle) {
         };
         let total = batch.len();
         for (n, url) in batch.into_iter().enumerate() {
+            // A closed (hidden) window comes back before the tab opens.
+            #[cfg(target_os = "macos")]
+            if !crate::mac::window::control("nolinkshow") && crate::mac::window::show(&app).is_err() {
+                log("a link was not opened: the window could not be shown");
+                continue;
+            }
             match crate::tabs::open(&app, url) {
                 Ok(_) => {}
                 Err(e) if e == crate::tabs::TOO_MANY => {

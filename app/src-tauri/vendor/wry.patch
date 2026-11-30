@@ -1,0 +1,84 @@
+diff -ru a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2006-07-23 20:21:28
++++ b/src/lib.rs	2026-11-29 18:58:22
+@@ -386,7 +386,18 @@
+ #[cfg(any(target_os = "macos", target_os = "ios"))]
+ use wkwebview::*;
+ #[cfg(any(target_os = "macos", target_os = "ios"))]
+-pub use wkwebview::{PrintMargin, PrintOptions, WryWebView};
++pub use wkwebview::{new_window_source, PrintMargin, PrintOptions, WryWebView};
++
++/// Iron patch: the frame that asked for a new window (see `new_window_source`).
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[derive(Debug, Clone)]
++pub struct NewWindowSource {
++  /// The request came from the top frame.
++  pub main_frame: bool,
++  /// That frame's security origin: scheme and host (empty for an opaque origin).
++  pub scheme: String,
++  pub host: String,
++}
+ 
+ #[cfg(target_os = "windows")]
+ pub(crate) mod webview2;
+diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class/wry_web_view_ui_delegate.rs
+--- a/src/wkwebview/class/wry_web_view_ui_delegate.rs	2006-07-23 20:21:28
++++ b/src/wkwebview/class/wry_web_view_ui_delegate.rs	2026-11-29 18:58:11
+@@ -186,6 +186,16 @@
+       window_features: &objc2_web_kit::WKWindowFeatures,
+     ) -> Option<Retained<objc2_web_kit::WKWebView>> {
+       if let Some(new_window_req_handler) = &self.ivars().new_window_req_handler {
++        // Iron patch: the frame that asked, readable by the handler (`crate::new_window_source`).
++        let source = unsafe { action.sourceFrame() }.map(|f| unsafe {
++          let o = f.securityOrigin();
++          crate::NewWindowSource {
++            main_frame: f.isMainFrame(),
++            scheme: o.protocol().to_string(),
++            host: o.host().to_string(),
++          }
++        });
++        crate::wkwebview::NEW_WINDOW_SOURCE.with(|s| *s.borrow_mut() = source);
+         let request = unsafe { action.request() };
+         let url = request.URL().unwrap().absoluteString().unwrap();
+ 
+@@ -193,7 +203,7 @@
+         let screen = current_window.screen().unwrap();
+         let screen_frame = screen.frame();
+ 
+-        match new_window_req_handler(
++        let answer = match new_window_req_handler(
+           url.to_string(),
+           NewWindowFeatures {
+             size: if let (Some(width), Some(height)) =
+@@ -294,7 +304,9 @@
+           }
+           NewWindowResponse::Create { webview } => Some(webview),
+           NewWindowResponse::Deny => None,
+-        }
++        };
++        crate::wkwebview::NEW_WINDOW_SOURCE.with(|s| s.borrow_mut().take());
++        answer
+       } else {
+         None
+       }
+diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
+--- a/src/wkwebview/mod.rs	2006-07-23 20:21:28
++++ b/src/wkwebview/mod.rs	2026-11-29 18:58:11
+@@ -106,6 +106,17 @@
+ 
+ static COUNTER: Counter = Counter::new();
+ 
++// Iron patch: the frame of the new-window request being handled (main thread), or None.
++thread_local! {
++  pub(crate) static NEW_WINDOW_SOURCE: RefCell<Option<crate::NewWindowSource>> = const { RefCell::new(None) };
++}
++
++/// Iron patch: inside a new-window handler (macOS, main thread), the frame that asked for the new
++/// window. None anywhere else, or when WebKit gives no source frame.
++pub fn new_window_source() -> Option<crate::NewWindowSource> {
++  NEW_WINDOW_SOURCE.with(|s| s.borrow().clone())
++}
++
+ static WEBVIEW_STATE: LazyLock<RwLock<HashMap<String, WebViewState>>> =
+   LazyLock::new(Default::default);
+ 

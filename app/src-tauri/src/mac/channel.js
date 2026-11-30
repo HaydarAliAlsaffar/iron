@@ -9,7 +9,8 @@
     // nodes in document order, skipping script, style, hidden and similar subtrees, until 30,000
     // characters or 50,000 visited nodes, whichever comes first.
     var MAX = 30000, BUDGET = 50000, seen = 0, out = "", STOP = {};
-    var SKIP = { script: 1, style: 1, noscript: 1, template: 1, svg: 1, iframe: 1, object: 1, head: 1 };
+    // A textarea's text is its default value (a field's contents), so it is skipped like an input's.
+    var SKIP = { script: 1, style: 1, noscript: 1, template: 1, svg: 1, iframe: 1, object: 1, head: 1, textarea: 1 };
     var BLOCK = { p: 1, div: 1, li: 1, tr: 1, br: 1, h1: 1, h2: 1, h3: 1, h4: 1, h5: 1, h6: 1, section: 1, article: 1, blockquote: 1, pre: 1, table: 1, ul: 1, ol: 1 };
     var root = document.body || document.documentElement;
     if (!root) return "";

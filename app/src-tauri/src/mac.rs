@@ -13,9 +13,12 @@ pub mod crx;
 pub mod input;
 // Names at the login field (Phase 6 step 1): a real click on a login field, the native menu.
 pub mod names;
+pub mod pagefs;
+pub mod popup;
 // Save and update logins (Phase 6 step 2): a real Enter or submit press, then Iron's Save bar.
 pub mod save;
 pub mod shot;
+pub mod sitedata;
 pub mod stores;
 pub mod syncfs;
 // Standard window behaviour: title-bar double-click and the saved frame (Phase 8 window item).
@@ -38,19 +41,6 @@ pub fn history(ptr: *mut c_void, forward: bool) {
             wk.goBack();
         }
     }
-}
-
-/// Is the event being handled right now a real mouse click or key press from the last
-/// second? Call on the main thread, inside the handler of the page's request. A page cannot
-/// forge this: script-made clicks create no such event, and a stale one is too old.
-pub fn user_gesture_now() -> bool {
-    use objc2_app_kit::{NSApplication, NSEventType};
-    use objc2_foundation::{MainThreadMarker, NSProcessInfo};
-    let Some(mtm) = MainThreadMarker::new() else { return false };
-    let Some(ev) = NSApplication::sharedApplication(mtm).currentEvent() else { return false };
-    let real = matches!(ev.r#type(), NSEventType::LeftMouseDown | NSEventType::LeftMouseUp | NSEventType::OtherMouseUp | NSEventType::KeyDown);
-    // Claude's own events (mac/input.rs) are never a gesture.
-    real && !input::is_ours(ev.timestamp().to_bits()) && NSProcessInfo::processInfo().systemUptime() - ev.timestamp() < 1.0
 }
 
 /// The user's own temp folder (/var/folders/.../T), from Foundation. claude.rs checks it is private.
@@ -421,7 +411,13 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
             }
             NSEventType::OtherMouseUp => aimed_at_page(e, chrome, false),
             // isARepeat is valid for key events only, which this arm is.
-            NSEventType::KeyDown => !e.isARepeat() && aimed_at_page(e, chrome, true),
+            NSEventType::KeyDown => {
+                // Esc always leaves page full screen (fullscreen.rs).
+                if e.keyCode() == 53 && crate::fullscreen::esc() {
+                    return std::ptr::null_mut(); // swallowed: not delivered, not a click credit
+                }
+                !e.isARepeat() && aimed_at_page(e, chrome, true)
+            }
             _ => false,
         };
         if real {

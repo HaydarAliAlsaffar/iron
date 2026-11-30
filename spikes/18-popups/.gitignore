@@ -1,0 +1,3 @@
+target/
+gen/
+vendor/tauri-runtime-wry/Cargo.lock

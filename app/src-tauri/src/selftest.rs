@@ -44,6 +44,8 @@ struct Fixture {
     /// Phase 4 step 3: every /bpage and /bhit request, with the names (never the values) of the
     /// selftest's own cookies it carried.
     bseen: Mutex<Vec<BHit>>,
+    /// Real popups: every /echo request as (n, method, body).
+    echo: Mutex<Vec<(String, String, String)>>,
 }
 
 /// One request a borrowed-page check sent: its `n` and `k`, the host it reached, when, and which
@@ -73,6 +75,10 @@ impl Fixture {
     }
     fn count(&self, n: &str) -> usize {
         self.reports.lock().unwrap().iter().filter(|r| r["n"] == n).count()
+    }
+    /// The /echo requests of check `n`, as (method, body).
+    fn echo(&self, n: &str) -> Vec<(String, String)> {
+        self.echo.lock().unwrap().iter().filter(|e| e.0 == n).map(|e| (e.1.clone(), e.2.clone())).collect()
     }
     /// The /bpage and /bhit requests of check `n`.
     fn bhits(&self, n: &str) -> Vec<BHit> {
@@ -192,6 +198,15 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             (200, DL_BODY.to_string())
         }
         ("GET", "/page") => (200, format!("<!doctype html><title>{}</title>ok", param(query, "n").unwrap_or_default())),
+        // Clear Data for This Site: `set=1` stores a cookie and a local storage value; every load reports what the page can see.
+        ("GET", "/cspage") => {
+            let set = param(query, "set").is_some();
+            if set {
+                extra = "Set-Cookie: iron_selftest_cs=1; Path=/; Max-Age=600\r\n".into();
+            }
+            let js = format!("{}navigator.sendBeacon('/report',JSON.stringify({{n:'{}',ls:localStorage.getItem('iron_selftest_cs'),ck:document.cookie}}))", if set { "localStorage.setItem('iron_selftest_cs','1');" } else { "" }, param(query, "n").unwrap_or_default());
+            (200, format!("<!doctype html><title>cs</title><script>{js}</script>"))
+        }
         // Phase 7 item 4: a page that plays (muted) audio, and one that holds 40 MB. Each reports once it is doing it.
         ("GET", "/sleepmedia") => (200, SLEEP_MEDIA.replace("__N__", &param(query, "n").unwrap_or_default())),
         ("GET", "/sleepshield") => (200, SLEEP_SHIELD.replace("__N__", &param(query, "n").unwrap_or_default())),
@@ -396,6 +411,16 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             ctype = "application/javascript";
             (200, format!("window.__{} = true;", if path.ends_with("banner.js") { "adLoaded" } else { "ad2Loaded" }))
         }
+        // Real popups: what a popup sees, and a form target that records the method and body.
+        ("GET", "/framepop") => (200, FRAMEPOP_HTML.replace("__K__", &param(query, "k").unwrap_or_default())),
+        ("GET", "/popopen") => (200, POPOPEN_HTML.replace("__N__", &param(query, "n").unwrap_or_default())),
+        ("GET", "/echo") | ("POST", "/echo") => {
+            let n = param(query, "n").unwrap_or_default();
+            fx.echo.lock().unwrap().push((n.clone(), method.clone(), body.clone()));
+            (200, POPOPEN_HTML.replace("__N__", &format!("echo-{n}")))
+        }
+        ("GET", "/fstest") => (200, FSTEST_HTML.to_string()),
+        ("GET", "/fsframe") => (200, FSFRAME_HTML.to_string()),
         ("GET", "/navtest") => (200, NAVTEST_HTML.replace("__KIND__", &param(query, "kind").unwrap_or_default()).replace("__VICTIM__", &param(query, "victim").unwrap_or_else(|| "0".into()))),
         // A server redirect to a data: page that would report "redir-data" if it ever ran.
         ("GET", "/redir-data") => {
@@ -642,8 +667,50 @@ const ATTACK_JS: &str = r#"
 "#;
 
 // Tab navigation policy probes. Each payload page reports its name if it ever runs.
+// What a real popup sees (n=__N__): window.opener, its name, the opener's title (same origin), and
+// whether the ad script loaded (a tab's rule list blocks it). A popup named ...close then closes itself.
+const POPOPEN_HTML: &str = r#"<!doctype html><meta charset="utf-8"><title>popopen</title><script src="/ads/banner.js?n=pop-__N__"></script><script>
+const r = { n: "__N__", opener: !!window.opener, name: window.name, ad: window.__adLoaded === true };
+try { r.title = window.opener.document.title; } catch (e) { r.title = "ERR"; }
+navigator.sendBeacon("/report", JSON.stringify(r));
+if ("__N__".endsWith("close")) setTimeout(() => window.close(), 300);
+</script>"#;
+
+// A frame that asks for a popup 2 s after it is ready (k=__K__ names the case).
+const FRAMEPOP_HTML: &str = r#"<!doctype html><meta charset="utf-8"><title>framepop</title><script>
+const k = "__K__";
+navigator.sendBeacon("/report", JSON.stringify({ n: "ready-" + k }));
+setTimeout(() => window.open(location.origin + "/page?n=" + k), k === "frame-quick" ? 200 : 2000);
+</script>"#;
+
 // kind=top-data / top-blob / top-redir try to put the whole tab on data: or blob:.
 // kind=frames loads data:, blob: and srcdoc iframes (srcdoc is the control: it must run).
+// Page full screen (fullscreen.rs): a video element and a button. Every change and error is reported.
+const FSTEST_HTML: &str = r#"<!doctype html><meta charset="utf-8"><title>fstest</title><body style="margin:0">
+<video id="v" style="width:200px;height:100px"></video><button id="b">full</button>
+<iframe id="f" allow="fullscreen" allowfullscreen style="width:200px;height:100px"></iframe><script>
+document.getElementById("f").src = location.origin.replace("127.0.0.1", "localhost") + "/fsframe";
+const rep = (o) => navigator.sendBeacon("/report", JSON.stringify(o));
+addEventListener("error", (e) => rep({ n: "fs-js-error", m: String(e.message) }));
+const fe = () => { const e = document.fullscreenElement; return e ? e.id : ""; };
+document.addEventListener("fullscreenchange", () => { const v = document.getElementById("v").getBoundingClientRect(); rep({ n: "fs-change", el: fe(), w: v.width, h: v.height, iw: innerWidth, ih: innerHeight, flag: document.webkitIsFullScreen }); });
+document.addEventListener("fullscreenerror", () => rep({ n: "fs-err" }));
+window.goRemove = () => { const v = document.getElementById("v"); const p = v.requestFullscreen(); v.remove(); p.then(() => rep({ n: "fs-rm", r: "resolved" }), () => rep({ n: "fs-rm", r: "rejected", el: fe() })); };
+window.go = () => document.getElementById("v").requestFullscreen().then(() => rep({ n: "fs-ok" }), () => rep({ n: "fs-rej", el: fe() }));
+rep({ n: "fs-ready", enabled: document.fullscreenEnabled, webkit: document.webkitFullscreenEnabled });
+</script>"#;
+
+// The cross-origin frame inside it: it must keep WebKit's own full screen (no shim in a child frame).
+const FSFRAME_HTML: &str = r#"<!doctype html><meta charset="utf-8"><title>fsframe</title><body><video id="fv"></video><script>
+const rep = (o) => navigator.sendBeacon("/report", JSON.stringify(o));
+const native = Element.prototype.requestFullscreen && /native code/.test(Function.prototype.toString.call(Element.prototype.requestFullscreen));
+rep({ n: "fs-frame", enabled: document.fullscreenEnabled, native: !!native, shim: typeof window.__ironFs, top: window === window.top });
+let out = "none";
+try {
+  document.getElementById("fv").requestFullscreen().then(() => rep({ n: "fs-frame-req", r: "resolved" }), (e) => rep({ n: "fs-frame-req", r: "rejected " + e.name }));
+} catch (e) { rep({ n: "fs-frame-req", r: "threw " + e.name }); }
+</script>"#;
+
 const NAVTEST_HTML: &str = r#"<!doctype html><meta charset="utf-8"><title>navtest</title><script>
 const kind = "__KIND__";
 const payload = (n) => "<script>navigator.sendBeacon('" + location.origin + "/report', JSON.stringify({ n: '" + n + "' }))<\/script>";
@@ -654,6 +721,50 @@ onload = () => {
   if (kind === "top-blob") location.href = blobUrl("top-blob");
   if (kind === "top-redir") location.href = "/redir-data";
   if (kind === "popup") window.open(location.origin + "/page?n=popup");
+  // Real popups (tabs.rs `popup`). ready-K tells the selftest the page is up before it counts a click.
+  const rdy = () => navigator.sendBeacon("/report", JSON.stringify({ n: "ready-" + kind }));
+  const form = (target, pre) => {
+    const f = document.createElement("form");
+    f.method = "post";
+    f.action = "/echo?n=" + kind;
+    f.target = target;
+    const i = document.createElement("input");
+    i.name = "secret";
+    i.value = "s3cret";
+    f.append(i);
+    document.body.append(f);
+    if (pre) pre();
+    f.submit();
+  };
+  if (kind === "pop-real") {
+    const w = window.open(location.origin + "/popopen?n=real", "ironpop");
+    navigator.sendBeacon("/report", JSON.stringify({ n: "pop-real-opener", got: w !== null }));
+  }
+  if (kind === "post-blank") form("_blank");
+  if (kind === "post-named") form("ironnamed");
+  if (kind === "post-reuse") form("ironreuse", () => window.open("", "ironreuse"));
+  if (kind === "pop-close") window.open(location.origin + "/popopen?n=close", "ironclose");
+  if (kind === "selfclose") setTimeout(() => window.close(), 300);
+  if (kind === "pop-twice") {
+    rdy();
+    setTimeout(() => window.open(location.origin + "/page?n=twice1"), 2500);
+    setTimeout(() => window.open(location.origin + "/page?n=twice2"), 3500);
+  }
+  if (kind === "pop-expire") {
+    rdy();
+    setTimeout(() => window.open(location.origin + "/page?n=expire"), 6500);
+  }
+  if (kind === "pop-nav") {
+    rdy();
+    setTimeout(() => { location.href = location.origin + "/navtest?kind=pop-navb"; }, 1000);
+  }
+  if (kind === "pop-navb") setTimeout(() => window.open(location.origin + "/page?n=navb"), 500);
+  if (kind === "pop-seal") window.open(location.origin + "/page?n=sealpop");
+  if (kind === "frame-cross" || kind === "frame-same" || kind === "frame-quick") {
+    const f = document.createElement("iframe");
+    f.src = "http://" + (kind === "frame-same" ? "127.0.0.1" : "localhost") + ":" + location.port + "/framepop?k=" + kind;
+    document.body.append(f);
+  }
   if (kind === "blank") {
     const a = document.createElement("a");
     a.target = "_blank";
@@ -1025,9 +1136,193 @@ impl Run {
         }
         let rep = self.fx.report("blank").ok_or(format!("no report from the new tab (waited: {got})"))?;
         if ipc_guard::PASSED.load(Ordering::SeqCst) != before {
-            return Err("a command passed the guard".into());
+            // The counter is global (the chrome's own commands count too): say what the new tab saw.
+            return Err(format!("a command passed the guard ({} passed; the new tab: {:?})", ipc_guard::PASSED.load(Ordering::SeqCst) - before, all_denied(&rep)));
         }
         all_denied(&rep).map(|m| format!("new tab opened; {m}"))
+    }
+
+    // Real popups: opens /navtest?kind=K and waits `wait`. With `mint`, it first waits for the page's
+    // ready report, then counts a real click for it (tabs::gestured, what mac.rs's event monitor
+    // calls). Returns the tabs the page opened (still open), popups opened and refused, and the opener.
+    fn pop_run(&self, kind: &str, mint: bool, wait_for: Duration) -> Result<(Vec<tabs::Tab>, usize, usize, u32), String> {
+        let (opened, refused) = (tabs::TAB_POPUPS_OPENED.load(Ordering::SeqCst), tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst));
+        let known: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).collect();
+        let opener = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", &format!("/navtest?kind={kind}"))).unwrap())?;
+        if mint {
+            if !wait(|| self.fx.report(&format!("ready-{kind}")).is_some()) {
+                let _ = tabs::close(&self.app, opener);
+                return Err("the page never reported ready".into());
+            }
+            tabs::gestured(&self.app);
+        }
+        sleep(wait_for);
+        let new: Vec<tabs::Tab> = tabs::snapshot(&self.app).tabs.into_iter().filter(|t| t.id != opener && !known.contains(&t.id)).collect();
+        Ok((new, tabs::TAB_POPUPS_OPENED.load(Ordering::SeqCst) - opened, tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst) - refused, opener))
+    }
+
+    fn pop_done(&self, new: &[tabs::Tab], opener: u32) {
+        self.close_all(new);
+        let _ = tabs::close(&self.app, opener);
+        sleep(Duration::from_millis(900)); // past the popup rate limit for the next case
+    }
+
+    // window.open gives the page a window; the popup has window.opener, its name, the opener's page,
+    // and the same rule list as a tab (the ad script is blocked or loads exactly as in a plain tab).
+    fn pop_real(&self) -> Result<String, String> {
+        let (new, opened, _, op) = self.pop_run("pop-real", false, Duration::from_secs(3))?;
+        let plain = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", "/popopen?n=plain")).unwrap())?;
+        wait(|| self.fx.report("plain").is_some());
+        let _ = tabs::close(&self.app, plain);
+        self.pop_done(&new, op);
+        let got = self.fx.report("pop-real-opener").map(|v| v["got"].clone());
+        let c = self.fx.report("real").ok_or(format!("no report from the popup (new tabs {}, opened {opened})", new.len()))?;
+        let p = self.fx.report("plain").ok_or("no report from the plain tab")?;
+        let ads = (self.fx.ad_hits("pop-real"), self.fx.ad_hits("pop-plain"));
+        let msg = format!("got={got:?} opener={} name={} title={} ad={} (plain tab {}) ad requests {ads:?} new tabs={} opened={opened}", c["opener"], c["name"], c["title"], c["ad"], p["ad"], new.len());
+        let ok = new.len() == 1 && opened == 1 && got == Some(Value::Bool(true)) && c["opener"] == true && c["name"] == "ironpop" && c["title"] == "navtest" && c["ad"] == p["ad"] && ads.0 == ads.1;
+        if ok { Ok(msg) } else { Err(msg) }
+    }
+
+    // A form POST reaches the popup once, with its body; a named target keeps the name and opener.
+    fn pop_post(&self, kind: &str, name: &str) -> Result<String, String> {
+        let (new, opened, _, op) = self.pop_run(kind, false, Duration::from_secs(1))?;
+        let echo = format!("echo-{kind}");
+        wait(|| self.fx.report(&echo).is_some());
+        let new: Vec<tabs::Tab> = new.into_iter().chain(tabs::snapshot(&self.app).tabs.into_iter().filter(|t| t.id > op)).fold(Vec::new(), |mut v, t| {
+            if !v.iter().any(|x: &tabs::Tab| x.id == t.id) {
+                v.push(t);
+            }
+            v
+        });
+        self.pop_done(&new, op);
+        let hits = self.fx.echo(kind);
+        let c = self.fx.report(&echo).unwrap_or(Value::Null);
+        let msg = format!("requests={hits:?} name={} opener={} new tabs={} opened={opened}", c["name"], c["opener"], new.len());
+        let post = hits == [("POST".to_string(), "secret=s3cret".to_string())];
+        let ok = post && new.len() == 1 && opened == 1 && (name.is_empty() || (c["name"] == name && c["opener"] == true));
+        if ok { Ok(msg) } else { Err(msg) }
+    }
+
+    // window.close() in a popup closes its tab, through the normal close path; the opener stays.
+    fn pop_close(&self) -> Result<String, String> {
+        let closed = tabs::POPUPS_CLOSED.load(Ordering::SeqCst);
+        let (new, opened, _, op) = self.pop_run("pop-close", false, Duration::from_millis(500))?;
+        let reported = wait(|| self.fx.report("close").is_some());
+        let shut = wait(|| tabs::POPUPS_CLOSED.load(Ordering::SeqCst) > closed && new.iter().all(|t| !tabs::has_tab(&self.app, t.id)));
+        let alive = tabs::has_tab(&self.app, op);
+        let left: Vec<tabs::Tab> = tabs::snapshot(&self.app).tabs.into_iter().filter(|t| t.id > op).collect();
+        self.pop_done(&left, op);
+        let msg = format!("opened={opened} reported={reported} closed={} tabs left={} opener alive={alive}", tabs::POPUPS_CLOSED.load(Ordering::SeqCst) - closed, left.len());
+        if opened == 1 && reported && shut && left.is_empty() && alive { Ok(msg) } else { Err(msg) }
+    }
+
+    // window.close() in a tab Iron opened (not a popup) does nothing, though WebKit asks.
+    fn pop_selfclose(&self) -> Result<String, String> {
+        let (closed, ignored) = (tabs::POPUPS_CLOSED.load(Ordering::SeqCst), tabs::CLOSES_IGNORED.load(Ordering::SeqCst));
+        let (new, _, _, op) = self.pop_run("selfclose", false, Duration::from_millis(1500))?;
+        let alive = tabs::has_tab(&self.app, op);
+        self.pop_done(&new, op);
+        let msg = format!("alive={alive} closed={} ignored={}", tabs::POPUPS_CLOSED.load(Ordering::SeqCst) - closed, tabs::CLOSES_IGNORED.load(Ordering::SeqCst) - ignored);
+        if alive && tabs::POPUPS_CLOSED.load(Ordering::SeqCst) == closed { Ok(msg) } else { Err(msg) }
+    }
+
+    // A real click lets the page open one popup up to 5 s later (after an await), and only one.
+    fn pop_once(&self) -> Result<String, String> {
+        let (new, opened, refused, op) = self.pop_run("pop-twice", true, Duration::from_millis(4500))?;
+        self.pop_done(&new, op);
+        let msg = format!("opened={opened} refused={refused} tabs={:?}", new.iter().map(|t| t.target.clone()).collect::<Vec<_>>());
+        if matches!(new.as_slice(), [t] if t.target.ends_with("/page?n=twice1")) && opened == 1 && refused >= 1 { Ok(msg) } else { Err(msg) }
+    }
+
+    // A click older than 5 s, or one from before the page changed, opens nothing.
+    fn pop_stale(&self) -> Result<String, String> {
+        let (new, opened, refused, op) = self.pop_run("pop-expire", true, Duration::from_millis(8000))?;
+        self.pop_done(&new, op);
+        let (new2, opened2, refused2, op2) = self.pop_run("pop-nav", true, Duration::from_millis(3500))?;
+        self.pop_done(&new2, op2);
+        let msg = format!("old click: opened={opened} refused={refused}; after a page change: opened={opened2} refused={refused2}");
+        if new.is_empty() && opened == 0 && refused >= 1 && new2.is_empty() && opened2 == 0 && refused2 >= 1 { Ok(msg) } else { Err(msg) }
+    }
+
+    // A seal survives a reopen: a sealed tab closed and reopened (Reopen Closed Tab), and a popup
+    // sealed after its opener closed, reopened from Home.
+    fn pop_reseal(&self) -> Result<String, String> {
+        let seal = |id: u32| -> Result<(), String> {
+            if !wait(|| tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded)) {
+                return Err(format!("tab {id} never loaded"));
+            }
+            let spot = tabs::fill_spot(&self.app, id, None).map_err(|e| e.to_string())?;
+            tabs::seal_if_same(&self.app, &spot, None).then_some(()).ok_or_else(|| "the seal was refused".to_string())
+        };
+        let a = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", "/page?n=sealroot")).unwrap())?;
+        seal(a)?;
+        tabs::close(&self.app, a)?;
+        let ra = tabs::reopen(&self.app)?;
+        let root = tabs::is_sealed(&self.app, ra);
+        let _ = tabs::close(&self.app, ra);
+        let (new, _, _, op) = self.pop_run("pop-seal", false, Duration::from_secs(2))?;
+        let [b] = new.as_slice() else {
+            self.pop_done(&new, op);
+            return Err(format!("the opener made {} tabs, want 1", new.len()));
+        };
+        let b = b.id;
+        tabs::close(&self.app, op)?;
+        tabs::switch(&self.app, b)?;
+        seal(b)?;
+        tabs::close(&self.app, b)?;
+        let rb = tabs::reopen_recent(&self.app, b)?;
+        let pop = tabs::is_sealed(&self.app, rb);
+        let _ = tabs::close(&self.app, rb);
+        sleep(Duration::from_millis(900));
+        let msg = format!("reopened sealed tab sealed={root}; reopened popup (opener closed before the fill) sealed={pop}");
+        if root && pop { Ok(msg) } else { Err(msg) }
+    }
+
+    // After a click on the page, a frame from another site cannot open a popup; a same-site frame can.
+    fn pop_frames(&self) -> Result<String, String> {
+        let (new, opened, refused, op) = self.pop_run("frame-cross", true, Duration::from_millis(3500))?;
+        self.pop_done(&new, op);
+        let (new2, opened2, refused2, op2) = self.pop_run("frame-same", true, Duration::from_millis(3500))?;
+        self.pop_done(&new2, op2);
+        // The ready beacon comes after the frame's script starts, so its 200 ms timer may already be
+        // partly spent: the click is minted at ready, well inside FRAME_ACTIVATION (1 s).
+        let (new3, opened3, refused3, op3) = self.pop_run("frame-quick", true, Duration::from_millis(1500))?;
+        self.pop_done(&new3, op3);
+        let msg = format!("cross-site frame 2 s after the click: opened={opened} refused={refused}; same-site frame: opened={opened2} refused={refused2} tabs={:?}; cross-site frame 0.2 s after: opened={opened3} refused={refused3}", new2.iter().map(|t| t.target.clone()).collect::<Vec<_>>());
+        let same = matches!(new2.as_slice(), [t] if t.target.ends_with("/page?n=frame-same"));
+        let quick = matches!(new3.as_slice(), [t] if t.target.ends_with("/page?n=frame-quick"));
+        if new.is_empty() && opened == 0 && refused >= 1 && same && opened2 == 1 && quick && opened3 == 1 { Ok(msg) } else { Err(msg) }
+    }
+
+    /// The real popup lines (tabs.rs `popup`). Controls: IRON_POPUP_CONTROL=fake (the view is never
+    /// handed to WebKit), token (no activation rule), close (any tab may close itself), reseal (a reopened
+    /// tab loses the closed tab from its chain), frame (no frame rule).
+    fn popup_lines(&mut self) {
+        tabs::GESTURE_FOR_TESTS.store(true, Ordering::SeqCst);
+        let r = self.pop_real();
+        self.report("popup: window.open gives the page a window; the popup has window.opener, its name, the opener's page and a tab's rule list", r);
+        for (kind, name, line) in [
+            ("post-blank", "", "popup: a form POST with target=_blank arrives in the popup once, with its body"),
+            ("post-named", "ironnamed", "popup: a form POST to a named target keeps its body, the name and window.opener"),
+            ("post-reuse", "ironreuse", "popup: window.open('', name) then a form POST to that name lands in that one popup"),
+        ] {
+            let r = self.pop_post(kind, name);
+            self.report(line, r);
+        }
+        let r = self.pop_close();
+        self.report("popup: window.close() in a popup closes its tab; the opener stays", r);
+        let r = self.pop_selfclose();
+        self.report("popup: window.close() in a tab Iron opened does nothing", r);
+        let r = self.pop_reseal();
+        self.report("popup: a sealed tab, and a popup sealed after its opener closed, stay sealed when reopened", r);
+        tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
+        let r = self.pop_once();
+        self.report("popup: a real click lets the page open one popup up to 5 s later, and only one", r);
+        let r = self.pop_stale();
+        self.report("popup: a click older than 5 s, or from before a page change, opens nothing", r);
+        let r = self.pop_frames();
+        self.report("popup: a frame from another site opens one only right after the click (not 2 s later); a same-site frame can", r);
     }
 
     // window.open to an app host, file:, tauri: or javascript: makes no tab and no webview.
@@ -1184,6 +1479,7 @@ impl Run {
     fn menu_table(&self) -> Result<String, String> {
         const STUDY: &[(&str, &str)] = &[
             ("new_tab", "CmdOrCtrl+T"),
+            ("new_window", "CmdOrCtrl+N"), // the Mac standard, not in STUDY.md (window item)
             ("close_tab", "CmdOrCtrl+W"),
             ("close_window", "CmdOrCtrl+Shift+W"), // the Mac standard, not in STUDY.md (window item)
             ("reopen_tab", "CmdOrCtrl+Shift+T"),
@@ -6585,7 +6881,7 @@ impl Run {
         if got_env != Value::Object(want_env) {
             bad.push(format!("env {}", rec["env"]));
         }
-        if rec["stdin"] != claude::agent_prompt("Do the task.", id) {
+        if rec["stdin"] != claude::agent_prompt("Do the task.", Some(id)) {
             bad.push(format!("stdin {}", rec["stdin"]));
         }
         let want_cfg: Value = claude::mcp_config(&sock).and_then(|c| serde_json::from_str(&c).ok()).unwrap_or(Value::Null);
@@ -6714,6 +7010,33 @@ impl Run {
     }
 
     // 6. Its last agent tab closing stops it.
+    fn side_home(&self) -> Result<String, String> {
+        use crate::claude::{self, Event};
+        let home = tabs::open_home(&self.app)?;
+        let _ = tabs::switch(&self.app, home);
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(home)).ok_or("Home did not become the active tab")?;
+        let url = self.fx.url("localhost", "/agentside?n=sidehome");
+        let (ev, rec) = self.side_start(home, serde_json::json!({"steps": [{"call": "open_url", "args": {"url": url}}, {"call": "list_tabs", "args": {}}]}))?;
+        let end = self.side_end(&ev)?;
+        let gone = self.side_gone(&rec);
+        let out = self.fake_out();
+        let opened: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().filter(|t| t.url.contains("n=sidehome")).map(|t| t.id).collect();
+        let home_shared = self.pw_is_agent(home);
+        for t in &opened {
+            let _ = tabs::close(&self.app, *t);
+        }
+        let opened_ok = out.iter().any(|v| v["call"] == "open_url" && v["error"] != true) && !opened.is_empty();
+        let stdin_ok = rec["stdin"] == claude::agent_prompt("Do the task.", Some(home)).replace(&format!("<tab>{home}</tab>"), "<tab>none</tab>");
+        let _ = tabs::switch(&self.app, home);
+        let plain = self.claude_start(home, "Hi", "").and_then(|ev| self.claude_end(&ev)).and_then(|e| self.claude_rec().map(|r| (e, r)));
+        let _ = tabs::close(&self.app, home);
+        let plain_ok = matches!(&plain, Ok((e, r)) if e.last() == Some(&Event::Done) && r["stdin"] == claude::prompt("Hi", ""));
+        match (&end, gone, opened_ok, stdin_ok, home_shared, plain_ok) {
+            (Some(Event::Done), Ok(()), true, true, false, true) => Ok("agent job from Home: <tab>none</tab>, open_url opened its own tab, Done (not \"no shared tab\"), Home never shared; a question on Home sent an empty page".into()),
+            (e, g, o, si, hs, p) => Err(format!("end {e:?}, cleanup {g:?}, open_url ok {o} ({out:?}), stdin {si}, Home shared {hs}, plain question ok {p} ({:?})", plain.as_ref().map(|(e, _)| e.last().cloned()))),
+        }
+    }
+
     fn side_tab_closed(&self) -> Result<String, String> {
         let id = tabs::open(&self.app, Url::parse(&self.fx.url("localhost", "/agentside?n=close")).unwrap())?;
         if wait_for(Duration::from_secs(15), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded) && tabs::active_id(&self.app) == Some(id)).is_none() {
@@ -7040,6 +7363,8 @@ impl Run {
         self.report("sidebar agent: a call after its job ended is refused at once", r);
         let r = self.side_pane_restores(id);
         self.report("sidebar agent: the pane opened during a job shows Stop, and that Stop ends it", r);
+        let r = self.side_home();
+        self.report("sidebar agent: started on Home (30/11/26, like Claude in Chrome on a new tab): Home is never shared or read; agent mode gets <tab>none</tab>, opens a tab of its own and is not stopped for having none; a question gets an empty page", r);
         let r = self.side_teardown_hidden(id);
         self.report("sidebar agent: between the job's end and its tab cleanup, outside clients do not see or reach its tab", r);
         let r = self.side_claim_race(id);
@@ -7086,6 +7411,15 @@ pub fn spawn(app: AppHandle) {
             run.profile_child();
             return;
         }
+        // Developer shortcut: only the Clear Data for This Site line (IRON_ONLY_CLEARSITE=1; IRON_CLEARSITE_CONTROL=all is the negative control).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_CLEARSITE").is_some() {
+            run.clear_site_lines();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the Phase 7 item 6 tests, sync (IRON_ONLY_SYNC=1).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_SYNC").is_some() {
@@ -7099,6 +7433,27 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_PROFILES").is_some() {
             run.profiles();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the real popup tests (IRON_ONLY_POPUPS=1), with the popup lines that were there before.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_POPUPS").is_some() {
+            sleep(Duration::from_secs(2));
+            let r = run.window_open_no_gesture();
+            run.report("window.open with no user gesture is refused", r);
+            tabs::GESTURE_FOR_TESTS.store(true, Ordering::SeqCst);
+            let r = run.window_open_tab();
+            run.report("window.open from a tab opens a new tab", r);
+            let victim = tabs::snapshot(&run.app).tabs.first().map(|t| t.id).unwrap_or(0);
+            let r = run.blank_link(victim);
+            run.report("target=_blank link opens a tab that gets ACL denials", r);
+            let r = run.window_open_refused();
+            tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
+            run.report("window.open to app hosts, file: and tauri: is refused", r);
+            run.popup_lines();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -7126,6 +7481,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_USER").is_some() {
             run.user_scripts();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the page full screen lines (IRON_ONLY_FS=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_FS").is_some() {
+            run.fullscreen_lines();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -7284,6 +7648,7 @@ pub fn spawn(app: AppHandle) {
         let r = run.window_open_refused();
         tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
         run.report("window.open to app hosts, file: and tauri: is refused", r);
+        run.popup_lines();
         let r = run.closed_tab_stack();
         run.report("open, switch, close, reopen closed tabs", r);
         let r = run.failed_load_and_retry();
@@ -11951,13 +12316,13 @@ impl Run {
         let r = self.pw_fill_moved(&one, &mut opened);
         self.report("passwords: a page handler that moves a field into a same-origin frame or changes its type mid-fill: that field is not filled; the password goes in first, in the main frame", r);
         let r = self.pw_fill_popups(&one, &mut seen, &mut opened);
-        self.report("passwords: popups opened before the fill (and a popup's popup, after the middle one closed) are sealed by the fill in their opener and refused by agent tools", r);
+        self.report("passwords: popups opened before the fill (and a popup's popup, after the middle one closed) are sealed by the fill in their opener and stay usable by Claude", r);
         let r = self.pw_fill_unseen(fk, &one, &mut opened);
         self.report("passwords: a password field with opacity 0, or off-screen, is not filled (no password request, no Touch ID; the visible username field may get the username alone, 29/11/26)", r);
         let r = self.pw_fill_reopened(&one, &mut seen, &mut opened);
-        self.report("passwords: a closed popup reopened and shared with Claude is sealed by a fill in its opener, and leaves Claude's group", r);
+        self.report("passwords: a closed popup reopened and shared with Claude is sealed by a fill in its opener, and stays in Claude's group", r);
         let r = self.pw_fill_same_url(&one, &mut opened);
-        self.report("passwords: two closed tabs with the same address: reopening the popup's own Home entry keeps its chain, so its opener's fill seals it", r);
+        self.report("passwords: two closed tabs with the same address: reopening the popup's own Home entry keeps its chain, so its opener's fill seals it (it stays shared)", r);
         let r = self.pw_fill_closed_opener(&one, &mut opened);
         self.report("passwords: a popup of an opener that was filled and then closed is sealed when it is reopened", r);
         let r = self.pw_fill_started(&one, &mut opened);
@@ -11967,10 +12332,16 @@ impl Run {
         let r = self.pw_fill_job(fk, &one, &mut opened);
         self.report("passwords: the tab a Claude question is running on is refused before Touch ID and the helper", r);
         let r = match sealed {
-            Some(id) => self.pw_sealed(id, &one, &mut seen, &mut opened),
+            Some(id) => self.pw_after_fill(id, &one, &mut seen, &mut opened),
             None => Err("no sealed tab (the first fill failed)".into()),
         };
-        self.report("passwords: a sealed tab refuses share, a sidebar job, every agent tool and the Claude sidebar; list_tabs leaves it out; a popup it opens is sealed too", r);
+        self.report("passwords: after a fill (30/11/26) the Claude sidebar reads the tab and share, list_tabs, read_page and screenshot work; read_page shows the filled field as [hidden] with no name and never the value after the page makes it type=text and then a button input, and the screenshot masks it; typing into it is refused; there is no eval tool; a popup it opens is sealed and shareable", r);
+        let r = self.pw_seen(&mut seen, &mut opened);
+        self.report("passwords: a password typed by hand into a plain-named field, read, then shown as text by the site: still [hidden], typing refused, masked in the screenshot", r);
+        let r = self.pw_textarea(&mut opened);
+        self.report("passwords: the sidebar's page text leaves out a textarea's text", r);
+        let r = self.pw_frames(&mut seen, &mut opened);
+        self.report("passwords: frames: read_page reads nothing inside a frame; the screenshot masks a password field in a same-origin frame, a scaled frame whole, and not another site's frame", r);
         let r = match sealed {
             Some(id) => self.pw_reopen(id, &mut opened),
             None => Err("no sealed tab".into()),
@@ -12236,12 +12607,11 @@ impl Run {
         let r = self.pw_go(None).join().map_err(|_| "the fill panicked")?;
         let after = self.direct("read_page", serde_json::json!({"tab": q}), s);
         seen.push(after.text.clone());
-        let left = !self.pw_is_agent(q);
-        let share = tabs::share(&self.app, q, true);
+        let kept = self.pw_is_agent(q);
         let _ = tabs::share(&self.app, q, false);
-        match (r, before.error, after.error, tabs::is_sealed(&self.app, q), share == Err(tabs::SEALED.to_string()), left) {
-            (Ok(_), false, true, true, true, true) => Ok("before the fill the popup's popup was shared and read; after it: sealed, out of Claude's group, read_page refused, share refused".into()),
-            (r, b, a, sealed, sh, left) => Err(format!("fill {r:?}, read before error {b}, read after error {a} ({:?}), sealed {sealed}, share refused {sh}, left the group {left}", after.text)),
+        match (r, before.error, after.error, tabs::is_sealed(&self.app, q), kept) {
+            (Ok(_), false, false, true, true) => Ok("before the fill the popup's popup was shared and read; after it: sealed, still in Claude's group, read_page works".into()),
+            (r, b, a, sealed, kept) => Err(format!("fill {r:?}, read before error {b}, read after error {a}, sealed {sealed}, still in the group {kept}")),
         }
     }
 
@@ -12294,12 +12664,11 @@ impl Run {
         let r = self.pw_go(None).join().map_err(|_| "the fill panicked")?;
         let after = self.direct("read_page", serde_json::json!({"tab": q}), s);
         seen.push(after.text.clone());
-        let left = !self.pw_is_agent(q);
-        let share = tabs::share(&self.app, q, true);
+        let kept = self.pw_is_agent(q);
         let _ = tabs::share(&self.app, q, false);
-        match (r, before.error, after.error, tabs::is_sealed(&self.app, q), left, share == Err(tabs::SEALED.to_string())) {
-            (Ok(_), false, true, true, true, true) => Ok("reopened popup shared and read before the fill; after it: sealed, out of Claude's group, read_page and share refused".into()),
-            (r, b, a, sealed, left, sh) => Err(format!("fill {r:?}, read before error {b}, read after error {a} ({:?}), sealed {sealed}, left the group {left}, share refused {sh}", after.text)),
+        match (r, before.error, after.error, tabs::is_sealed(&self.app, q), kept) {
+            (Ok(_), false, false, true, true) => Ok("reopened popup shared and read before the fill; after it: sealed, still in Claude's group, read_page works".into()),
+            (r, b, a, sealed, kept) => Err(format!("fill {r:?}, read before error {b}, read after error {a}, sealed {sealed}, still in the group {kept}")),
         }
     }
 
@@ -12340,12 +12709,11 @@ impl Run {
         let _ = tabs::switch(&self.app, x);
         wait_for(Duration::from_secs(10), || tabs::fill_spot(&self.app, x, None).is_ok()).ok_or("the opener did not become the active tab")?;
         let r = self.pw_go(None).join().map_err(|_| "the fill panicked")?;
-        let (sealed, left) = (tabs::is_sealed(&self.app, q), !self.pw_is_agent(q));
-        let share = tabs::share(&self.app, q, true) == Err(tabs::SEALED.to_string());
+        let (sealed, kept) = (tabs::is_sealed(&self.app, q), self.pw_is_agent(q));
         let _ = tabs::share(&self.app, q, false);
-        match (r, sealed, left, share) {
-            (Ok(_), true, true, true) => Ok("the popup reopened from its own entry (an unrelated tab with the same address closed too): sealed by the opener's fill, out of Claude's group, share refused".into()),
-            (r, s, lft, sh) => Err(format!("fill {r:?}, sealed {s}, left the group {lft}, share refused {sh}")),
+        match (r, sealed, kept) {
+            (Ok(_), true, true) => Ok("the popup reopened from its own entry (an unrelated tab with the same address closed too): sealed by the opener's fill, still in Claude's group".into()),
+            (r, s, k) => Err(format!("fill {r:?}, sealed {s}, still in the group {k}")),
         }
     }
 
@@ -12360,9 +12728,9 @@ impl Run {
         let q = self.pw_reopen_recent(p, "pfco-p", opened)?;
         let share = tabs::share(&self.app, q, true);
         let _ = tabs::share(&self.app, q, false);
-        match (r, tabs::is_sealed(&self.app, q), share == Err(tabs::SEALED.to_string())) {
-            (Ok(_), true, true) => Ok("opener filled, then closed; its popup reopened from Home: sealed, share refused".into()),
-            (r, s, sh) => Err(format!("fill {r:?}, sealed {s}, share refused {sh} ({share:?})")),
+        match (r, tabs::is_sealed(&self.app, q), &share) {
+            (Ok(_), true, Ok(())) => Ok("opener filled, then closed; its popup reopened from Home: sealed, share works".into()),
+            (r, s, sh) => Err(format!("fill {r:?}, sealed {s}, share {sh:?}")),
         }
     }
 
@@ -12416,12 +12784,7 @@ impl Run {
 
     fn pw_fill_job(&self, fk: &PwFake, l: &PwLogin, opened: &mut Vec<u32>) -> Result<String, String> {
         use crate::claude;
-        let fake = self.fake();
-        std::fs::create_dir_all(fake.parent().unwrap()).map_err(|e| e.to_string())?;
-        if std::fs::symlink_metadata(&fake).is_err() {
-            std::os::unix::fs::symlink(std::env::current_exe().map_err(|e| e.to_string())?, &fake).map_err(|e| e.to_string())?;
-        }
-        *claude::test::BIN.lock().unwrap() = Some(fake);
+        self.pw_fake_claude()?;
         let id = self.pw_page("pfj", l, opened)?;
         let calls = || (fk.calls("usernames"), fk.calls("password"));
         let before = calls();
@@ -12443,68 +12806,250 @@ impl Run {
         }
     }
 
-    fn pw_sealed(&self, id: u32, l: &PwLogin, seen: &mut Vec<String>, opened: &mut Vec<u32>) -> Result<String, String> {
-        let mut bad = vec![];
-        if tabs::share(&self.app, id, true) != Err(tabs::SEALED.to_string()) {
-            bad.push("share was not refused".to_string());
+    /// The fake `claude` for the sidebar lines (claude.rs runs it instead of the real one).
+    fn pw_fake_claude(&self) -> Result<(), String> {
+        let fake = self.fake();
+        std::fs::create_dir_all(fake.parent().unwrap()).map_err(|e| e.to_string())?;
+        if std::fs::symlink_metadata(&fake).is_err() {
+            std::os::unix::fs::symlink(std::env::current_exe().map_err(|e| e.to_string())?, &fake).map_err(|e| e.to_string())?;
         }
-        let job = TEST_JOB + 952;
-        if agent::reserve_side(job) {
-            if tabs::share_for_sidebar(&self.app, id, agent::mark(job)) != Err(tabs::SEALED.to_string()) {
-                bad.push("a sidebar job took it".into());
+        *crate::claude::test::BIN.lock().unwrap() = Some(fake);
+        Ok(())
+    }
+
+    /// read_page on tab `id`: the id of the one element shown as [hidden], whether the reply holds
+    /// the password, and the reply text (never printed: it may hold the password).
+    fn pw_read_hidden(&self, id: u32, l: &PwLogin, s: u64) -> (Option<String>, bool, crate::agent_tools::Reply) {
+        let r = self.direct("read_page", serde_json::json!({"tab": id}), s);
+        let data = r.text.split_once('\n').and_then(|(_, j)| serde_json::from_str::<Value>(j).ok()).unwrap_or_default();
+        let hidden: Vec<String> = data["elements"].as_array().into_iter().flatten().filter(|e| e["value"] == crate::agent_tools::HIDDEN).filter_map(|e| e["id"].as_str().map(str::to_string)).collect();
+        let leak = r.text.contains(&l.pass);
+        (if hidden.len() == 1 && !r.error { hidden.into_iter().next() } else { None }, leak, r)
+    }
+
+    /// After a fill (30/11/26, Ali): Claude may use the tab like any other. Only the password is
+    /// hidden: read_page shows its field as [hidden] (also after a "show password" makes it type
+    /// text, by fill.js's mark), typing into it is refused, and the sidebar's page text never holds
+    /// it. Controls: IRON_PW_CONTROL=redact (Rust shows secret values) and =mark (agent.js ignores
+    /// fill.js's mark) each make this line fail.
+    fn pw_after_fill(&self, id: u32, l: &PwLogin, seen: &mut Vec<String>, opened: &mut Vec<u32>) -> Result<String, String> {
+        use crate::agent_tools::NO_TYPING;
+        let mut bad = vec![];
+        // The Claude sidebar (a plain question, with the fake claude): its page text has the page, not the password.
+        let _ = tabs::switch(&self.app, id);
+        self.pw_fake_claude()?;
+        let side = self.claude_start(id, "What is on this page?", "").and_then(|ev| self.claude_end(&ev)).and_then(|_| self.claude_rec());
+        *crate::claude::test::BIN.lock().unwrap() = None;
+        match side {
+            Ok(rec) => {
+                let stdin = rec["stdin"].as_str().unwrap_or("").to_string();
+                if !stdin.contains("Sign in") || stdin.contains(&l.pass) {
+                    bad.push(format!("the sidebar: page text sent {}, password in it {}", stdin.contains("Sign in"), stdin.contains(&l.pass)));
+                }
+                seen.push(stdin);
             }
-            crate::claude::agent_ended(&self.app, job);
-        } else {
-            bad.push("the test job did not start".into());
+            Err(e) => bad.push(format!("the sidebar: {e}")),
+        }
+        // Claude's tools.
+        if let Err(e) = tabs::share(&self.app, id, true) {
+            return Err(format!("share: {e}"));
         }
         let s = agent::stops();
-        let url = self.fx.url("127.0.0.1", "/page?n=pfsealnav");
-        for (name, args) in [
-            ("read_page", serde_json::json!({"tab": id})),
-            ("scroll", serde_json::json!({"tab": id, "dy": 10})),
-            ("screenshot", serde_json::json!({"tab": id})),
-            ("click", serde_json::json!({"tab": id, "id": "1.1"})),
-            ("type", serde_json::json!({"tab": id, "id": "1.1", "text": "x"})),
-            ("open_url", serde_json::json!({"url": url, "tab": id})),
-        ] {
-            let r = self.direct(name, args, s);
-            seen.push(r.text.clone());
-            if !r.error || (name == "read_page" && r.text != crate::agent_tools::NOT_SHARED) {
-                bad.push(format!("{name}: {:?}", r.text));
-            }
-        }
         let list = self.direct("list_tabs", serde_json::json!({}), s);
         seen.push(list.text.clone());
-        if list.text.contains("pwfill") {
-            bad.push("list_tabs lists it".into());
+        if list.error || !list.text.contains("pwfill") {
+            bad.push("list_tabs does not list it".into());
         }
-        let _ = tabs::switch(&self.app, id);
-        let asked = crate::claude::ask_job(&self.app, id, "What is on this page?", false, |_| {});
-        if let Err(e) = &asked {
-            seen.push(e.clone());
+        // The fill's field after the page made it a plain text field with a plain name (a "show
+        // password" button), before any read of this page, so only fill.js's mark can hide it; then
+        // the same field as a button input (fix round 1: its value would be its name): still hidden,
+        // still masked in the screenshot. Controls: mark (both reads), button (the second).
+        let show = "var p = document.getElementById('p'); p.type = 'text'; p.name = 'q'; p.id = 'q'; p.removeAttribute('autocomplete'); p.type";
+        let button = "var p = document.getElementById('q'); p.type = 'button'; p.type";
+        for (when, js, want) in [("after show password", show, "text"), ("as a button input", button, "button")] {
+            if let Err(e) = self.private_eval(&format!("tab-{id}"), js).and_then(|t| if t == want { Ok(()) } else { Err(t) }) {
+                bad.push(format!("{when}: {e}"));
+            }
+            let (field, leak, r) = self.pw_read_hidden(id, l, s);
+            seen.push(r.text.clone());
+            if leak || field.is_none() {
+                bad.push(format!("read_page {when}: error {}, password in it {leak}, one [hidden] field {}", r.error, field.is_some()));
+            }
+            match (want, field) {
+                ("text", Some(f)) => {
+                    let t = self.direct("type", serde_json::json!({"tab": id, "id": f, "text": "x"}), s);
+                    seen.push(t.text.clone());
+                    if !t.error || t.text != NO_TYPING {
+                        bad.push(format!("type {when}: {:?}", t.text));
+                    }
+                }
+                ("button", _) => match self.pw_masked(id, "document.getElementById('q')", s) {
+                    Ok(true) => {}
+                    m => bad.push(format!("screenshot {when}: field masked {m:?}")),
+                },
+                _ => {}
+            }
         }
-        if asked.as_ref().err().map(String::as_str) != Some(tabs::SEALED) {
-            bad.push(format!("the Claude sidebar: {asked:?}"));
+        let shot = self.direct("screenshot", serde_json::json!({"tab": id}), s);
+        if shot.error || shot.image.is_none() {
+            bad.push(format!("screenshot: {:?}", shot.text));
         }
-        // A popup it opens (with a pretend gesture: a hidden run cannot click).
-        tabs::GESTURE_FOR_TESTS.store(true, Ordering::SeqCst);
-        sleep(Duration::from_millis(900)); // the popup gap
-        let opened_popup = self.private_eval(&format!("tab-{id}"), "window.open('/page?n=pfpop'); 'ok'");
-        let popup = wait_for(Duration::from_secs(8), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.url.contains("n=pfpop")));
-        tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
-        let pid = tabs::snapshot(&self.app).tabs.iter().find(|t| t.url.contains("n=pfpop")).map(|t| t.id);
-        if let Some(p) = pid {
-            opened.push(p);
+        let names: Vec<String> = crate::agent_tools::list().as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+        if names != ["list_tabs", "open_url", "read_page", "scroll", "screenshot", "click", "type"] {
+            bad.push(format!("tools {names:?}: a new one may run page script (it must refuse a sealed tab)"));
         }
-        match pid {
-            Some(p) if tabs::is_sealed(&self.app, p) && tabs::share(&self.app, p, true) == Err(tabs::SEALED.to_string()) => {}
-            p => bad.push(format!("popup {p:?} (opened {opened_popup:?}, seen {popup:?}) is not sealed")),
+        let _ = tabs::share(&self.app, id, false);
+        // A popup it opens (with a pretend gesture: a hidden run cannot click): sealed, shareable.
+        let p = self.pw_open_popup(id, "pfpop", opened);
+        match &p {
+            Ok(p) if tabs::is_sealed(&self.app, *p) && tabs::share(&self.app, *p, true).is_ok() => {
+                let _ = tabs::share(&self.app, *p, false);
+            }
+            p => bad.push(format!("popup {p:?}: sealed {}", p.as_ref().is_ok_and(|p| tabs::is_sealed(&self.app, *p)))),
         }
-        let _ = l;
         if bad.is_empty() {
-            Ok("share, the job, 6 tools and the sidebar refused; not listed; the popup sealed and refused".into())
+            Ok("sidebar page text without the password; share and list_tabs work; read_page shows the field as [hidden] as type=text and as a button input (no name as a button); type refused; masked in the screenshot; 7 tools, no eval; the popup sealed and shareable".into())
         } else {
             Err(bad.join("; "))
+        }
+    }
+
+    /// Take a real screenshot of tab `id` and say whether its mask covered the box `el_box` (a
+    /// private-world expression giving [left, top, width, height] in the view's CSS px).
+    fn pw_covered(&self, id: u32, el_box: &str, s: u64) -> Result<bool, String> {
+        let b = self.private_eval(&format!("tab-{id}"), &format!("JSON.stringify({el_box})"))?;
+        let b: [f64; 4] = serde_json::from_str(&b).map_err(|_| format!("no box: {b}"))?;
+        crate::mac::channel::LAST_RECTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let shot = self.direct("screenshot", serde_json::json!({"tab": id}), s);
+        if shot.error || shot.image.is_none() {
+            return Err(format!("screenshot: {}", shot.text));
+        }
+        let rects = crate::mac::channel::LAST_RECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok(b[2] > 0.0 && rects.iter().any(|r| r[0] <= b[0] + 1.0 && r[1] <= b[1] + 1.0 && r[0] + r[2] >= b[0] + b[2] - 1.0 && r[1] + r[3] >= b[1] + b[3] - 1.0))
+    }
+
+    /// The same for element `el` (a private-world expression) of the top page.
+    fn pw_masked(&self, id: u32, el: &str, s: u64) -> Result<bool, String> {
+        self.pw_covered(id, &format!("(function(){{var r={el}.getBoundingClientRect();return [r.left,r.top,r.width,r.height]}})()"), s)
+    }
+
+    /// A fixture page in a new active tab, loaded, then shared with Claude.
+    fn pw_plain_shared(&self, n: &str, opened: &mut Vec<u32>) -> Result<u32, String> {
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", &format!("/page?n={n}"))).map_err(|e| e.to_string())?)?;
+        opened.push(id);
+        wait_for(Duration::from_secs(10), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded)).ok_or(format!("{n} did not load"))?;
+        tabs::share(&self.app, id, true)?;
+        Ok(id)
+    }
+
+    /// Fix round 1, item 3: a password typed by hand (no fill), then shown by the site's eye button,
+    /// on a field with no password hint in its name, id, autocomplete or label. Read first, then
+    /// shown: agent.js's sweep and type watch keep it hidden (read_page, screenshot, typing). Shown
+    /// before Iron's first run on that page: a known limit, printed. Control: seen.
+    fn pw_seen(&self, seen: &mut Vec<String>, opened: &mut Vec<u32>) -> Result<String, String> {
+        use crate::agent_tools::{HIDDEN, NO_TYPING};
+        let secret = format!("typed-{}", pw_rand(16));
+        let make = format!("(function(){{var i=document.createElement('input');i.id='hp';i.name='q';i.type='password';i.value={};document.body.prepend(i);return i.type}})()", serde_json::to_string(&secret).unwrap_or_default());
+        let show = "(function(){var i=document.getElementById('hp');i.type='text';return i.type})()";
+        let s = agent::stops();
+        let read = |id: u32, seen: &mut Vec<String>| -> (bool, Option<String>) {
+            let r = self.direct("read_page", serde_json::json!({"tab": id}), s);
+            seen.push(r.text.replace(&secret, "<typed>"));
+            let data = r.text.split_once('\n').and_then(|(_, j)| serde_json::from_str::<Value>(j).ok()).unwrap_or_default();
+            let f = data["elements"].as_array().into_iter().flatten().find(|e| e["value"] == HIDDEN).and_then(|e| e["id"].as_str().map(str::to_string));
+            (r.error || r.text.contains(&secret), f)
+        };
+        let id = self.pw_plain_shared("pwseen", opened)?;
+        let mut bad = vec![];
+        if self.private_eval(&format!("tab-{id}"), &make)? != "password" {
+            bad.push("the field was not made".to_string());
+        }
+        let (leak0, f0) = read(id, seen);
+        let shown = self.private_eval(&format!("tab-{id}"), show)?;
+        let (leak1, f1) = read(id, seen);
+        if leak0 || f0.is_none() || shown != "text" || leak1 || f1.is_none() {
+            bad.push(format!("read as password: leak {leak0}, hidden {}; shown as {shown:?}: leak {leak1}, hidden {}", f0.is_some(), f1.is_some()));
+        }
+        if let Some(f) = &f1 {
+            let t = self.direct("type", serde_json::json!({"tab": id, "id": f, "text": "x"}), s);
+            if !t.error || t.text != NO_TYPING {
+                bad.push(format!("type: {:?}", t.text));
+            }
+        }
+        match self.pw_masked(id, "document.getElementById('hp')", s) {
+            Ok(true) => {}
+            m => bad.push(format!("screenshot: field masked {m:?}")),
+        }
+        let _ = tabs::share(&self.app, id, false);
+        // The other order, on a fresh page: shown before Iron's first run there.
+        let late = self.pw_plain_shared("pwseen2", opened).and_then(|id2| {
+            self.private_eval(&format!("tab-{id2}"), &make)?;
+            self.private_eval(&format!("tab-{id2}"), show)?;
+            let (leak, _) = read(id2, seen);
+            let _ = tabs::share(&self.app, id2, false);
+            Ok(leak)
+        });
+        println!("INFO passwords: a password field shown as text before Iron's first run on its page (known limit): read_page shows the value {late:?}");
+        if bad.is_empty() {
+            Ok("typed into a plain-named password field, read, then shown as text: [hidden] in read_page, typing refused, masked in the screenshot".into())
+        } else {
+            Err(bad.join("; "))
+        }
+    }
+
+    /// Fix round 1, item 2: a textarea's text (its default value) is not in the sidebar's page text.
+    /// Control: textarea.
+    fn pw_textarea(&self, opened: &mut Vec<u32>) -> Result<String, String> {
+        let (secret, plain) = (format!("ta-{}", pw_rand(16)), format!("plain-{}", pw_rand(8)));
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", "/page?n=pwta")).map_err(|e| e.to_string())?)?;
+        opened.push(id);
+        wait_for(Duration::from_secs(10), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded)).ok_or("the page did not load")?;
+        let js = format!("(function(){{var p=document.createElement('p');p.textContent={};var t=document.createElement('textarea');t.textContent={};document.body.append(p,t);return 'ok'}})()", serde_json::to_string(&plain).unwrap_or_default(), serde_json::to_string(&secret).unwrap_or_default());
+        self.private_eval(&format!("tab-{id}"), &js)?;
+        let _ = tabs::switch(&self.app, id);
+        self.pw_fake_claude()?;
+        let side = self.claude_start(id, "What is on this page?", "").and_then(|ev| self.claude_end(&ev)).and_then(|_| self.claude_rec());
+        *crate::claude::test::BIN.lock().unwrap() = None;
+        let stdin = side?["stdin"].as_str().unwrap_or("").to_string();
+        match (stdin.contains(&plain), stdin.contains(&secret)) {
+            (true, false) => Ok("the page's paragraph was sent, the textarea's text was not".into()),
+            (p, t) => Err(format!("paragraph sent {p}, textarea text sent {t}")),
+        }
+    }
+
+    /// Fix rounds 1 and 2: frames. read_page never reads inside a frame (a plain text field with a
+    /// value in a same-origin frame is absent). The screenshot masks a password field inside a
+    /// same-origin frame. A frame drawn at another size than its page (scale(2)) with a password
+    /// inside is masked whole, since the field's box cannot be mapped. A frame from another site
+    /// is not masked: Iron never fills there, and Claude in Chrome shows it too.
+    /// Controls: frames (no frame walk), offset (always map the field).
+    fn pw_frames(&self, seen: &mut Vec<String>, opened: &mut Vec<u32>) -> Result<String, String> {
+        let (pw, text) = (format!("fr-{}", pw_rand(16)), format!("frtext-{}", pw_rand(16)));
+        let id = self.pw_plain_shared("pwfr", opened)?;
+        let doc = format!("<input id=f type=password value='{pw}'><input id=g value='{text}'>");
+        let other = self.fx.url("localhost", "/page?n=pwfrx");
+        let js = format!("(function(){{var a=document.createElement('iframe');a.id='so';a.style.cssText='display:block;width:320px;height:90px;border:2px solid';a.srcdoc={};var b=document.createElement('iframe');b.id='xo';b.style.cssText='display:block;width:300px;height:80px';b.src={};var c=document.createElement('iframe');c.id='so2';c.style.cssText='display:block;width:160px;height:50px;border:0;transform:scale(2);transform-origin:0 0';c.srcdoc={};var d=document.createElement('iframe');d.id='so3';d.style.cssText='display:block;width:160px;height:50px;border:0;transform:rotate(180deg)';d.srcdoc=c.srcdoc;document.body.prepend(a,b,c,d);return 'ok'}})()", serde_json::to_string(&doc).unwrap_or_default(), serde_json::to_string(&other).unwrap_or_default(), serde_json::to_string(&format!("<input id=f type=password value='{pw}' style='margin-left:60px'>")).unwrap_or_default());
+        self.private_eval(&format!("tab-{id}"), &js)?;
+        let ready = "(function(){return ['so','so2','so3'].every(function(i){var d=document.getElementById(i).contentDocument;return d&&d.getElementById('f')})?'y':'n'})()";
+        wait_for(Duration::from_secs(10), || self.private_eval(&format!("tab-{id}"), ready).as_deref() == Ok("y")).ok_or("the same-origin frame did not load")?;
+        sleep(Duration::from_millis(800)); // the other site's frame
+        let s = agent::stops();
+        let r = self.direct("read_page", serde_json::json!({"tab": id}), s);
+        seen.push(r.text.clone());
+        let read_ok = !r.error && !r.text.contains(&pw) && !r.text.contains(&text);
+        let inner = "(function(){var fr=document.getElementById('so'),r=fr.getBoundingClientRect(),b=fr.contentDocument.getElementById('f').getBoundingClientRect();return [r.left+fr.clientLeft+b.left,r.top+fr.clientTop+b.top,b.width,b.height]})()";
+        let field = self.pw_covered(id, inner, s);
+        sleep(Duration::from_millis(1100));
+        sleep(Duration::from_millis(1100));
+        let scaled = self.pw_masked(id, "document.getElementById('so2')", s);
+        sleep(Duration::from_millis(1100));
+        let rotated = self.pw_masked(id, "document.getElementById('so3')", s);
+        sleep(Duration::from_millis(1100));
+        let other = self.pw_masked(id, "document.getElementById('xo')", s);
+        let _ = tabs::share(&self.app, id, false);
+        match (read_ok, &field, (&scaled, &rotated), &other) {
+            (true, Ok(true), (Ok(true), Ok(true)), Ok(false)) => Ok("read_page has nothing from inside the frames; the screenshot masks the password field in the same-origin frame and the whole scale(2) and rotate(180deg) frames, and leaves the other-site frame alone".into()),
+            (rd, f, (sc, ro), o) => Err(format!("read_page clean {rd} (error {}), same-origin field masked {f:?}, scaled frame masked whole {sc:?}, rotated frame masked whole {ro:?}, other-site frame masked {o:?} (want false)", r.error)),
         }
     }
 
@@ -15494,8 +16039,395 @@ impl Run {
         self.report("window: Window menu, Zoom, Bring All to Front, Enter Full Screen (Ctrl+Cmd+F), Close Window (Cmd+Shift+W) next to Close Tab (Cmd+W)", r);
         let r = self.window_double_click();
         self.report("window: a double-click on empty toolbar space does the title-bar action; on a button or the address field it does nothing", r);
+        let r = self.window_hide();
+        self.report("window: closing the window hides it; Iron keeps running with the same tabs and their views", r);
+        let r = self.window_show();
+        self.report("window: Dock click or New Window shows the hidden window with the same tabs", r);
+        let r = self.window_link();
+        self.report("window: a link from another app while the window is hidden shows it and adds one tab", r);
+        let r = self.window_show_cancels_hide();
+        self.report("window: a show while a close is still pending keeps the window shown (the old hide does nothing)", r);
+        let r = self.window_show_failed();
+        self.report("window: when the window can not be shown, New Tab opens no tab", r);
         let r = self.window_frame();
         self.report("window: a saved frame on a gone screen, or too big, comes back inside a connected screen; a test run saves nothing", r);
+    }
+
+    /// Clear Data for This Site: load `/cspage` on `host` as check `n` and return the tab and its report.
+    #[cfg(target_os = "macos")]
+    fn cs_open(&self, host: &str, n: &str, set: bool) -> Result<(u32, Value), String> {
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url(host, &format!("/cspage?n={n}{}", if set { "&set=1" } else { "" }))).unwrap())?;
+        if !wait(|| self.fx.count(n) >= 1) {
+            let _ = tabs::close(&self.app, id);
+            return Err(format!("no report from {host} for {n}"));
+        }
+        Ok((id, self.fx.latest(n).unwrap_or_default()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_site_lines(&mut self) {
+        let r = self.clear_site_one();
+        self.report("clear site: History > Clear Data for This Site on 127.0.0.1 removes its cookie and local storage and reloads the tab; localhost keeps both", r);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_site_one(&self) -> Result<String, String> {
+        crate::mac::sitedata::NO_ASK.store(true, Ordering::SeqCst);
+        let result = (|| {
+            let cookies = |d: &str| crate::mac::cookies::list_for_test(&self.app, &[(d, "iron_selftest_cs")]).len();
+            for (host, n) in [("127.0.0.1", "csa0"), ("localhost", "csb0"), ("a.localhost", "csd0")] {
+                let (id, r) = self.cs_open(host, n, true)?;
+                let _ = tabs::close(&self.app, id);
+                if r["ls"] != "1" {
+                    return Err(format!("{host}: local storage did not take ({r})"));
+                }
+            }
+            // Fresh loads of both: each sees its own data. The 127.0.0.1 tab is shown last.
+            let (idb, rb) = self.cs_open("localhost", "csb1", false)?;
+            let (ida, ra) = self.cs_open("127.0.0.1", "csa1", false)?;
+            if ra["ls"] != "1" || rb["ls"] != "1" || ra["ck"] != "iron_selftest_cs=1" || rb["ck"] != "iron_selftest_cs=1" {
+                return Err(format!("before: {ra} {rb}"));
+            }
+            if cookies("127.0.0.1") != 1 || cookies("localhost") != 1 {
+                return Err("the store does not list both cookies before".into());
+            }
+            if !crate::menu::direct(&self.app, "clear_site") {
+                return Err("the menu id was not taken".into());
+            }
+            // The tab reloads by itself: a second report from it, and it has nothing left.
+            if !wait(|| self.fx.count("csa1") >= 2) {
+                return Err("the tab did not reload".into());
+            }
+            let ra = self.fx.latest("csa1").unwrap_or_default();
+            if !ra["ls"].is_null() || ra["ck"] != "" {
+                return Err(format!("127.0.0.1 still has data: {ra}"));
+            }
+            if !wait(|| cookies("127.0.0.1") == 0) {
+                return Err("the store still lists the 127.0.0.1 cookie".into());
+            }
+            if cookies("localhost") != 1 {
+                return Err("the localhost cookie is gone".into());
+            }
+            let _ = tabs::close(&self.app, ida);
+            let _ = tabs::close(&self.app, idb);
+            let (idc, rc) = self.cs_open("localhost", "csb2", false)?;
+            if rc["ls"] != "1" || rc["ck"] != "iron_selftest_cs=1" {
+                return Err(format!("localhost lost data: {rc}"));
+            }
+            // Now clear localhost itself: a.localhost (a sibling-looking record name) must stay.
+            if !crate::menu::direct(&self.app, "clear_site") || !wait(|| self.fx.count("csb2") >= 2) {
+                return Err("clearing localhost did not reload the tab".into());
+            }
+            let rb = self.fx.latest("csb2").unwrap_or_default();
+            let _ = tabs::close(&self.app, idc);
+            if !rb["ls"].is_null() || rb["ck"] != "" {
+                return Err(format!("localhost still has data: {rb}"));
+            }
+            let (idd, rd) = self.cs_open("a.localhost", "csd1", false)?;
+            let _ = tabs::close(&self.app, idd);
+            if rd["ls"] != "1" || rd["ck"] != "iron_selftest_cs=1" {
+                return Err(format!("a.localhost lost data when localhost was cleared: {rd}"));
+            }
+            Ok("127.0.0.1 cleared (store and page check), tab reloaded, localhost kept; then localhost cleared and a.localhost kept".to_string())
+        })();
+        crate::mac::sitedata::NO_ASK.store(false, Ordering::SeqCst);
+        result
+    }
+
+    // Page full screen inside the window (fullscreen.rs). The window itself is never made full screen in a
+    // selftest build (it is hidden); what is checked is the page API, the refusal rules, the layout and
+    // the way out. The real macOS full screen is for Ali's hand check.
+    #[cfg(target_os = "macos")]
+    fn fullscreen_lines(&mut self) {
+        let r = self.fs_esc_case();
+        self.report("full screen: Esc leaves, and a click made before it cannot be used to enter again at once", r);
+        let r = self.fs_remove_case();
+        self.report("full screen: an element removed right after requestFullscreen leaves the layout alone and the page with no full-screen element", r);
+        let r = self.fs_pending_esc_case();
+        self.report("full screen: Esc cancels a request that is still waiting for the page's confirm, and the click is gone", r);
+        let r = self.fs_busy_case();
+        self.report("full screen: with another Iron popover open (no room for the notice) the entry is refused; a click older than 1 s buys nothing", r);
+        let r = self.fs_flood_exit_case();
+        self.report("full screen: after 10 junk messages, exitFullscreen still leaves and restores the layout", r);
+        let r = self.fs_flood_case();
+        self.report("full screen: 100 enter requests in a burst: at most a handful are handled, none enters, no answer for the rest", r);
+        let r = self.fs_case();
+        self.report("full screen: no click is refused (the promise rejects, fullscreenerror, the window stays); a click makes the element the full-screen element and the tab covers the whole window (toolbar hidden); exitFullscreen and Esc restore the old bounds", r);
+    }
+
+    // Opens the fixture in a tab and waits for it (the report count grows past what it was).
+    #[cfg(target_os = "macos")]
+    fn fs_tab(&self) -> Result<u32, String> {
+        let before = self.fx.count("fs-ready");
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", "/fstest")).unwrap())?;
+        if !wait(|| self.fx.count("fs-ready") > before) {
+            let _ = tabs::close(&self.app, id);
+            return Err("the page never reported ready".into());
+        }
+        Ok(id)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fs_eval(&self, id: u32, js: &str) -> Result<(), String> {
+        self.app.get_webview(&format!("tab-{id}")).ok_or("no view".to_string())?.eval(js).map_err(|e| e.to_string())
+    }
+
+    // Esc leaves; a second click made before it is dropped by the leave, so the page's own keydown
+    // handler (the page asks again at once) is refused. Control keepcredit: the credit stays and it enters.
+    #[cfg(target_os = "macos")]
+    fn fs_esc_case(&self) -> Result<String, String> {
+        let id = self.fs_tab()?;
+        let out = (|| {
+            let (c0, r0) = (self.fx.count("fs-change"), self.fx.count("fs-rej"));
+            tabs::gestured(&self.app);
+            self.fs_eval(id, "go()")?;
+            if !wait(|| self.fx.count("fs-change") == c0 + 1 && crate::fullscreen::active()) {
+                return Err("the first entry failed".to_string());
+            }
+            tabs::gestured(&self.app); // a second click, spent by nothing yet
+            if !crate::fullscreen::esc() {
+                return Err("Esc did not leave".into());
+            }
+            self.fs_eval(id, "go()")?; // the page's keydown handler asking again
+            if !wait(|| self.fx.count("fs-rej") == r0 + 1) {
+                return Err("the second request was not rejected".into());
+            }
+            if crate::fullscreen::active() {
+                return Err("the page re-entered full screen right after Esc".into());
+            }
+            Ok("Esc left (and would be swallowed); the immediate second request was refused".to_string())
+        })();
+        crate::fullscreen::esc();
+        let _ = tabs::close(&self.app, id);
+        out
+    }
+
+    // The element goes away right after the request: Rust never commits, the layout stays, the promise rejects.
+    // Control early: Rust commits at the request, the tab then covers the toolbar with no full-screen element.
+    #[cfg(target_os = "macos")]
+    fn fs_remove_case(&self) -> Result<String, String> {
+        let id = self.fs_tab()?;
+        let out = (|| {
+            let w = self.app.get_webview(&format!("tab-{id}")).ok_or("no view")?;
+            let before = (w.position().map_err(|e| e.to_string())?, w.size().map_err(|e| e.to_string())?);
+            let n0 = self.fx.count("fs-rm");
+            tabs::gestured(&self.app);
+            self.fs_eval(id, "goRemove()")?;
+            if !wait(|| self.fx.count("fs-rm") == n0 + 1) {
+                return Err("the request never settled".to_string());
+            }
+            sleep(Duration::from_millis(400));
+            let r = self.fx.latest("fs-rm").unwrap();
+            let after = (w.position().map_err(|e| e.to_string())?, w.size().map_err(|e| e.to_string())?);
+            if r["r"] != "rejected" || r["el"] != "" || crate::fullscreen::active() || after != before {
+                return Err(format!("promise {}, element {:?}, active {}, tab {after:?} (was {before:?})", r["r"], r["el"], crate::fullscreen::active()));
+            }
+            Ok("rejected, no full-screen element, layout untouched".to_string())
+        })();
+        crate::fullscreen::esc();
+        let _ = tabs::close(&self.app, id);
+        out
+    }
+
+    // A request that the page never confirms (posted by hand, not through the shim) is cancelled by Esc.
+    // Control pendesc: Esc ignores it.
+    #[cfg(target_os = "macos")]
+    fn fs_pending_esc_case(&self) -> Result<String, String> {
+        let id = self.fs_tab()?;
+        let out = (|| {
+            let r0 = self.fx.count("fs-rej");
+            tabs::gestured(&self.app);
+            self.fs_eval(id, "webkit.messageHandlers.ironfs.postMessage('enter')")?;
+            if !wait(|| crate::fullscreen::pending()) {
+                return Err("no request was left waiting".to_string());
+            }
+            if !crate::fullscreen::esc() {
+                return Err("Esc did not report that it cancelled the request".into());
+            }
+            if crate::fullscreen::pending() || crate::fullscreen::active() {
+                return Err("the request survived Esc".into());
+            }
+            self.fs_eval(id, "go()")?;
+            if !wait(|| self.fx.count("fs-rej") == r0 + 1) {
+                return Err("the click was not dropped by Esc: a new request was not refused".into());
+            }
+            Ok("Esc cancelled the waiting request and dropped the click".to_string())
+        })();
+        crate::fullscreen::esc();
+        let _ = tabs::close(&self.app, id);
+        out
+    }
+
+    // No room for the notice (another Iron popover is open): no entry. And a click older than 1 s is no good.
+    // Control optnotice: the entry goes ahead without the notice.
+    #[cfg(target_os = "macos")]
+    fn fs_busy_case(&self) -> Result<String, String> {
+        use crate::overlay::{Kind, Spec};
+        let id = self.fs_tab()?;
+        let out = (|| {
+            let r0 = self.fx.count("fs-rej");
+            tabs::gestured(&self.app);
+            sleep(Duration::from_millis(1300));
+            self.fs_eval(id, "go()")?;
+            if !wait(|| self.fx.count("fs-rej") == r0 + 1) || crate::fullscreen::active() {
+                return Err("a click 1.3 s old still bought an entry".to_string());
+            }
+            let spec = Spec { kind: Kind::Note, left: 100.0, top: 100.0, arrow: 10.0, tab: None, pair: None, pick: None, save: None, note: Some("busy".into()) };
+            crate::overlay::show(&self.app, spec)?;
+            tabs::gestured(&self.app);
+            self.fs_eval(id, "go()")?;
+            let refused = wait(|| self.fx.count("fs-rej") == r0 + 2);
+            let on = crate::fullscreen::active();
+            crate::overlay::hide(&self.app);
+            if !refused || on {
+                return Err(format!("with a popover open: refused {refused}, entered {on}"));
+            }
+            Ok("an old click and a busy overlay both refuse the entry".to_string())
+        })();
+        crate::overlay::hide(&self.app);
+        crate::fullscreen::esc();
+        let _ = tabs::close(&self.app, id);
+        out
+    }
+
+    // Junk messages never block the way out. Control ratealways: they use up the budget and exit is dropped.
+    #[cfg(target_os = "macos")]
+    fn fs_flood_exit_case(&self) -> Result<String, String> {
+        let id = self.fs_tab()?;
+        let out = (|| {
+            let w = self.app.get_webview(&format!("tab-{id}")).ok_or("no view")?;
+            let before = (w.position().map_err(|e| e.to_string())?, w.size().map_err(|e| e.to_string())?);
+            let c0 = self.fx.count("fs-change");
+            tabs::gestured(&self.app);
+            self.fs_eval(id, "go()")?;
+            if !wait(|| self.fx.count("fs-change") == c0 + 1 && crate::fullscreen::active()) {
+                return Err("the entry failed".to_string());
+            }
+            self.fs_eval(id, "for (let i = 0; i < 10; i++) { webkit.messageHandlers.ironfs.postMessage('enter'); webkit.messageHandlers.ironfs.postMessage('junk' + i); }")?;
+            sleep(Duration::from_millis(300));
+            self.fs_eval(id, "document.exitFullscreen()")?;
+            if !wait(|| !crate::fullscreen::active()) {
+                return Err("exitFullscreen after the junk did not leave".into());
+            }
+            let after = (w.position().map_err(|e| e.to_string())?, w.size().map_err(|e| e.to_string())?);
+            if after != before {
+                return Err(format!("layout {after:?}, wanted {before:?}"));
+            }
+            Ok("left and restored after the junk".to_string())
+        })();
+        crate::fullscreen::esc();
+        let _ = tabs::close(&self.app, id);
+        out
+    }
+
+    // A page that posts to its handler 100 times: the rate limit lets a few through and answers nothing
+    // for the rest. Control norate: all 100 are handled.
+    #[cfg(target_os = "macos")]
+    fn fs_flood_case(&self) -> Result<String, String> {
+        let id = self.fs_tab()?;
+        let out = (|| {
+            let (h0, a0) = (crate::fullscreen::HANDLED.load(Ordering::SeqCst), crate::fullscreen::ACKED.load(Ordering::SeqCst));
+            self.fs_eval(id, "for (let i = 0; i < 100; i++) webkit.messageHandlers.ironfs.postMessage('enter')")?;
+            sleep(Duration::from_millis(700));
+            let (h, a) = (crate::fullscreen::HANDLED.load(Ordering::SeqCst) - h0, crate::fullscreen::ACKED.load(Ordering::SeqCst) - a0);
+            if h == 0 || h > 12 || a > 12 || crate::fullscreen::active() {
+                return Err(format!("handled {h}, answered {a}, active {}", crate::fullscreen::active()));
+            }
+            Ok(format!("100 posted, {h} handled, {a} answered, nothing entered"))
+        })();
+        let _ = tabs::close(&self.app, id);
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fs_case(&self) -> Result<String, String> {
+        let id = self.fs_tab()?;
+        let out = self.fs_run(id);
+        crate::fullscreen::esc();
+        let _ = tabs::close(&self.app, id);
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fs_run(&self, id: u32) -> Result<String, String> {
+        let ev = |js: &str| self.app.get_webview(&format!("tab-{id}")).ok_or("no view".to_string())?.eval(js).map_err(|e| e.to_string());
+        let geo = || -> Result<(i32, i32, u32, u32), String> {
+            let w = self.app.get_webview(&format!("tab-{id}")).ok_or("no view")?;
+            let (p, s) = (w.position().map_err(|e| e.to_string())?, w.size().map_err(|e| e.to_string())?);
+            Ok((p.x, p.y, s.width, s.height))
+        };
+        let near = |a: u32, b: u32| a.abs_diff(b) <= 1;
+        let (c0, r0) = (self.fx.count("fs-change"), self.fx.count("fs-rej"));
+        let ready = self.fx.latest("fs-ready").unwrap();
+        if ready["enabled"] != true || ready["webkit"] != true {
+            return Err(format!("document.fullscreenEnabled is not true: {ready}"));
+        }
+        let before = geo()?;
+        // 1. No click: refused.
+        ev("go()")?;
+        if !wait(|| self.fx.count("fs-rej") == r0 + 1) {
+            return Err("no click: the request was not rejected".into());
+        }
+        if crate::fullscreen::active() || geo()? != before || self.fx.count("fs-change") != c0 {
+            return Err("no click: the layout or the page changed anyway".into());
+        }
+        // 2. A click: enter.
+        tabs::gestured(&self.app);
+        ev("go()")?;
+        if !wait(|| self.fx.count("fs-change") == c0 + 1) {
+            return Err(format!("a click: the page got no fullscreenchange (js error {:?}, ok {})", self.fx.latest("fs-js-error"), self.fx.count("fs-ok")));
+        }
+        let c = self.fx.latest("fs-change").unwrap();
+        let win = self.app.get_window("main").ok_or("no window")?.inner_size().map_err(|e| e.to_string())?;
+        let g = geo()?;
+        if c["el"] != "v" || c["flag"] != true || !crate::fullscreen::active() {
+            return Err(format!("a click: fullscreenElement is {:?}, active {}", c["el"], crate::fullscreen::active()));
+        }
+        if (g.0, g.1) != (0, 0) || !near(g.2, win.width) || !near(g.3, win.height) {
+            return Err(format!("a click: the tab is {g:?}, the window {}x{}", win.width, win.height));
+        }
+        let (w, h, iw, ih) = (c["w"].as_f64().unwrap_or(0.0), c["h"].as_f64().unwrap_or(0.0), c["iw"].as_f64().unwrap_or(1.0), c["ih"].as_f64().unwrap_or(1.0));
+        if (w - iw).abs() > 1.0 || (h - ih).abs() > 1.0 {
+            return Err(format!("the element is {w}x{h}, the viewport {iw}x{ih}"));
+        }
+        // Iron's own notice names the site (an overlay popover, not page DOM).
+        if !wait(|| crate::overlay::state().is_some_and(|s| s["note"].as_str().is_some_and(|n| n == "127.0.0.1 is full screen. Press Esc to exit."))) {
+            return Err(format!("no notice naming the site: {:?}", crate::overlay::state()));
+        }
+        // 3. exitFullscreen restores.
+        ev("document.exitFullscreen()")?;
+        if !wait(|| self.fx.count("fs-change") == c0 + 2 && !crate::fullscreen::active()) {
+            return Err("exitFullscreen: still full screen".into());
+        }
+        if self.fx.latest("fs-change").unwrap()["el"] != "" || geo()? != before {
+            return Err(format!("exitFullscreen: element {:?}, tab {:?} (was {before:?})", self.fx.latest("fs-change").unwrap()["el"], geo()?));
+        }
+        if !wait(|| crate::overlay::state().is_none()) {
+            return Err("the notice stayed after the exit".into());
+        }
+        // 4. Esc restores, and tells the page.
+        tabs::gestured(&self.app);
+        ev("go()")?;
+        if !wait(|| self.fx.count("fs-change") == c0 + 3 && crate::fullscreen::active()) {
+            return Err("second enter failed".into());
+        }
+        if !crate::fullscreen::esc() {
+            return Err("Esc did not report that it left full screen (the monitor would not swallow it)".into());
+        }
+        if !wait(|| self.fx.count("fs-change") == c0 + 4 && !crate::fullscreen::active()) || geo()? != before {
+            return Err(format!("Esc: active {}, tab {:?} (was {before:?}), changes {}", crate::fullscreen::active(), geo()?, self.fx.count("fs-change")));
+        }
+        // 5. A cross-origin child frame keeps WebKit's own full screen: enabled, native request, no shim,
+        // and Iron's window state untouched. (A hidden window gives no user activation, so WebKit may
+        // reject the request itself; the settled answer is reported, and what matters is that it was WebKit's.)
+        if !wait(|| self.fx.latest("fs-frame").is_some() && self.fx.latest("fs-frame-req").is_some()) {
+            return Err("the cross-origin frame never reported".into());
+        }
+        let (f, r) = (self.fx.latest("fs-frame").unwrap(), self.fx.latest("fs-frame-req").unwrap());
+        if f["enabled"] != true || f["native"] != true || f["shim"] != "undefined" || f["top"] != false || crate::fullscreen::active() {
+            return Err(format!("frame: {f}, request {r}, iron active {}", crate::fullscreen::active()));
+        }
+        Ok(format!("frame keeps native full screen (enabled, native request, no shim; request {}); refused without a click; entered with one ({}x{} over the whole window); exitFullscreen and Esc both restored {before:?}", r["r"], g.2, g.3))
     }
 
     #[cfg(target_os = "macos")]
@@ -15603,6 +16535,112 @@ impl Run {
             return Err("the setting \"do nothing\" still zoomed the window".into());
         }
         Ok(format!("empty space zooms and unzooms; button, field and tab buttons do nothing; \"do nothing\" does nothing; this Mac's setting reads as {real:?}"))
+    }
+
+
+    // A closed window only hides (Safari). IRON_WINDOW_CONTROL: killtabs (the close also closes the tab
+    // views), noshow (a reopen shows nothing), nolinkshow (a link does not show the window).
+
+    #[cfg(target_os = "macos")]
+    fn wc_urls(&self) -> Vec<String> {
+        let mut v: Vec<String> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.target.clone()).collect();
+        v.sort();
+        v
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wc_live_tab_views(&self) -> usize {
+        self.app.webviews().keys().filter(|k| k.starts_with("tab-")).count()
+    }
+
+    /// Two tabs open, then the real close request. Returns the tab addresses and the live view count before.
+    #[cfg(target_os = "macos")]
+    fn wc_close(&self, n: &str) -> Result<(Vec<String>, usize), String> {
+        let _ = crate::mac::window::show(&self.app);
+        self.basics_tab(&format!("wc{n}a"), "/page")?;
+        self.basics_tab(&format!("wc{n}b"), "/page")?;
+        let (want, views) = (self.wc_urls(), self.wc_live_tab_views());
+        self.app.get_window("main").ok_or("no main window")?.close().map_err(|e| e.to_string())?;
+        if !wait(|| crate::mac::window::HIDDEN.load(Ordering::SeqCst)) {
+            return Err("the close request did not hide the window".into());
+        }
+        Ok((want, views))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_hide(&self) -> Result<String, String> {
+        let (want, views) = self.wc_close("c")?;
+        sleep(Duration::from_millis(300));
+        let (got, now, alive) = (self.wc_urls(), self.wc_live_tab_views(), self.app.get_window("main").is_some());
+        let _ = crate::mac::window::show(&self.app);
+        self.close_all_with("wc");
+        if got == want && now == views && alive {
+            Ok(format!("{} tabs and {now} views still there; the window object stays", got.len()))
+        } else {
+            Err(format!("{} tabs (wanted {}), {now} views (wanted {views}), window object {alive}", got.len(), want.len()))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_show(&self) -> Result<String, String> {
+        let (want, _) = self.wc_close("s")?;
+        crate::menu::run(&self.app, "new_window")?;
+        let (hidden, got) = (crate::mac::window::HIDDEN.load(Ordering::SeqCst), self.wc_urls());
+        let _ = crate::mac::window::show(&self.app);
+        self.close_all_with("wc");
+        if !hidden && got == want {
+            Ok(format!("shown again with the same {} tabs", got.len()))
+        } else {
+            Err(format!("still hidden {hidden}, {} tabs (wanted {})", got.len(), want.len()))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_show_cancels_hide(&self) -> Result<String, String> {
+        crate::mac::window::show(&self.app)?;
+        self.basics_tab("wcpa", "/page")?;
+        crate::mac::window::hold_hide_for_test(700);
+        let app = self.app.clone();
+        self.on_main(move || crate::mac::window::close_window(&app))?;
+        let shown = crate::mac::window::show(&self.app);
+        sleep(Duration::from_millis(1400));
+        let hidden = crate::mac::window::HIDDEN.load(Ordering::SeqCst);
+        crate::mac::window::hold_hide_for_test(0);
+        let _ = crate::mac::window::show(&self.app);
+        self.close_all_with("wc");
+        shown?;
+        if hidden { Err("the old hide ran after the show".into()) } else { Ok("close pending, show, 1.4 s later the window is still shown".into()) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_show_failed(&self) -> Result<String, String> {
+        let before = tabs::snapshot(&self.app).tabs.len();
+        crate::mac::window::fail_next_show_for_test();
+        let r = crate::menu::run(&self.app, "new_tab");
+        let after = tabs::snapshot(&self.app).tabs.len();
+        let _ = crate::mac::window::show(&self.app);
+        if after > before {
+            self.close_all_with("wc");
+            let id = tabs::snapshot(&self.app).tabs.last().map(|t| t.id);
+            if let Some(id) = id { let _ = tabs::close(&self.app, id); }
+        }
+        if r.is_err() && after == before { Ok("the failed show is an error and no tab opened".into()) } else { Err(format!("result {r:?}, tabs {before} to {after}")) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_link(&self) -> Result<String, String> {
+        let (want, _) = self.wc_close("l")?;
+        crate::links::ready(&self.app);
+        crate::links::opened(&self.app, vec![self.page_url("wclink")]);
+        let ok = wait(|| self.tab_with("wclink").is_some());
+        let (hidden, n) = (crate::mac::window::HIDDEN.load(Ordering::SeqCst), tabs::snapshot(&self.app).tabs.len());
+        let _ = crate::mac::window::show(&self.app);
+        self.close_all_with("wc");
+        if ok && !hidden && n == want.len() + 1 {
+            Ok(format!("the window is shown and the link is tab {n}"))
+        } else {
+            Err(format!("link tab {ok}, still hidden {hidden}, {n} tabs (wanted {})", want.len() + 1))
+        }
     }
 
     #[cfg(target_os = "macos")]

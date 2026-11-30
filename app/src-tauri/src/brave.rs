@@ -325,7 +325,7 @@ pub fn read_conn(conn: &mut rusqlite::Connection, key: &Key, now: f64) -> Result
 /// A private 0700 folder holding the copy. Removed when dropped, whatever happened. `_lock` holds an
 /// exclusive flock on its "lock" file for the whole import, so the launch cleanup of another Iron
 /// never deletes a live copy (even if the Keychain prompt stays open for hours).
-pub struct Copy(PathBuf, #[allow(dead_code)] std::fs::File);
+pub struct Copy(PathBuf, #[allow(dead_code)] std::fs::File, &'static str);
 impl Drop for Copy {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -333,7 +333,7 @@ impl Drop for Copy {
 }
 impl Copy {
     pub fn db(&self) -> PathBuf {
-        self.0.join("Cookies")
+        self.0.join(self.2)
     }
 }
 
@@ -400,6 +400,11 @@ fn open_raw(dir: Option<&std::fs::File>, path: &std::ffi::CStr, flags: i32) -> s
 /// hang the open. fstat on the handle must say regular file. At most 64 MB in all. Brave's files
 /// are only read. The copy holds Brave's encrypted database, so it lives in a 0700 folder.
 pub fn copy_db(profile: &Path) -> Result<Copy, String> {
+    copy_named(profile, "Cookies")
+}
+
+/// `copy_db` for any one file of the profile (Cookies, History, Bookmarks) and its side files.
+fn copy_named(profile: &Path, file: &'static str) -> Result<Copy, String> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let not_real = || "Brave's profile folder is not a real folder.".to_string();
@@ -418,33 +423,34 @@ pub fn copy_db(profile: &Path) -> Result<Copy, String> {
             return Err("Iron could not make a private temp folder.".into());
         }
     };
-    let copy = Copy(out, lock_file);
+    let copy = Copy(out, lock_file, file);
+    let what = if file == "Cookies" { "cookie".to_string() } else { file.to_string() };
     let mut total = 0u64;
-    const BIG: &str = "Brave's cookie file is larger than 64 MB, so Iron did not import it.";
+    let big = format!("Brave's {what} file is larger than 64 MB, so Iron did not import it.");
     for suffix in ["", "-wal", "-shm", "-journal"] {
-        let name = format!("Cookies{suffix}");
+        let name = format!("{file}{suffix}");
         let cname = std::ffi::CString::new(name.as_str()).expect("no NUL in a fixed name");
         let src = match open_raw(Some(&dir), &cname, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("Brave's cookie file was not found.".into()),
-            Err(_) => return Err("Brave's cookie file could not be opened (it may be a link).".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("Brave's {what} file was not found.")),
+            Err(_) => return Err(format!("Brave's {what} file could not be opened (it may be a link).")),
         };
         // fstat: S_ISREG only. A FIFO, device or folder is refused before any read. (O_NONBLOCK has
         // no effect on reads of a regular file, so it can stay set.)
-        let m = src.metadata().map_err(|_| "Brave's cookie file could not be read.".to_string())?;
+        let m = src.metadata().map_err(|_| format!("Brave's {what} file could not be read."))?;
         if !m.is_file() {
-            return Err("Brave's cookie file is not a regular file.".into());
+            return Err(format!("Brave's {what} file is not a regular file."));
         }
         if total + m.len() > MAX_FILE {
-            return Err(BIG.into());
+            return Err(big);
         }
-        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(copy.0.join(&name)).map_err(|_| "Iron could not copy Brave's cookie file.".to_string())?;
+        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(copy.0.join(&name)).map_err(|_| format!("Iron could not copy Brave's {what} file."))?;
         // take: the file may grow while it is copied; never copy past the cap.
-        let n = std::io::copy(&mut std::io::Read::take(&src, MAX_FILE - total + 1), &mut dst).map_err(|_| "Iron could not copy Brave's cookie file.".to_string())?;
+        let n = std::io::copy(&mut std::io::Read::take(&src, MAX_FILE - total + 1), &mut dst).map_err(|_| format!("Iron could not copy Brave's {what} file."))?;
         total += n;
         if total > MAX_FILE {
-            return Err(BIG.into());
+            return Err(big);
         }
     }
     Ok(copy)
@@ -793,13 +799,13 @@ pub fn start(app: &AppHandle) {
     std::thread::spawn(move || {
         let guard = guard;
         let msg = match run(&app) {
-            Ok(Some((n, m))) => Some(format!("Imported {n} cookies from Brave. Skipped {m}.")),
+            Ok(Some(text)) => Some(text),
             Ok(None) => None, // cancelled
             Err(e) => Some(e),
         };
         crate::crumbs::note("brave", match &msg {
             None => "run: ended, cancelled",
-            Some(m) if m.starts_with("Imported ") => "run: ended, imported",
+            Some(m) if m.starts_with("Imported ") || m.contains(" failed: ") => "run: ended, imported",
             Some(_) => "run: ended with a message",
         });
         if let Some(m) = &msg {
@@ -892,22 +898,10 @@ fn label(l: &Listed) -> String {
     }
 }
 
-fn run(app: &AppHandle) -> Result<Option<(usize, usize)>, String> {
+/// The cookie part: copy, Keychain, decrypt, hand to WebKit. (set, skipped).
+fn import_cookies(app: &AppHandle, profile: &Path) -> Result<(usize, usize), String> {
     use crate::crumbs::note;
-    let alert = ask;
-    // Brave keeps recent cookie changes in memory and writes them later, so a copy taken while it
-    // runs can miss the newest ones. Ask Ali to quit it instead of importing a partial set.
-    if brave_running() {
-        note("brave", "run: Brave is running");
-        return Err("Quit Brave first, so every cookie is saved to disk. Then choose File > Import from Brave again.".into());
-    }
-    note("brave", "run: Brave is not running");
-    let Some(profile) = pick_profile(app)? else { return Ok(None) };
-    let notice = "Iron will copy all your Brave cookies, so you stay signed in to your sites.\nWhen macOS asks, choose Allow.";
-    if alert(app, "Import from Brave", notice, &["Import"])? != Some(0) {
-        return Ok(None);
-    }
-    let copy = copy_db(&profile).inspect_err(|_| note("brave", "run: copy failed"))?;
+    let copy = copy_db(profile).inspect_err(|_| note("brave", "run: copy failed"))?;
     note("brave", "run: copied, asking the Keychain");
     let mut pw = keychain_password().inspect_err(|_| note("brave", "run: Keychain gave no key"))?;
     note("brave", "run: Keychain answered");
@@ -920,7 +914,252 @@ fn run(app: &AppHandle) -> Result<Option<(usize, usize)>, String> {
     drop(copy);
     let (set, failed) = crate::mac::cookies::set_all(app, cookies)?;
     note("brave", &format!("run: set {set}, refused {failed}"));
-    Ok(Some((set, skipped + failed)))
+    Ok((set, skipped + failed))
+}
+
+/// One part of the import that may be absent: None if the file is not in the profile at all
+/// (older or fresh profiles), so the alert does not mention it.
+fn present(profile: &Path, file: &str) -> bool {
+    std::fs::symlink_metadata(profile.join(file)).is_ok()
+}
+
+/// The history part. Only counts reach the log.
+fn import_history(app: &AppHandle, profile: &Path) -> Result<usize, String> {
+    use tauri::Manager;
+    let copy = copy_named(profile, "History")?;
+    let rows = read_history(&copy.db(), crate::db::now_ms())?;
+    drop(copy);
+    let n = app.state::<crate::db::Db>().run(|c| merge_history(c, &rows))?;
+    crate::crumbs::note("brave", &format!("run: history read {}, merged {n}", rows.len()));
+    Ok(n)
+}
+
+/// The bookmarks part. Goes through `bookmarks::add`, the writer behind the add_bookmark command,
+/// and tells sync once at the end, as that command does after each add.
+fn import_bookmarks(app: &AppHandle, profile: &Path) -> Result<(usize, usize), String> {
+    use tauri::Manager;
+    let copy = copy_named(profile, "Bookmarks")?;
+    let (items, mut skipped) = read_bookmarks(&copy.db(), crate::db::now_ms())?;
+    drop(copy);
+    let items: Vec<_> = items.into_iter().map(|b| (b.url, b.title, b.added_ms)).collect();
+    let deadline = std::time::Instant::now() + BOOKMARK_BUDGET;
+    let (added, over) = app.state::<crate::db::Db>().run(|c| crate::bookmarks::add_batch(c, &items, deadline))?;
+    skipped += over;
+    if added > 0 {
+        crate::sync_app::changed(app);
+    }
+    crate::crumbs::note("brave", &format!("run: bookmarks added {added}, skipped {skipped}"));
+    Ok((added, skipped))
+}
+
+/// The alert text. Cookies keep their old wording. History and Bookmarks are added only when the
+/// profile has that file; a part that failed says so (the reason has no paths or page text).
+fn summary(cookies: &Result<(usize, usize), String>, history: Option<&Result<usize, String>>, bookmarks: Option<&Result<(usize, usize), String>>) -> String {
+    let mut s = match cookies {
+        Ok((n, m)) => format!("Imported {n} cookies from Brave. Skipped {m}."),
+        Err(e) => format!("Cookies failed: {e}"),
+    };
+    match history {
+        Some(Ok(n)) => s.push_str(&format!(" History: {n} entries.")),
+        Some(Err(e)) => s.push_str(&format!(" History failed: {e}")),
+        None => {}
+    }
+    match bookmarks {
+        Some(Ok((n, m))) => s.push_str(&format!(" Bookmarks: {n} added, {m} skipped.")),
+        Some(Err(e)) => s.push_str(&format!(" Bookmarks failed: {e}")),
+        None => {}
+    }
+    s
+}
+
+/// Ok(Some(text)): the final message. Ok(None): cancelled.
+fn run(app: &AppHandle) -> Result<Option<String>, String> {
+    use crate::crumbs::note;
+    let alert = ask;
+    // Brave keeps recent cookie changes in memory and writes them later, so a copy taken while it
+    // runs can miss the newest ones. Ask Ali to quit it instead of importing a partial set.
+    if brave_running() {
+        note("brave", "run: Brave is running");
+        return Err("Quit Brave first, so every cookie is saved to disk. Then choose File > Import from Brave again.".into());
+    }
+    note("brave", "run: Brave is not running");
+    let Some(profile) = pick_profile(app)? else { return Ok(None) };
+    let notice = "Iron will copy your Brave cookies (so you stay signed in), history and bookmarks.\nWhen macOS asks, choose Allow.";
+    if alert(app, "Import from Brave", notice, &["Import"])? != Some(0) {
+        return Ok(None);
+    }
+    // Each part is on its own: one failing never stops the others.
+    let cookies = import_cookies(app, &profile);
+    let history = present(&profile, "History").then(|| import_history(app, &profile));
+    let bookmarks = present(&profile, "Bookmarks").then(|| import_bookmarks(app, &profile));
+    if history.is_none() && bookmarks.is_none() {
+        return cookies.map(|(n, m)| Some(summary(&Ok((n, m)), None, None)));
+    }
+    Ok(Some(summary(&cookies, history.as_ref(), bookmarks.as_ref())))
+}
+
+// ---- History and bookmarks ----
+
+/// Most history rows read (newest first), bookmark nodes walked, and folder depth followed.
+const MAX_HISTORY: i64 = 100_000;
+const MAX_URL_CHARS: usize = crate::nav::MAX_INPUT;
+const MAX_NODES: usize = 200_000;
+const MAX_DEPTH: usize = 32;
+/// Most bytes of the Bookmarks file read.
+const MAX_BOOKMARKS_FILE: u64 = 32 * 1024 * 1024;
+/// Most time the bookmark merge may take, counted between items; the whole merge is one transaction.
+const BOOKMARK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+const HISTORY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+const BAD_HISTORY: &str = "Brave's history file could not be read.";
+const BAD_BOOKMARKS: &str = "Brave's bookmarks file could not be read.";
+
+/// Chromium microseconds since 1601 to Unix milliseconds. None for 0 or less, or a date before 1970.
+fn chromium_to_ms(us: i64) -> Option<i64> {
+    (us / 1000).checked_sub(11_644_473_600_000).filter(|&ms| ms > 0)
+}
+
+#[derive(Debug, PartialEq)]
+struct HistoryRow {
+    url: String,
+    title: String,
+    visits: i64,
+    last_ms: i64,
+}
+
+/// Read the copied History database (read-only). Bad rows are dropped: not http(s), not
+/// `recordable`, no valid time. A visit time in the future is cut to `now_ms`.
+fn read_history(db: &Path, now_ms: i64) -> Result<Vec<HistoryRow>, String> {
+    let mut conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_| BAD_HISTORY.to_string())?;
+    history_rows(&mut conn, now_ms)
+}
+
+fn history_rows(conn: &mut rusqlite::Connection, now_ms: i64) -> Result<Vec<HistoryRow>, String> {
+    // The file is untrusted: no value, statement or expression may grow big (a generated column such
+    // as hex(zeroblob(N)) would otherwise allocate N bytes per row). Over a limit, the read fails.
+    use rusqlite::limits::Limit::*;
+    for (l, v) in [(SQLITE_LIMIT_LENGTH, 1 << 20), (SQLITE_LIMIT_SQL_LENGTH, 1 << 17), (SQLITE_LIMIT_COLUMN, 64), (SQLITE_LIMIT_EXPR_DEPTH, 32), (SQLITE_LIMIT_COMPOUND_SELECT, 8), (SQLITE_LIMIT_FUNCTION_ARG, 16), (SQLITE_LIMIT_ATTACHED, 0)] {
+        conn.set_limit(l, v).map_err(|_| BAD_HISTORY.to_string())?;
+    }
+    let conn = limit_time(conn, HISTORY_BUDGET);
+    // A real table only (not a view), with no generated or hidden column.
+    let kind: Option<String> = conn.query_row("SELECT type FROM sqlite_master WHERE name = 'urls'", [], |r| r.get(0)).ok();
+    if kind.as_deref() != Some("table") {
+        return Err(BAD_HISTORY.into());
+    }
+    let hidden: i64 = conn.query_row("SELECT count(*) FROM pragma_table_xinfo('urls') WHERE hidden <> 0", [], |r| r.get(0)).map_err(|_| BAD_HISTORY.to_string())?;
+    if hidden != 0 {
+        return Err(BAD_HISTORY.into());
+    }
+    // substr is a second guard: a cut address is longer than `recordable` allows, so it is dropped.
+    let mut stmt = conn
+        .prepare(&format!("SELECT substr(url, 1, {MAX_URL_CHARS}), substr(title, 1, 300), visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT {MAX_HISTORY}"))
+        .map_err(|_| BAD_HISTORY.to_string())?;
+    let mut rows = stmt.query([]).map_err(|_| BAD_HISTORY.to_string())?;
+    let mut out = vec![];
+    loop {
+        let row = match rows.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(_) => return Err(BAD_HISTORY.into()),
+        };
+        let (Ok(url), Ok(visits), Ok(time)) = (row.get::<_, String>(0), row.get::<_, i64>(2), row.get::<_, i64>(3)) else { continue };
+        let title = row.get::<_, String>(1).unwrap_or_default();
+        let Some(ms) = chromium_to_ms(time) else { continue };
+        if !crate::history::recordable(&url) {
+            continue;
+        }
+        out.push(HistoryRow { url, title: crate::bookmarks::clean_title(&title), visits: visits.clamp(1, 1_000_000), last_ms: ms.min(now_ms) });
+    }
+    Ok(out)
+}
+
+/// Merge into Iron's history in one transaction. An existing row keeps its larger visit count and
+/// its newer time, and its own title unless that is empty: nothing goes down. Importing twice
+/// changes nothing. Returns the rows written.
+fn merge_history(c: &rusqlite::Connection, rows: &[HistoryRow]) -> rusqlite::Result<usize> {
+    let tx = c.unchecked_transaction()?;
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO history (url, title, visit_count, last_visit_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(url) DO UPDATE SET visit_count = max(visit_count, excluded.visit_count),
+             last_visit_ms = max(last_visit_ms, excluded.last_visit_ms),
+             title = CASE WHEN title = '' THEN excluded.title ELSE title END",
+        )?;
+        for r in rows {
+            st.execute(rusqlite::params![r.url, r.title, r.visits, r.last_ms])?;
+        }
+    }
+    tx.commit()?;
+    Ok(rows.len())
+}
+
+#[derive(Debug, PartialEq)]
+struct BookmarkItem {
+    url: String,
+    title: String,
+    added_ms: i64,
+}
+
+/// Read the copied Bookmarks file: at most 32 MB. (items, skipped).
+fn read_bookmarks(file: &Path, now_ms: i64) -> Result<(Vec<BookmarkItem>, usize), String> {
+    let mut bytes = vec![];
+    let f = std::fs::File::open(file).map_err(|_| BAD_BOOKMARKS.to_string())?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, MAX_BOOKMARKS_FILE + 1), &mut bytes).map_err(|_| BAD_BOOKMARKS.to_string())?;
+    if bytes.len() as u64 > MAX_BOOKMARKS_FILE {
+        return Err("Brave's bookmarks file is larger than 32 MB, so Iron did not import it.".into());
+    }
+    parse_bookmarks(&bytes, now_ms)
+}
+
+/// Flatten the three roots (bar, other, synced). Folders are walked, not kept. A bad node (no url,
+/// not an http(s) address, bad title, too deep, over the node cap) is skipped and counted.
+fn parse_bookmarks(bytes: &[u8], now_ms: i64) -> Result<(Vec<BookmarkItem>, usize), String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| BAD_BOOKMARKS.to_string())?;
+    let roots = v.get("roots").and_then(|r| r.as_object()).ok_or(BAD_BOOKMARKS)?;
+    let (mut out, mut skipped, mut seen) = (vec![], 0usize, 0usize);
+    let mut stack: Vec<(&serde_json::Value, usize)> = vec![];
+    for name in ["synced", "other", "bookmark_bar"] {
+        if let Some(n) = roots.get(name) {
+            stack.push((n, 0)); // popped last-first, so the bar comes out first
+        }
+    }
+    while let Some((node, depth)) = stack.pop() {
+        seen += 1;
+        if seen > MAX_NODES {
+            skipped += 1;
+            break;
+        }
+        if depth > MAX_DEPTH {
+            skipped += 1;
+            continue;
+        }
+        match node.get("type").and_then(|t| t.as_str()) {
+            Some("folder") => {
+                if let Some(kids) = node.get("children").and_then(|c| c.as_array()) {
+                    // Reversed so the file's order is kept.
+                    stack.extend(kids.iter().rev().map(|k| (k, depth + 1)));
+                }
+            }
+            Some("url") => match bookmark_item(node, now_ms) {
+                Some(b) => out.push(b),
+                _ => skipped += 1,
+            },
+            _ => skipped += 1,
+        }
+    }
+    Ok((out, skipped))
+}
+
+fn bookmark_item(node: &serde_json::Value, now_ms: i64) -> Option<BookmarkItem> {
+    let url = node.get("url")?.as_str()?;
+    let name = node.get("name").and_then(|n| n.as_str()).unwrap_or("");
+    // Over-long names are cut by clean_title; an empty one becomes the address, as add_bookmark does.
+    let title = crate::bookmarks::clean_title(if name.trim().is_empty() { url } else { name });
+    if !crate::history::recordable(url) || crate::bookmarks::valid(url, &title).is_err() {
+        return None;
+    }
+    let added = node.get("date_added").and_then(|d| d.as_str()).and_then(|d| d.parse::<i64>().ok()).and_then(chromium_to_ms).map_or(now_ms, |ms| ms.min(now_ms));
+    Some(BookmarkItem { url: url.to_string(), title, added_ms: added })
 }
 
 /// Selftest hooks: a fake Brave folder and a test password (no Keychain), scripted answers for the
@@ -1089,6 +1328,153 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&d);
         assert_ne!(BLOCKED, NONE_FOUND);
+    }
+
+    const US_2030: i64 = (1_893_456_000 + 11_644_473_600) * 1_000_000;
+    const NOW: i64 = 2_000_000_000_000;
+
+    #[test]
+    fn history_time_to_ms() {
+        assert_eq!(chromium_to_ms(US_2030), Some(1_893_456_000_000));
+        assert_eq!(chromium_to_ms(0), None);
+        assert_eq!(chromium_to_ms(-1), None);
+        assert_eq!(chromium_to_ms(11_644_473_600_000_000), None); // exactly 1970: no real visit
+        assert_eq!(chromium_to_ms(i64::MIN), None);
+    }
+
+    fn history_fixture() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER)").unwrap();
+        let ins = "INSERT INTO urls (url, title, visit_count, last_visit_time) VALUES (?1, ?2, ?3, ?4)";
+        for (u, t, n, us) in [
+            ("https://a.test/", "A", 5, US_2030),
+            ("http://b.test/x", "B", 2, US_2030 - 1_000_000),
+            ("javascript:alert(1)", "bad", 1, US_2030),
+            ("file:///etc/passwd", "bad", 1, US_2030),
+            ("https://c.test/", "no time", 1, 0),
+        ] {
+            c.execute(ins, rusqlite::params![u, t, n, us]).unwrap();
+        }
+        c
+    }
+
+    #[test]
+    fn history_import_merges_and_never_lowers() {
+        let mut src = history_fixture();
+        let rows = history_rows(&mut src, i64::MAX).unwrap();
+        assert_eq!(rows.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), ["https://a.test/", "http://b.test/x"]);
+        assert_eq!(rows[0].last_ms, 1_893_456_000_000);
+        // A visit time in the future is cut to now.
+        assert_eq!(history_rows(&mut src, 1_000).unwrap()[0].last_ms, 1_000);
+        let iron = crate::db::open(":memory:").unwrap();
+        // An existing row with more visits, a newer time and its own title.
+        iron.execute("INSERT INTO history (url, title, visit_count, last_visit_ms) VALUES ('https://a.test/', 'Mine', 9, 2000000000000)", []).unwrap();
+        assert_eq!(merge_history(&iron, &rows).unwrap(), 2);
+        let get = |u: &str| iron.query_row("SELECT title, visit_count, last_visit_ms FROM history WHERE url = ?1", [u], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).unwrap();
+        assert_eq!(get("https://a.test/"), ("Mine".into(), 9, 2_000_000_000_000));
+        assert_eq!(get("http://b.test/x"), ("B".into(), 2, 1_893_455_999_000));
+        // Twice is the same as once.
+        merge_history(&iron, &rows).unwrap();
+        assert_eq!(get("http://b.test/x").1, 2);
+        // The real file path: a missing History file is an error, not a panic.
+        assert!(read_history(Path::new("/nonexistent/History"), 0).is_err());
+    }
+
+    #[test]
+    fn hostile_history_schemas_are_refused_fast() {
+        let start = Instant::now();
+        // A generated column that would make a 1 GB string for every row.
+        let mut gen = rusqlite::Connection::open_in_memory().unwrap();
+        gen.execute_batch("CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT AS (hex(zeroblob(100000000))), visit_count INTEGER, last_visit_time INTEGER);
+            INSERT INTO urls (url, visit_count, last_visit_time) VALUES ('https://a.test/', 1, 13400000000000000)").unwrap();
+        assert!(history_rows(&mut gen, i64::MAX).is_err());
+        // The same value as a plain table that is fine, so the refusal is the schema check, not luck.
+        let mut view = rusqlite::Connection::open_in_memory().unwrap();
+        view.execute_batch("CREATE TABLE real (url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+            CREATE VIEW urls AS SELECT url, hex(zeroblob(100000000)) AS title, visit_count, last_visit_time FROM real;
+            INSERT INTO real VALUES ('https://a.test/', 't', 1, 13400000000000000)").unwrap();
+        assert!(history_rows(&mut view, i64::MAX).is_err());
+        // Even with the schema checks passed, a stored value over the length limit fails the read.
+        let mut big = rusqlite::Connection::open_in_memory().unwrap();
+        big.execute_batch("CREATE TABLE urls (url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER)").unwrap();
+        big.execute("INSERT INTO urls VALUES ('https://a.test/', zeroblob(2000000), 1, 13400000000000000)", []).unwrap();
+        assert!(history_rows(&mut big, i64::MAX).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "refused fast");
+    }
+
+    #[test]
+    fn a_db_error_midway_leaves_no_bookmarks() {
+        let iron = crate::db::open(":memory:").unwrap();
+        iron.execute_batch("CREATE TRIGGER boom BEFORE INSERT ON bookmarks WHEN NEW.url = 'https://boom.test/' BEGIN SELECT RAISE(ABORT, 'x'); END").unwrap();
+        let item = |u: &str| (u.to_string(), "t".to_string(), 1i64);
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let items = [item("https://one.test/"), item("https://two.test/"), item("https://boom.test/"), item("https://four.test/")];
+        assert!(crate::bookmarks::add_batch(&iron, &items, far).is_err());
+        assert!(crate::bookmarks::list(&iron).unwrap().is_empty(), "rolled back");
+        // Past the deadline: also nothing kept.
+        assert!(crate::bookmarks::add_batch(&iron, &items[..2], std::time::Instant::now() - std::time::Duration::from_secs(1)).is_err());
+        assert!(crate::bookmarks::list(&iron).unwrap().is_empty());
+        // Without the bad one, all go in, once.
+        assert_eq!(crate::bookmarks::add_batch(&iron, &[items[0].clone(), items[1].clone(), items[0].clone()], far).unwrap(), (2, 1));
+    }
+
+    #[test]
+    fn bookmarks_flatten_and_skip_bad_nodes() {
+        let deep = (0..40).fold(serde_json::json!({"type":"url","name":"deep","url":"https://deep.test/"}), |inner, _| serde_json::json!({"type":"folder","children":[inner]}));
+        let doc = serde_json::json!({"roots": {
+            "bookmark_bar": {"type":"folder","children":[
+                {"type":"url","name":"A","url":"https://a.test/","date_added":US_2030.to_string()},
+                {"type":"folder","name":"F","children":[
+                    {"type":"url","name":"B","url":"http://b.test/"},
+                    {"type":"folder","children":[{"type":"url","name":"","url":"https://c.test/"}]}
+                ]},
+                {"type":"url","name":"js","url":"javascript:alert(1)"},
+                {"type":"url","name":"no url"},
+                {"type":"url","name":"x".repeat(5000),"url":"https://long.test/"},
+                deep
+            ]},
+            "other": {"type":"folder","children":[{"type":"url","name":"O","url":"https://o.test/"}]},
+            "synced": {"type":"folder","children":[]}
+        }});
+        let (items, skipped) = parse_bookmarks(doc.to_string().as_bytes(), NOW).unwrap();
+        let urls: Vec<&str> = items.iter().map(|b| b.url.as_str()).collect();
+        assert_eq!(urls, ["https://a.test/", "http://b.test/", "https://c.test/", "https://long.test/", "https://o.test/"]);
+        assert_eq!(items[0].added_ms, 1_893_456_000_000);
+        assert_eq!(items[1].added_ms, NOW, "no date: now");
+        assert_eq!(items[2].title, "https://c.test/", "empty name: the address");
+        assert_eq!(items[3].title.chars().count(), crate::bookmarks::MAX_TITLE, "huge title is cut, not refused");
+        assert_eq!(skipped, 3, "javascript, no url, too deep");
+        assert!(parse_bookmarks(b"{}", 0).is_err());
+        assert!(parse_bookmarks(b"not json", 0).is_err());
+    }
+
+    #[test]
+    fn bookmarks_skip_known_and_missing_history_does_not_stop_them() {
+        let dir = std::env::temp_dir().join(format!("iron-bravetest-bm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Bookmarks"), r#"{"roots":{"bookmark_bar":{"type":"folder","children":[
+            {"type":"url","name":"A","url":"https://a.test/"},{"type":"url","name":"A again","url":"https://a.test/"},{"type":"url","name":"N","url":"https://new.test/"}]}}}"#).unwrap();
+        assert!(!present(&dir, "History") && present(&dir, "Bookmarks"));
+        // History is missing: that part fails alone.
+        assert!(copy_named(&dir, "History").is_err());
+        // Bookmarks still copies, reads and imports.
+        let copy = copy_named(&dir, "Bookmarks").unwrap();
+        let (items, skipped) = read_bookmarks(&copy.db(), 1).unwrap();
+        drop(copy);
+        assert_eq!((items.len(), skipped), (3, 0));
+        let iron = crate::db::open(":memory:").unwrap();
+        crate::bookmarks::add(&iron, "https://a.test/", "Mine", 7).unwrap();
+        let batch: Vec<_> = items.into_iter().map(|b| (b.url, b.title, b.added_ms)).collect();
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(crate::bookmarks::add_batch(&iron, &batch, later).unwrap(), (1, 2));
+        let titles: Vec<String> = crate::bookmarks::list(&iron).unwrap().into_iter().map(|b| b.title).collect();
+        assert!(titles.contains(&"Mine".to_string()) && titles.contains(&"N".to_string()) && titles.len() == 2);
+        // The alert names the failed part and keeps the others.
+        let text = summary(&Ok((3, 1)), Some(&Err("x".into())), Some(&Ok((1, 2))));
+        assert_eq!(text, "Imported 3 cookies from Brave. Skipped 1. History failed: x Bookmarks: 1 added, 2 skipped.");
+        assert_eq!(summary(&Ok((1, 0)), None, None), "Imported 1 cookies from Brave. Skipped 0.");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -611,6 +611,19 @@ pub fn tab_config(app: &AppHandle, label: &str, hidden: Option<(u64, u64)>) -> R
     }
 }
 
+/// A popup's configuration: WebKit's offered one with a fresh controller (mac/blocker.rs
+/// `popup_config`). Called on the main thread inside WebKit's new-window call, so it never waits:
+/// lists not ready yet, a store that is not the profile's, or no shield, and there is no popup.
+#[cfg(target_os = "macos")]
+pub fn popup_config(app: &AppHandle, label: &str, offered: objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>) -> Result<TabConfig, String> {
+    let ready = shield(app).is_some_and(|s| *lock(&s.ready.0));
+    if !ready || !crate::mac::blocker::popup_config(label, &offered) {
+        forget(app, label);
+        return Err("no popup configuration".into());
+    }
+    Ok(TabConfig { cfg: Some(offered), app: app.clone() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::host_of;

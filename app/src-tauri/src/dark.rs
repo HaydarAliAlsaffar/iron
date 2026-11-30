@@ -17,20 +17,16 @@ const JS: &str = include_str!("dark.js");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
-    #[serde(default = "yes")]
+    #[serde(default)]
     pub on: bool,
     /// Sites where dark pages are off (a site also covers its subdomains).
     #[serde(default)]
     pub off: Vec<String>,
 }
 
-fn yes() -> bool {
-    true
-}
-
 impl Default for Config {
     fn default() -> Self {
-        Config { on: true, off: vec![] }
+        Config { on: false, off: vec![] } // off unless Ali turns it on (30/11/26)
     }
 }
 
@@ -206,7 +202,7 @@ mod tests {
         let parsed = Config::parse(br#"{"on":false,"off":["good.com","bad host","GOOD.com","a/b"]}"#).unwrap();
         assert_eq!((parsed.on, parsed.off), (false, vec!["good.com".to_string()]));
         assert!(Config::parse(b"not json").is_none());
-        assert!(Config::parse(b"{}").unwrap().on); // default is on
+        assert!(!Config::parse(b"{}").unwrap().on); // default is off
     }
 
     #[test]

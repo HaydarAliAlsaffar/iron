@@ -19,6 +19,7 @@ mod dark;
 mod db;
 mod downloads;
 mod filters;
+mod fullscreen;
 mod grants;
 mod hidden;
 mod history;
@@ -62,9 +63,6 @@ use tauri::{LogicalPosition, LogicalSize, Manager, Webview, WebviewUrl, WindowEv
 /// Held by every process spawn in Iron (claude.rs, brave.rs, mac/cookies.rs, mac/apw.rs, and the
 /// selftest's sweep decoys). mac/apw.rs holds it from making its pipe until Chrome has started:
 /// macOS has no pipe2, so for a moment that pipe could leak into a child forked by another thread.
-/// Real runs only: the window frame is remembered and saved at a clean quit (mac/window.rs).
-#[cfg(target_os = "macos")]
-static REMEMBER_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -748,10 +746,17 @@ fn main() {
         .on_window_event(|w, e| {
             if matches!(e, WindowEvent::Resized(_)) {
                 let _ = tabs::layout(w.app_handle());
+                fullscreen::resized(w.app_handle());
+            }
+            // The red button and Cmd+Shift+W: the window closes, Iron keeps running (mac/window.rs).
+            #[cfg(target_os = "macos")]
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                mac::window::close_window(w.app_handle());
             }
             // Remember where the window is (memory only; written at a clean quit). Not in test runs.
             #[cfg(target_os = "macos")]
-            if matches!(e, WindowEvent::Resized(_) | WindowEvent::Moved(_)) && REMEMBER_FRAME.load(Ordering::SeqCst) {
+            if matches!(e, WindowEvent::Resized(_) | WindowEvent::Moved(_)) && mac::window::REAL.load(Ordering::SeqCst) {
                 mac::window::note(w.app_handle());
             }
             // Iron became active: a sync run, if sync is on (one flag check if it is off).
@@ -827,6 +832,7 @@ fn main() {
             agent_tools::init(app.handle());
             hidden::start(app.handle());
             watchdog::init(app.handle());
+            fullscreen::init(app.handle());
             // The password helper: sleep and screen lock stop it; a crash's leftover is swept.
             #[cfg(target_os = "macos")]
             mac::apw::init(app.handle());
@@ -840,7 +846,7 @@ fn main() {
             #[cfg(not(target_os = "macos"))]
             let restored: Option<((f64, f64), (f64, f64))> = None;
             #[cfg(target_os = "macos")]
-            REMEMBER_FRAME.store(!hidden, Ordering::SeqCst);
+            mac::window::REAL.store(!hidden, Ordering::SeqCst);
             let mut wb = WindowBuilder::new(app, "main")
                 .title("Iron")
                 .inner_size(1280.0, 800.0)
@@ -927,16 +933,11 @@ fn main() {
             links::opened(app, urls);
             return;
         }
-        // Dock icon clicked while the window is minimized or hidden: bring it back. (tao answers "no" to
-        // AppKit's default handling, so nothing else does it.) Closing the window quits Iron, so there is
-        // never "no window" to rebuild.
+        // Dock icon clicked with no visible window (minimized, hidden, or closed: Iron keeps running after
+        // the last window closes). tao answers "no" to AppKit's default handling, so nothing else does it.
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
-            if let Some(w) = app.get_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+        if let tauri::RunEvent::Reopen { .. } = event {
+            mac::window::reopen(app);
             return;
         }
         // A clean quit saves the tabs and removes running.flag (a crash leaves it behind).
@@ -948,7 +949,7 @@ fn main() {
             history::drain(std::time::Duration::from_secs(2));
             session::on_exit(app);
             #[cfg(target_os = "macos")]
-            if REMEMBER_FRAME.load(Ordering::SeqCst) {
+            if mac::window::REAL.load(Ordering::SeqCst) {
                 if let Some(d) = app.try_state::<db::DataDir>() {
                     mac::window::save(&d.0);
                 }
