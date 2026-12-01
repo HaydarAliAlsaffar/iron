@@ -696,22 +696,76 @@ pub fn fill_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool {
 /// recorded it, it is marked sealed for life and this is true. Quick, memory only (the main
 /// thread calls it right before the fill script goes to WebKit).
 pub fn seal_if_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool {
-    with(app, |i| {
+    let mut sealed = Vec::new();
+    let mut scripted = Vec::new();
+    let same = with(app, |i| {
         let same = spot_of(i, spot.id, busy).as_ref() == Ok(spot);
         if same {
-            // Its whole popup family is sealed in the same step: popups are WebKit's own, so a page can
-            // reach its opener, the popups it opened before the fill and their other popups through
-            // window.opener and the windows window.open returned. The family: every tab whose chain
-            // shares a tab with this one's (`from` plus itself). They stay in Claude's group if they
-            // were in it (30/11/26: only password fields are hidden from Claude).
-            let fam: Vec<u32> = i.tabs.iter().find(|t| t.id == spot.id).map(|t| [t.from.as_slice(), &[t.id]].concat()).unwrap_or_default();
-            for t in i.tabs.iter_mut().filter(|t| !t.hidden && (fam.contains(&t.id) || t.from.iter().any(|f| fam.contains(f)))) {
+            let fam = family(i, spot.id);
+            // Fix N1: a Claude script ran in a page of the family; it could read the filled value and
+            // write it where Claude reads. No seal and no fill: those pages load again first.
+            #[cfg(target_os = "macos")]
+            scripted.extend(fam.iter().map(|id| label(*id)).filter(|l| crate::mac::channel::is_scripted(l) && !crate::agent_tools::dev_control("fillscripted")));
+            if !scripted.is_empty() {
+                return false;
+            }
+            for t in i.tabs.iter_mut().filter(|t| fam.contains(&t.id)) {
                 t.sealed = true;
                 i.sealed_ever.insert(t.id);
+                sealed.push((t.id, t.url.clone()));
             }
         }
         same
+    });
+    #[cfg(target_os = "macos")]
+    scripted.iter().for_each(|l| {
+        crate::mac::channel::end_scripts(l);
+    });
+    after_seal(&sealed);
+    same
+}
+
+/// The popup family of tab `id`: popups are WebKit's own, so a page can reach its opener, the popups
+/// it opened and their other popups through window.opener and the windows window.open returned. The
+/// family: every tab (not hidden) whose chain shares a tab with this one's (`from` plus itself).
+fn family(i: &Inner, id: u32) -> Vec<u32> {
+    let fam: Vec<u32> = i.tabs.iter().find(|t| t.id == id).map(|t| [t.from.as_slice(), &[t.id]].concat()).unwrap_or_default();
+    i.tabs.iter().filter(|t| !t.hidden && (fam.contains(&t.id) || t.from.iter().any(|f| fam.contains(f)))).map(|t| t.id).collect()
+}
+
+/// Tab `label`'s popup family (itself included) as (id, address). Fix N1 (channel::key).
+pub fn family_of(app: &AppHandle, label: &str) -> Vec<(u32, String)> {
+    let Some(id) = label.strip_prefix("tab-").and_then(|n| n.parse::<u32>().ok()) else { return Vec::new() };
+    with(app, |i| family(i, id).into_iter().filter_map(|f| i.tabs.iter().find(|t| t.id == f).map(|t| (f, t.url.clone()))).collect())
+}
+
+/// CiC round 4 fix H1, right after tabs were sealed (main thread): their console and request
+/// recording ends now (a page script may log the filled value), and Ali's script Allow for their
+/// origins ends in every task. Selftest control `sealcap` keeps the recording. Fix N1 does the same
+/// when Ali types a secret into a scripted page.
+pub fn after_seal(sealed: &[(u32, String)]) {
+    let origins: Vec<String> = sealed.iter().filter_map(|(_, u)| Url::parse(u).ok().and_then(|u| crate::grants::origin_key(&u))).collect();
+    crate::agent_tools::revoke_js(&origins);
+    #[cfg(target_os = "macos")]
+    if !crate::agent_tools::dev_control("sealcap") {
+        sealed.iter().for_each(|(id, _)| crate::mac::channel::cap_stop(&label(*id)));
+    }
+}
+
+/// Seal tab `id` as a fill in its popup family would, without a fill (selftest: a shared tab sealed
+/// while Claude records it). Main thread.
+#[cfg(feature = "selftest")]
+pub fn seal_for_test(app: &AppHandle, id: u32) {
+    let sealed: Vec<(u32, String)> = with(app, |i| {
+        let t = i.tabs.iter_mut().find(|t| t.id == id)?;
+        t.sealed = true;
+        let url = t.url.clone();
+        i.sealed_ever.insert(id);
+        Some((id, url))
     })
+    .into_iter()
+    .collect();
+    after_seal(&sealed);
 }
 
 /// After a seal (called off the main thread, after the fill step): the chrome and the layout are
@@ -724,8 +778,7 @@ pub fn sealed_now(app: &AppHandle) {
 }
 
 /// Did Iron fill a password in tab `id` (or in a tab that opened it, before or after the fill)?
-/// Selftest only for now: no Claude tool runs page script, so nothing else needs to ask.
-#[cfg(feature = "selftest")]
+/// javascript_tool refuses such a tab (CiC round 4); the selftest reads it too.
 pub fn is_sealed(app: &AppHandle, id: u32) -> bool {
     with(app, |i| i.tabs.iter().any(|t| t.id == id && t.sealed))
 }
@@ -815,6 +868,10 @@ fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(
         // the input lock) finishes first; none starts after this.
         crate::agent::input_barrier();
     }
+    // CiC round 4: what was recorded for the old owner goes (unshared, or claimed by the sidebar).
+    if !on || sidebar {
+        stop_capture(app, vec![id]);
+    }
     if changed {
         crate::downloads::committed(app, &label(id));
         layout(app).map_err(|e| e.to_string())?;
@@ -869,6 +926,7 @@ fn unsettled(t: &Tab) -> bool {
 /// blocks, never takes the operation lock (Stop runs on the main thread, which tab operations wait
 /// for). The layout change and the closes go on other threads.
 pub fn clear_agent(app: &AppHandle) {
+    stop_capture(app, with(app, |i| i.tabs.iter().filter(|t| t.agent).map(|t| t.id).collect()));
     let (gone, any, shut) = with(app, |i| {
         i.agent_on = false;
         // Hidden pages leave the list in this same step, so none of them can become a tab.
@@ -1129,6 +1187,7 @@ pub fn end_job(app: &AppHandle, job: u64) {
     if job == 0 {
         return;
     }
+    stop_capture(app, with(app, |i| i.tabs.iter().filter(|t| t.job == job).map(|t| t.id).collect()));
     let (gone, any, shut) = with(app, |i| {
         // Its hidden pages close (side_ended retired their stores first); they never become tabs.
         let gone = take_hidden(i, |t| t.job == job);
@@ -1155,6 +1214,30 @@ pub fn end_job(app: &AppHandle, job: u64) {
             push(&app);
         });
     }
+}
+
+/// CiC round 4: the console and request recording of these tabs ends (a Stop, the job's end, an
+/// unshare): what was kept goes and the recorder's scripts leave the tab (mac/channel.rs `cap_stop`).
+/// Then a tab whose page ran a Claude script loads again (fix H1, `end_scripts`), so nothing the
+/// script left running outlives the task. Selftest controls `keepcap` and `noreload` skip a step.
+fn stop_capture(app: &AppHandle, ids: Vec<u32>) {
+    crate::agent_tools::forget_secrets(&ids);
+    #[cfg(target_os = "macos")]
+    if !ids.is_empty() {
+        let (keep, reload) = (crate::agent_tools::dev_control("keepcap"), !crate::agent_tools::dev_control("noreload"));
+        let _ = app.run_on_main_thread(move || {
+            for id in &ids {
+                if !keep {
+                    crate::mac::channel::cap_stop(&label(*id));
+                }
+                if reload {
+                    crate::mac::channel::end_scripts(&label(*id));
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, ids);
 }
 
 /// An agent click or Enter that did not ask is about to go: start the 2 s navigation stop in tab
@@ -1267,6 +1350,20 @@ pub fn claude_gesture(app: &AppHandle, id: u32, seen: u64) {
     with(app, |i| {
         if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id && t.agent) {
             (t.claude_act, t.popped) = (Some((Instant::now(), t.commits, seen)), None);
+        }
+    });
+}
+
+/// CiC round 4: a script is about to run in tab `id`. WebKit runs it as if the user had clicked, so
+/// a token left by an earlier Claude click must not let it open a tab: the token goes. Quick, memory
+/// only (the main thread calls it). Selftest control IRON_DEV_CONTROL=keeptoken leaves it.
+pub fn drop_gesture(app: &AppHandle, id: u32) {
+    if crate::agent_tools::dev_control("keeptoken") {
+        return;
+    }
+    with(app, |i| {
+        if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id) {
+            t.claude_act = None;
         }
     });
 }
@@ -1388,7 +1485,7 @@ pub fn agent_navigate(app: &AppHandle, id: u32, url: Url, seen: u64, once: bool)
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    navigate_tab(app, id, url)
+    navigate_tab(app, id, url, false)
 }
 
 /// Selftest only: hold a hidden page's `on_navigation` (main thread) after its first checks and
@@ -1651,6 +1748,11 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             // list is not in memory (from memory only, grants::nav_refusal).
             let refusal = crate::grants::nav_refusal(u);
             let main = main_frame();
+            // Fix round 3: a scripted page's back-forward cache could not be cleared in this view.
+            #[cfg(target_os = "macos")]
+            if main && tauri_runtime_wry::wry::navigation_history() && crate::mac::channel::history_blocked(&label(id)) {
+                return false;
+            }
             let mut park = None;
             let (found, frozen, stopped, blocked, file_ok, from) = with(&nav_app, |i| {
                 let r = i.tabs.iter_mut().find(|t| t.id == id).map_or((false, false, false, None, false, None), |t| {
@@ -1685,8 +1787,9 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             if let Some((freeze, job)) = park {
                 let (app, url) = (nav_app.clone(), u.as_str().to_string());
                 std::thread::spawn(move || {
-                    park_popup(&app, id, &url);
-                    crate::agent_tools::frozen(&app, &label(id), &url, 0, freeze, false, job, 0);
+                    if park_popup(&app, id, &url) {
+                        crate::agent_tools::frozen(&app, &label(id), &url, 0, freeze, false, job, 0);
+                    }
                 });
                 return false;
             }
@@ -2650,14 +2753,16 @@ fn close_unused(app: &AppHandle, ids: Vec<u32>) {
                 // A frozen tab's page is on a site Claude was never let into: it must not run on as a
                 // normal tab. Its load stops first, while it is still frozen (nothing new commits),
                 // then it is unshared and sent to about:blank (a frozen tab cancels that load too).
-                let frozen = with(&app, |i| i.tabs.iter().any(|t| t.id == id && t.frozen));
+                let (frozen, job) = with(&app, |i| i.tabs.iter().find(|t| t.id == id).map_or((false, 0), |t| (t.frozen, t.job)));
                 if frozen {
                     stop_loading(&app, id);
                 }
                 with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.agent, t.allowed, t.frozen, t.once, t.opened, t.job, t.added) = (false, None, false, false, false, 0, false)));
                 if frozen && !popup_control("noblank") && !blank_tab(&app, id) {
-                    // about:blank could not start: the tab stays frozen (every load cancelled).
-                    with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.agent, t.frozen) = (true, true)));
+                    // about:blank could not start: the tab stays frozen (every load cancelled), and
+                    // stays Claude's unused tab of the same job, so the next job end or Stop tries
+                    // the close (or the blank) again.
+                    with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.agent, t.frozen, t.opened, t.job) = (true, true, true, job)));
                 }
                 push(&app);
             }
@@ -2695,17 +2800,49 @@ pub fn close_denied(app: &AppHandle, id: u32) {
 /// A Claude popup (never used by Ali) froze on a site that is not allowed: before Ali is asked, drop
 /// its view, so the page there has no window.opener into Claude's tab while he decides, and keep it as
 /// a sleeping frozen tab on `url`. A later wake builds a fresh view with no opener. Takes the op lock.
-pub fn park_popup(app: &AppHandle, id: u32, url: &str) {
+/// True when Ali may be asked: the tab was parked, or there was nothing to park. If its view does
+/// not close, the live page keeps its window.opener: the tab is not parked and nobody is asked; it
+/// stays frozen and every tool refuses it (channel `mark_stuck`) until a fresh load of Iron's.
+/// Control `parkask` (IRON_POPUP_CONTROL) asks anyway.
+pub fn park_popup(app: &AppHandle, id: u32, url: &str) -> bool {
     let _op = op_lock(app);
     if popup_control("nopark") || !with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent && t.opened && t.frozen && !t.lazy && !t.from.is_empty())) {
-        return;
+        return true;
     }
     if let Ok(w) = webview(app, id) {
-        let _ = w.close();
+        #[cfg(feature = "selftest")]
+        let closed = if PARK_FAIL.load(Ordering::SeqCst) { Err("held by the selftest".to_string()) } else { w.close().map_err(|e| e.to_string()) };
+        #[cfg(not(feature = "selftest"))]
+        let closed = w.close().map_err(|e| e.to_string());
+        if let (Err(e), false) = (&closed, popup_control("parkask")) {
+            eprintln!("tabs: a popup's view did not close ({e}); it stays frozen and refused to every tool");
+            #[cfg(target_os = "macos")]
+            crate::mac::channel::mark_stuck(&label(id));
+            return false;
+        }
     }
     crate::shield::forget(app, &label(id));
     with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.lazy, t.loaded, t.popup, t.target, t.url) = (true, false, false, url.to_string(), url.to_string())));
     push(app);
+    true
+}
+
+/// Selftest only: a popup's view does not close when it is parked (the park line).
+#[cfg(feature = "selftest")]
+pub static PARK_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// Selftest only: link tab `child` to `opener` as its popup (the family line).
+#[cfg(feature = "selftest")]
+pub fn test_link(app: &AppHandle, child: u32, opener: u32) {
+    with(app, |i| i.tabs.iter_mut().find(|t| t.id == child).map(|t| t.from = vec![opener]));
+}
+
+/// Fix round 3: Iron's fresh load of a tab failed (mac/channel.rs `reset_failed`): a tab Claude
+/// opened is closed. Off the main thread.
+pub fn close_after_reset(app: &AppHandle, id: u32) {
+    if with(app, |i| i.tabs.iter().any(|t| t.id == id && t.opened)) {
+        let _ = close(app, id);
+    }
 }
 
 /// Close a tab. If it was active, the tab that slides into its place (same index,
@@ -3016,12 +3153,15 @@ pub fn nth(app: &AppHandle, n: Option<usize>) -> Result<(), String> {
     show_only(app, t.ok_or("no such tab")?.id)
 }
 
-/// Navigate tab `id` (the chrome's address bar and Claude's `agent_navigate`).
+/// Navigate tab `id` from the chrome's address bar (Ali's own).
 pub fn navigate(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
-    navigate_tab(app, id, url)
+    navigate_tab(app, id, url, true)
 }
 
-fn navigate_tab(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
+/// Navigate tab `id`: Ali's address bar (`ali`) or Claude's `agent_navigate`. In a tab Iron blocks
+/// for Claude (fix round 3, `channel::blocked`), only Ali's load is Iron's own recorded load, whose
+/// commit ends the block (Claude's navigation never does).
+fn navigate_tab(app: &AppHandle, id: u32, url: Url, ali: bool) -> Result<(), String> {
     check_target(app, &url)?;
     if url.as_str().len() > MAX_URL {
         return Err("address too long".into());
@@ -3032,7 +3172,20 @@ fn navigate_tab(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
     let w = webview(app, id)?;
     update(app, &label(id), |t| t.target = url.as_str().to_string());
     let watch = Watch::start(app, id);
-    w.navigate(url).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let url = match crate::mac::channel::blocked(&label(id)).filter(|_| ali) {
+        Some(_) => {
+            let l = label(id);
+            w.with_webview(move |pw| crate::mac::channel::ali_load(&l, pw.inner(), url)).map_err(|e| e.to_string())?;
+            None
+        }
+        None => Some(url),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let url = Some((url, ali).0);
+    if let Some(url) = url {
+        w.navigate(url).map_err(|e| e.to_string())?;
+    }
     watch.run(app, id);
     Ok(())
 }

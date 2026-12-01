@@ -393,6 +393,12 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
             names::key();
             // Marks a real Enter for the save snapshot (one responder walk, nothing else).
             save::key(e);
+            // Fix N1: any key Ali aims at a page (Command ones too: Cmd+V pastes) goes to the
+            // scripted-page check, before the page gets it. Nothing runs when no tab is scripted.
+            let view = objc2_foundation::MainThreadMarker::new().and_then(|mtm| e.window(mtm)).and_then(|w| w.firstResponder()).and_then(|r| r.downcast::<NSView>().ok());
+            if let Some(v) = view.filter(|v| !is_ui(v, chrome)).and_then(|v| save::web_view_of(&v)) {
+                channel::key(v);
+            }
         }
         let real = match e.r#type() {
             // Presses only feed the confirm bar's click (press and release must both be on its button).

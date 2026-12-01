@@ -15,6 +15,9 @@
   // nothing. Rust only needs to know which question this is (id and emit number), where each button
   // is (agent_bar) and where the origin row (and an upload's details line) ends.
   // The buttons stay disabled for the first second, and while the full address or details are not on screen.
+  // A script's code (CiC round 4 fix H2) is the whole code, line breaks kept, in a scroll box: Allow
+  // stays off, and Rust gets no details line (so a click counts for nothing), until Ali has scrolled
+  // to its end. A box that fits counts as read at once.
   // Deny always works, by mouse or key (saying no is safe).
   // The bar is always first in the slim stack, so its buttons sit on the row Rust pins (y 92 to 116).
   import { invoke } from '@tauri-apps/api/core';
@@ -30,13 +33,18 @@
   const buttons: Partial<Record<Choice, HTMLButtonElement | null>> = $state({});
   let originEl: HTMLParagraphElement | undefined = $state();
   let detailEl: HTMLParagraphElement | undefined = $state();
+  let codeEl: HTMLPreElement | undefined = $state();
+  // Ali has seen the end of this confirm's code (kept once reached).
+  let codeEnd = $state(false);
   let textH = $state(0);
   let armed = $state(false);
   let hidden = $state(false);
   let note = $state('');
-  // An upload's label (file, size, field) gets a line of its own (confirm.rs Action::Upload words).
-  // It is never cut and must be on screen before Allow works, like the origin.
+  // An upload's label (file, size, field) and a script's code get a line of their own (confirm.rs
+  // Action::Upload and Action::Script words). Never cut, and on screen before Allow works, like the origin.
+  const script = $derived(confirm.action === 'run a script');
   const ownLine = $derived(confirm.action === 'upload a file');
+  const unread = $derived(script && !!confirm.label && !codeEnd);
 
   // Whole slim rows, at least three; more if a long origin wraps.
   $effect(() => {
@@ -46,8 +54,11 @@
   // Tell Rust where each button is and where the origin row (and the details line) ends.
   function report() {
     if (!originEl) return;
+    // 1 px of slack for fractional scroll positions.
+    if (codeEl && codeEl.isConnected && codeEl.clientHeight > 0 && codeEl.scrollTop + codeEl.clientHeight >= codeEl.scrollHeight - 1) codeEnd = true;
     const origin = originEl.getBoundingClientRect().bottom;
-    const detail = detailEl ? detailEl.getBoundingClientRect().bottom : null;
+    const lowest = script ? (codeEnd ? codeEl : undefined) : detailEl;
+    const detail = lowest ? lowest.getBoundingClientRect().bottom : null;
     hidden = Math.max(origin, detail ?? 0) > innerHeight;
     const list = (Object.entries(buttons) as [Choice, HTMLButtonElement | null][])
       .filter(([, b]) => b)
@@ -63,6 +74,7 @@
     untrack(() => {
       note = '';
       armed = false;
+      codeEnd = false;
     });
     const t = setTimeout(() => (armed = true), ARM_MS);
     return () => clearTimeout(t);
@@ -74,6 +86,7 @@
     textH;
     rows;
     detailEl;
+    codeEl;
     report();
   });
   onMount(() => {
@@ -105,9 +118,11 @@
     {#if note || hidden}
       <p class="line why danger" role="alert">{note || HIDDEN}</p>
     {:else}
-      <p class="line why">{confirm.reason}{#if confirm.label && !ownLine} <bdi>"{confirm.label}"</bdi>{/if}<span class="path">{confirm.path}</span></p>
+      <p class="line why">{confirm.reason}{#if unread} Scroll to the end of the code to allow.{/if}{#if confirm.label && !ownLine && !script} <bdi>"{confirm.label}"</bdi>{/if}<span class="path">{confirm.path}</span></p>
     {/if}
     {#if confirm.label && ownLine}<p class="why detail" bind:this={detailEl}><bdi>{confirm.label}</bdi></p>{/if}
+    <!-- A new box for each confirm: a reused one would keep the last script's scroll position. -->
+    {#if confirm.label && script}{#key confirm.id}<pre class="codebox" bind:this={codeEl} onscroll={report}>{confirm.label}</pre>{/key}{/if}
   </div>
   <div class="buttons">
     {#if confirm.kind === 'site'}
@@ -115,7 +130,7 @@
       <button data-answer="always" disabled={!armed || hidden} bind:this={buttons.always}>Always allow</button>
       <button data-answer="deny" bind:this={buttons.deny} onclick={deny}>No</button>
     {:else}
-      <button data-answer="allow" disabled={!armed || hidden} bind:this={buttons.allow}>{confirm.kind === 'stop' ? 'Continue' : 'Allow'}</button>
+      <button data-answer="allow" disabled={!armed || hidden || unread} bind:this={buttons.allow}>{confirm.kind === 'stop' ? 'Continue' : 'Allow'}</button>
       <button data-answer="deny" bind:this={buttons.deny} onclick={deny}>{confirm.kind === 'stop' ? 'Leave it' : 'Deny'}</button>
     {/if}
   </div>
@@ -133,6 +148,9 @@
   .why.danger { color: var(--danger); }
   /* An upload's details are never cut either. */
   .detail { overflow-wrap: anywhere; }
+  /* A script, exactly as it runs: every line break kept, long lines wrapped (never scrolled sideways),
+     left to right whatever its letters, at most 12 lines tall with its own scroll bar. */
+  .codebox { margin: 0; max-height: 168px; overflow-y: auto; overflow-x: hidden; white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr; unicode-bidi: isolate; tab-size: 2; font-family: ui-monospace, Menlo, monospace; font-size: 11px; line-height: 14px; color: var(--text-2); border: 1px solid var(--hairline); padding: 2px 6px; }
   .path { margin-left: 8px; }
   .buttons { flex: none; display: flex; gap: 4px; }
   button { height: 24px; padding: 0 8px; font-size: 13px; color: var(--accent); }

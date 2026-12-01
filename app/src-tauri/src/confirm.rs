@@ -32,6 +32,9 @@ pub const MAX_TEXT: usize = 60;
 /// An upload's label: the file's path, its size and the field, on a line of its own that wraps.
 /// Longer than the longest label `upload_label` builds, so the bar never cuts it.
 pub const MAX_UPLOAD_LABEL: usize = 140;
+/// A script's label (CiC round 4 fix H2): the whole code, exactly as it runs, in a scroll box of
+/// its own. agent_tools MAX_JS is the same, so the bar never cuts it.
+pub const MAX_SCRIPT_LABEL: usize = 4000;
 /// Confirms waiting at once (2 outside connections plus the sidebar, one call each, and room).
 const MAX_PENDING: usize = 8;
 /// Longest sleep between stop checks while waiting.
@@ -84,6 +87,8 @@ pub enum Action {
     Borrow,
     /// Put a file from the Mac into a page's file field (upload_file).
     Upload,
+    /// Run Claude's JavaScript in the page (javascript_tool, CiC round 4).
+    Script,
     /// Go on with a long sidebar job (claude.rs asks every 30 minutes). Nothing to spend.
     KeepGoing,
 }
@@ -101,6 +106,7 @@ impl Action {
             Action::Hover => "point at something",
             Action::Borrow => "use your sign-in",
             Action::Upload => "upload a file",
+            Action::Script => "run a script",
             Action::KeepGoing => "keep going",
         }
     }
@@ -347,6 +353,10 @@ impl Book {
         if grants::origin_key(&req.url).as_deref() != Some(req.bind.origin.as_str()) {
             return Err(BAD_REQUEST);
         }
+        // A script is shown exactly as it runs or not at all (fix H2).
+        if req.bind.action == Action::Script && code_text(&req.label, MAX_SCRIPT_LABEL).is_none() {
+            return Err(BAD_REQUEST);
+        }
         // Only https can be granted, so http never gets the grant buttons.
         let kind = if kind == Kind::Site && req.url.scheme() != "https" { Kind::Once } else { kind };
         self.next += 1;
@@ -358,8 +368,13 @@ impl Book {
             path: short_path(&req.url),
             action: req.bind.action.words(),
             reason: clean(&req.reason, MAX_TEXT),
-            // An upload's label is its own line in the bar (file, size, field), so it may be longer.
-            label: clean(&req.label, if req.bind.action == Action::Upload { MAX_UPLOAD_LABEL } else { MAX_TEXT }),
+            // An upload's label (file, size, field) and a script's (the code) are their own line in
+            // the bar, so they may be longer.
+            label: match req.bind.action {
+                Action::Script => req.label.clone(),
+                Action::Upload => clean(&req.label, MAX_UPLOAD_LABEL),
+                _ => clean(&req.label, MAX_TEXT),
+            },
         };
         self.list.push(Entry { bind: req.bind.clone(), view, seen, deadline, shown: None, outcome: None });
         Ok(id)
@@ -373,8 +388,11 @@ impl Book {
         if !origin_bottom.is_finite() || origin_bottom < BAND_TOP {
             return Err(BAD_RECT);
         }
-        // The lowest line Ali must see before Allow counts (`click` checks it against the window).
-        let needs_detail = e.bind.action == Action::Upload && !e.view.label.is_empty();
+        // The lowest line Ali must see before Allow counts (`click` checks it against the window). A
+        // script's box reports it only once Ali has scrolled to the end of the code (AgentBar.svelte;
+        // selftest control `noscroll` lets a script's bar count without it).
+        let noscroll = e.bind.action == Action::Script && crate::agent_tools::dev_control("noscroll");
+        let needs_detail = matches!(e.bind.action, Action::Upload | Action::Script) && !e.view.label.is_empty() && !noscroll;
         let origin_bottom = match detail {
             Some(d) if d.is_finite() && d >= origin_bottom => d,
             None if !needs_detail => origin_bottom,
@@ -575,6 +593,16 @@ pub fn invisible(c: char) -> bool {
         | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
         | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
         | '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// A script as the bar shows it (CiC round 4 fix H2): exactly the code, its line breaks and tabs
+/// kept. None if it is longer than `max` characters or holds a character the bar could not show
+/// as JavaScript reads it: a control character other than \n and \t (\r and NEL end a line in
+/// JavaScript), the line and paragraph separators (they end a `//` comment), or an invisible or
+/// bidi character (it hides or reorders code).
+pub fn code_text(s: &str, max: usize) -> Option<String> {
+    let bad = |c: char| (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}') || invisible(c);
+    (s.chars().count() <= max && !s.chars().any(bad)).then(|| s.to_string())
 }
 
 /// Plain text for the bar: invisible characters dropped, control characters and runs of white
@@ -1189,6 +1217,29 @@ mod tests {
             change(&mut other);
             assert_eq!(pass(None).check(&other, S), Err(CHANGED), "field {i}");
         }
+    }
+
+    // CiC round 4: a script's code is its own line, never cut, and must be on screen before Allow.
+    #[test]
+    fn a_script_shows_its_code_before_allow() {
+        let t0 = Instant::now();
+        let mut b = Book::new();
+        let mut r = req("https://shop.test/", Kind::Once);
+        r.bind.action = Action::Script;
+        r.label = format!("// line one\n\tfetch('/x');\n{}", "x".repeat(MAX_SCRIPT_LABEL - 30));
+        let id = b.raise(&r, Kind::Once, S, t0 + LONG).unwrap();
+        let q = b.emit().seq;
+        assert_eq!(b.open(id).map(|e| (e.view.action, e.view.label.as_str())), Some(("run a script", r.label.as_str())), "the whole code, line breaks kept");
+        // Code the bar cannot show as it runs, or longer than the box, is never asked about.
+        for bad in [format!("{}x", "x".repeat(MAX_SCRIPT_LABEL)), "// c\u{2028}fetch(1)".into(), "a\rb".into(), "a\u{202E}b".into()] {
+            let mut r2 = req("https://shop.test/", Kind::Once);
+            r2.bind.action = Action::Script;
+            r2.label = bad.clone();
+            assert_eq!(b.raise(&r2, Kind::Once, S, t0 + LONG), Err(BAD_REQUEST), "{bad:?}");
+        }
+        assert_eq!(b.set_shown(id, q, 1, &once_buttons(), 140.0, None, t0), Err(BAD_RECT), "the code line must be reported");
+        assert_eq!(b.set_shown(id, q, 2, &once_buttons(), 140.0, Some(120.0), t0), Err(BAD_RECT), "above the origin");
+        assert!(b.set_shown(id, q, 3, &once_buttons(), 140.0, Some(220.0), t0).is_ok());
     }
 
     #[test]

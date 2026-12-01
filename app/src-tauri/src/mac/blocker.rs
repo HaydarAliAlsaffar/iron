@@ -58,6 +58,9 @@ struct Tab {
     // The user scripts `new_config` put in the controller (userscripts.rs; none for a hidden page or
     // when no file is installed), so the base snapshot can leave them out like the dark script.
     user_added: Vec<Retained<WKUserScript>>,
+    // CiC round 4: the console and request recorder (mac/channel.rs `cap_install`), once a tool
+    // asked in this tab. Put back after every removeAllUserScripts, last, until `drop_capture`.
+    cap: Vec<Retained<WKUserScript>>,
 }
 
 struct Pending {
@@ -173,7 +176,7 @@ fn attach(config: &WKWebViewConfiguration, label: &str, hidden: Option<(u64, u64
         if let Some(s) = field.as_ref().filter(|_| super::names::on()) {
             ucc.addUserScript(s);
         }
-        TABS.with(|t| t.borrow_mut().insert(label.to_string(), Tab { ucc, base: None, map: BTreeMap::new(), ready: false, dark_added, bare: None, hidden: hidden.is_some(), field, user_added }));
+        TABS.with(|t| t.borrow_mut().insert(label.to_string(), Tab { ucc, base: None, map: BTreeMap::new(), ready: false, dark_added, bare: None, hidden: hidden.is_some(), field, user_added, cap: Vec::new() }));
     }
 }
 
@@ -208,7 +211,7 @@ fn rebuild(t: &mut Tab) {
         let base = t.base.get_or_insert_with(|| {
             let ours = |s: &Retained<WKUserScript>| {
                 let user = USER.with(|u| u.borrow().iter().any(|d| Retained::as_ptr(d) == Retained::as_ptr(s)));
-                user || [dark.as_ref(), t.dark_added.as_ref(), t.field.as_ref()].into_iter().chain(t.user_added.iter().map(Some)).flatten().any(|d| Retained::as_ptr(d) == Retained::as_ptr(s))
+                user || [dark.as_ref(), t.dark_added.as_ref(), t.field.as_ref()].into_iter().chain(t.user_added.iter().map(Some)).chain(t.cap.iter().map(Some)).flatten().any(|d| Retained::as_ptr(d) == Retained::as_ptr(s))
             };
             t.ucc.userScripts().to_vec().into_iter().filter(|s| !ours(s)).collect()
         });
@@ -230,7 +233,40 @@ fn rebuild(t: &mut Tab) {
                 t.ucc.addUserScript(&s);
             }
         }
+        for s in &t.cap {
+            t.ucc.addUserScript(s);
+        }
     }
+}
+
+/// CiC round 4: add the recorder's scripts to this tab's controller (for pages loaded from now on)
+/// and keep them through rebuilds. Main thread.
+pub fn add_capture(label: &str, scripts: Vec<Retained<WKUserScript>>) {
+    TABS.with(|m| {
+        if let Some(t) = m.borrow_mut().get_mut(label) {
+            for s in &scripts {
+                // SAFETY: main thread; the controller is kept alive by `t.ucc`.
+                unsafe { t.ucc.addUserScript(s) };
+            }
+            t.cap.extend(scripts);
+        }
+    });
+}
+
+/// CiC round 4: take the recorder's scripts out of this tab's controller (the share ended, the job
+/// ended or Stop). Main thread.
+pub fn drop_capture(label: &str) {
+    TABS.with(|m| {
+        if let Some(t) = m.borrow_mut().get_mut(label).filter(|t| !t.cap.is_empty()) {
+            t.cap.clear();
+            // Fix L9: never "not ready" here. cap_install needs a committed page, and the first
+            // navigation or commit sets `ready`, so a tab with capture scripts is always ready.
+            debug_assert!(t.ready, "capture scripts in {label} before its first navigation");
+            if t.ready {
+                rebuild(t);
+            }
+        }
+    });
 }
 
 /// Add scripts for frames in this tab, as ("frame host|top host", body) pairs. Call from
@@ -346,6 +382,12 @@ pub fn page_committed(label: &str) {
 }
 
 /// Is this tab's blocking off right now? (selftest)
+/// How many recorder scripts the tab's controller list holds (None: no such tab). Selftest.
+#[cfg(feature = "selftest")]
+pub fn capture_scripts(label: &str) -> Option<usize> {
+    TABS.with(|m| m.borrow().get(label).map(|t| t.cap.len()))
+}
+
 #[cfg(feature = "selftest")]
 pub fn is_bare(label: &str) -> bool {
     TABS.with(|m| m.borrow().get(label).is_some_and(|t| t.bare.is_some()))

@@ -32,7 +32,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString};
-use objc2_web_kit::{WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView};
+use objc2_web_kit::{WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView};
 use serde::Deserialize;
 use super::shot;
 use std::cell::RefCell;
@@ -48,6 +48,14 @@ const NAME: &str = "iron";
 const WORLD: &str = "iron-bridge";
 const JS: &str = include_str!("channel.js");
 const AGENT_JS: &str = include_str!("agent.js");
+/// CiC round 4: the console and request recorder (private world) and its page-side hook. Only in
+/// tabs where Claude asked for read_console_messages or read_network_requests (`cap_read`).
+const CAP_JS: &str = include_str!("cap.js");
+const HOOK_JS: &str = include_str!("hook.js");
+/// cap.js's pagehide message and its `take()` answer: at most this many UTF-16 units (two buffers
+/// of 256 KB of text, JSON-escaped).
+pub const MAX_CAP: usize = 1_200_000;
+const CAP_START: &str = r#"{"kind":"cap","#;
 /// Biggest message, in UTF-16 units (NSString's length). A stall report is about 80.
 pub const MAX_MSG: usize = 1024;
 /// Most UTF-16 units of page text (step 15), and of any script answer Rust reads.
@@ -105,6 +113,12 @@ pub static ACCEPTED: AtomicUsize = AtomicUsize::new(0);
 pub static TEXT_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 /// agent.js runs so far (the selftest proves a normal page load never makes one).
 pub static AGENT_RUNS: AtomicUsize = AtomicUsize::new(0);
+/// CiC round 4: scripts run in a page's own world (javascript_tool), and capture installs. The
+/// selftest proves no script ran where none may, and that capture is off until a tool asks.
+pub static PAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static CAP_INSTALLS: AtomicUsize = AtomicUsize::new(0);
+/// Of PAGE_CALLS, the real runs (the rest are compile probes, which run nothing).
+pub static PAGE_RUNS: AtomicUsize = AtomicUsize::new(0);
 
 /// Selftest only: while set, the answer of an agent "read" waits on a helper thread (never the main
 /// thread) after the page gave it, so a read is in flight on purpose. How many waited.
@@ -207,7 +221,180 @@ struct Tab {
     logged: u16,
     /// The current page is a YouTube page (start the watchdog once the view is known).
     watch: bool,
+    /// CiC round 4: what the recorder kept, once a tool asked (None: no recorder in this view).
+    cap: Option<crate::agent_dev::CapStore>,
+    /// A Claude script ran in the current document (fixes H1, N1). At Stop, the job's end or an
+    /// unshare the page loads again (`end_scripts`). It stays set until a commit after which the view's
+    /// back-forward cache was cleared (fix N2), so the page never comes back with the script's timers.
+    /// If the cache cannot be cleared it stays set, and Back and Forward stay blocked (`no_history`).
+    scripted: bool,
+    /// Fix round 3: Iron's own fresh load of this tab (`reset_load`), until it commits. Kept alive, so
+    /// its address is never reused: only the commit of this exact navigation clears the marks.
+    reset: Option<Retained<AnyObject>>,
+    /// Fix round 3: a scripted page's back-forward cache could not be cleared, so Back and Forward are
+    /// refused in this view for its whole life (`history_blocked`).
+    no_history: bool,
+    /// The recorder's latest event name (selftest).
+    #[cfg(feature = "selftest")]
+    ev: String,
 }
+
+/// Fix N1: tabs whose document a Claude script ran in, where Ali typed into a secret field of that
+/// document or of one in its popup family: (label, page number, marked, key checks still running).
+/// A tab here reads as typed (`typed`) until Iron's own fresh load of it commits (`reset_load`): a
+/// page's own navigation never ends it (a script could carry the value across it). agent_tools reads
+/// it off the main thread.
+static TYPED: std::sync::Mutex<Vec<(String, u64, bool, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Fix round 3: tabs whose fresh load (`reset_load`) did not commit in time. Every tool refuses them
+/// until Iron's own fresh load of them commits.
+static STUCK: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Why no tool may read or show this tab (Ali typed a secret after a script ran, or its fresh load
+/// failed), if so. agent_tools refuses it and shows no address or title for it. Any thread.
+pub fn blocked(label: &str) -> Option<&'static str> {
+    if typed(label) {
+        return Some(crate::agent_tools::TYPED_PW);
+    }
+    is_stuck(label).then_some(crate::agent_tools::STUCK_PW)
+}
+
+/// Every tool refuses this tab until a fresh load of Iron's commits in it (`STUCK`). Any thread.
+pub fn mark_stuck(label: &str) {
+    let mut s = STUCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.iter().any(|l| l == label) {
+        s.push(label.to_string());
+    }
+}
+
+/// Did Iron's fresh load of this tab fail (`STUCK`)? Any thread.
+pub fn is_stuck(label: &str) -> bool {
+    STUCK.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l == label)
+}
+
+/// Did Ali type into a secret field of this tab's scripted document (or is a check of a key still
+/// running)? Then no tool reads the page (agent_tools `ready`, `tab_json`). Any thread.
+pub fn typed(label: &str) -> bool {
+    TYPED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(l, _, marked, busy)| l == label && (*marked || *busy > 0))
+}
+
+/// The private-world look at the focused field (shadow roots and same-origin frames, 8 steps): its
+/// type, autocomplete, name and id as JSON, or "" when it is not an input, a textarea or an editable box.
+const FOCUS_JS: &str = r#"(function(){var e=document.activeElement;for(var d=0;e&&d<8;d++){if(e.shadowRoot&&e.shadowRoot.activeElement){e=e.shadowRoot.activeElement;continue}if(e.localName==="iframe"||e.localName==="frame"){var c=null;try{c=e.contentDocument}catch(x){}if(c&&c.activeElement){e=c.activeElement;continue}}break}if(!e||(e.localName!=="input"&&e.localName!=="textarea"&&!e.isContentEditable))return "";return JSON.stringify([String(e.type||""),String(e.getAttribute("autocomplete")||""),String(e.name||""),String(e.id||"")])})()"#;
+
+/// Fix N1: Ali pressed a key aimed at page view `view` (mac.rs's monitor, before the page gets it;
+/// Claude's own keys never come here). If a document a Claude script ran in is that tab's or in its
+/// popup family, the whole family counts as typed at once (a scripted opener can write a same-origin
+/// popup's title), and stays so if the focused field is a secret field (Iron's own test,
+/// `is_secret_field`; an error counts as one). Nothing runs when no tab is scripted. Main thread.
+pub fn key(view: usize) {
+    if !TABS.with(|m| m.borrow().values().any(|t| t.scripted)) {
+        return;
+    }
+    let Some((label, wk)) = TABS.with(|m| {
+        m.borrow().iter().find_map(|(l, t)| {
+            let v = t.view.as_ref()?.load()?;
+            (Retained::as_ptr(&v) as *const c_void as usize == view).then(|| (l.clone(), v))
+        })
+    }) else {
+        return;
+    };
+    let Some(app) = crate::agent_tools::app() else { return };
+    let fam: Vec<(u32, String, String, u64)> = crate::tabs::family_of(app, &label)
+        .into_iter()
+        .filter_map(|(id, url)| {
+            let l = format!("tab-{id}");
+            let nav = TABS.with(|m| m.borrow().get(&l).map(|t| t.gate.nav))?;
+            Some((id, url, l, nav))
+        })
+        .collect();
+    if !fam.iter().any(|(_, _, l, _)| is_scripted(l)) || crate::agent_tools::dev_control("notyped") {
+        return;
+    }
+    {
+        let mut g = TYPED.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, _, l, nav) in &fam {
+            match g.iter_mut().find(|(gl, gn, ..)| gl == l && gn == nav) {
+                Some(e) => e.3 += 1,
+                None => g.push((l.clone(), *nav, false, 1)),
+            }
+        }
+    }
+    eval(&wk, FOCUS_JS, 4096, move |r| {
+        let secret = match &r {
+            Ok(s) if s.is_empty() => false,
+            Ok(s) => serde_json::from_str::<[String; 4]>(s).map_or(true, |f| crate::agent_tools::is_secret_field(&f[0], &f[1], &f[2], &f[3])),
+            Err(_) => true,
+        };
+        {
+            let mut g = TYPED.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, _, l, nav) in &fam {
+                if let Some(e) = g.iter_mut().find(|(gl, gn, ..)| gl == l && gn == nav) {
+                    e.3 = e.3.saturating_sub(1);
+                    e.2 |= secret;
+                }
+            }
+            g.retain(|e| e.2 || e.3 > 0);
+        }
+        if secret {
+            // As a seal does: the recording ends and the script Allow for these origins ends.
+            crate::tabs::after_seal(&fam.iter().map(|(id, url, ..)| (*id, url.clone())).collect::<Vec<_>>());
+        }
+    });
+}
+
+/// Is a Claude script's document the current one in this tab? Main thread (false elsewhere).
+pub fn is_scripted(label: &str) -> bool {
+    TABS.with(|m| m.borrow().get(label).is_some_and(|t| t.scripted))
+}
+
+/// Selftest: `end_scripts` starts no load, as when the fresh load cannot start (the fill line).
+#[cfg(feature = "selftest")]
+pub static NO_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Selftest: the fresh load starts and is stopped at once, so it never commits (the reset line).
+#[cfg(feature = "selftest")]
+pub static RESET_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Selftest: act as if WebKit had no `_clearBackForwardCache` (the missing-selector line).
+#[cfg(feature = "selftest")]
+pub static BF_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long Iron waits for its fresh load to commit before it treats the reset as failed.
+const RESET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Are Back and Forward refused in this view (its back-forward cache could not be cleared)? Main thread.
+pub fn history_blocked(label: &str) -> bool {
+    TABS.with(|m| m.borrow().get(label).is_some_and(|t| t.no_history))
+}
+
+/// Fix N2: drop every page this view keeps for Back and Forward (WebKit's `_clearBackForwardCache`,
+/// private, used only if WKWebView has it with exactly the probed types: no arguments, no result).
+/// The history stays; those pages load fresh. True if it was cleared (or the control `nobfclear`
+/// skipped it); false if WebKit has no such method. Main thread.
+fn clear_back_forward(view: &WKWebView) -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ok = *OK.get_or_init(|| {
+        let Some(cls) = objc2::runtime::AnyClass::get(c"WKWebView") else { return false };
+        cls.instance_method(objc2::sel!(_clearBackForwardCache)).is_some_and(|m| m.arguments_count() == 2 && m.return_type().to_bytes() == b"v")
+    });
+    #[cfg(feature = "selftest")]
+    let ok = ok && !BF_MISSING.load(Ordering::SeqCst);
+    if !ok {
+        eprintln!("bridge: WebKit has no _clearBackForwardCache; the page stays marked and Back and Forward are blocked");
+        return false;
+    }
+    if crate::agent_tools::dev_control("nobfclear") {
+        return true;
+    }
+    BF_CLEARS.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: WKWebView answers this selector with no arguments and no result (checked above); main thread.
+    unsafe {
+        let () = msg_send![view, _clearBackForwardCache];
+    }
+    true
+}
+
+/// How many times a view's back-forward cache was cleared (selftest).
+pub static BF_CLEARS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static TABS: RefCell<HashMap<String, Tab>> = RefCell::new(HashMap::new());
@@ -278,7 +465,7 @@ pub fn attach(label: &str, ucc: &Retained<WKUserContentController>, mtm: MainThr
     if let Some(id) = label.strip_prefix("tab-").and_then(|s| s.parse().ok()) {
         crate::agent_tools::forget_refs(id);
     }
-    let tab = Tab { ucc: ucc.clone(), handler, view: None, gate: Gate::new(Instant::now()), logged: 0, watch: false };
+    let tab = Tab { ucc: ucc.clone(), handler, view: None, gate: Gate::new(Instant::now()), logged: 0, watch: false, cap: None, scripted: false, reset: None, no_history: false, #[cfg(feature = "selftest")] ev: String::new() };
     TABS.with(|t| t.borrow_mut().insert(label.to_string(), tab));
 }
 
@@ -314,17 +501,75 @@ pub fn bind(label: &str, ptr: *mut c_void) {
 /// back-forward cache too, so it gets a fresh watchdog (and the old copy's reports are stale).
 pub fn committed(label: &str, url: &str) {
     super::names::committed(label); // the field menu's names were the old page's
+    // Fix round 3: only the commit of Iron's own fresh load (the very WKNavigation it started, as the
+    // vendored wry reports it) ends the typed and stuck marks. A page's own navigation never does.
+    let commit = tauri_runtime_wry::wry::committing_navigation();
+    let (verified, left) = TABS.with(|m| {
+        let mut m = m.borrow_mut();
+        let Some(t) = m.get_mut(label) else { return (false, None) };
+        let verified = commit != 0 && t.reset.as_ref().is_some_and(|n| addr(n) == commit);
+        if verified {
+            t.reset = None;
+        }
+        (verified, if t.scripted { t.view.as_ref().and_then(Weak::load) } else { None })
+    });
+    // A scripted page in the tab's popup family can still write into this fresh page (same origin),
+    // so the typed mark stays until no other member is scripted.
+    let family_scripted = verified
+        && !crate::agent_tools::dev_control("famclear")
+        && crate::agent_tools::app().is_some_and(|app| crate::tabs::family_of(app, label).iter().any(|(id, _)| *label != format!("tab-{id}") && is_scripted(&format!("tab-{id}"))));
+    if (verified && !family_scripted) || crate::agent_tools::dev_control("anycommit") {
+        TYPED.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.0 != label);
+    }
+    if verified {
+        STUCK.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l != label);
+    }
+    // Fix N2: the document left was scripted: it may be in the back-forward cache now. If the cache
+    // cannot be cleared, the mark stays and Back and Forward are refused (fail closed).
+    if let Some(view) = left {
+        let gone = clear_back_forward(&view) || crate::agent_tools::dev_control("bfopen");
+        TABS.with(|m| {
+            if let Some(t) = m.borrow_mut().get_mut(label) {
+                if gone {
+                    t.scripted = false;
+                } else {
+                    t.no_history = true;
+                }
+            }
+        });
+    }
     let job = TABS.with(|m| {
         let mut m = m.borrow_mut();
         let t = m.get_mut(label)?;
         t.gate.commit(url);
         t.logged = 0;
         t.watch = wants_watchdog(url);
+        // Recorded entries are kept for pages of the same site only.
+        if let Some(c) = t.cap.as_mut() {
+            c.commit(url);
+        }
         let view = t.view.as_ref().and_then(Weak::load)?;
         t.watch.then(|| (view, script(t.gate.nav, "watch")))
     });
     if let Some((view, js)) = job {
         eval(&view, &js, MAX_TEXT, |_| {});
+    }
+    // Selftest control `capalways`: every tab gets the recorder from its first page, asked or not
+    // (the tools' first-call "started" answer is unchanged).
+    #[cfg(feature = "selftest")]
+    if crate::agent_tools::dev_control("capalways") {
+        let fresh = TABS.with(|m| {
+            let mut m = m.borrow_mut();
+            let t = m.get_mut(label)?;
+            let view = t.view.as_ref().and_then(Weak::load)?;
+            t.cap.is_none().then(|| {
+                t.cap = Some(crate::agent_dev::CapStore::new(url));
+                view
+            })
+        });
+        if let (Some(view), Some(mtm)) = (fresh, MainThreadMarker::new()) {
+            cap_install(label, &view, mtm);
+        }
     }
 }
 
@@ -334,6 +579,10 @@ pub fn committed(label: &str, url: &str) {
 /// the tab has no view. Main thread.
 pub fn request_text(label: &str, reply: Sender<String>) -> bool {
     TEXT_REQUESTS.fetch_add(1, Ordering::SeqCst);
+    // Fix N1: Ali typed a secret into this scripted page (its text may hold it), or its fresh load failed.
+    if blocked(label).is_some() {
+        return false;
+    }
     let Some((view, nav)) = TABS.with(|m| m.borrow().get(label).and_then(|t| Some((t.view.as_ref()?.load()?, t.gate.nav)))) else { return false };
     let label = label.to_string();
     eval(&view, &script(nav, "text"), MAX_TEXT, move |r| {
@@ -445,6 +694,337 @@ pub fn agent_run_then(label: &str, op: &str, args: &serde_json::Value, want_nav:
 pub fn agent_fire(view: &WKWebView, nav: u64, args: &serde_json::Value) {
     let js = format!("{AGENT_JS}({nav},\"fire\",{args})");
     eval(view, &js, MAX_AGENT, |_| {});
+}
+
+// ---- CiC round 4: javascript_tool and the console and request recorder ----
+
+/// The message's text from a WebKit script error: the exception's own words when WebKit gives them
+/// (a SyntaxError, a throw), else its general description.
+fn js_error(e: &NSError) -> String {
+    match e.userInfo().objectForKey(&ns("WKJavaScriptExceptionMessage")).and_then(|o| o.downcast::<NSString>().ok()) {
+        Some(m) => m.to_string(),
+        None => e.localizedDescription().to_string(),
+    }
+}
+
+/// Fix M7: WebKit's call that runs a page-world function body with no user gesture
+/// (`_callAsyncJavaScript:arguments:inFrame:inContentWorld:withUserGesture:completionHandler:`, a
+/// private method next to the public one, which always passes a gesture; probed on this Mac
+/// 01/12/26: `v60@0:8@16@24@32@40B48@?52`). Used only if WKWebView has it with exactly these
+/// argument types: a wrong signature would crash, not fail. Asked once per app run.
+pub fn quiet_call_ok() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let Some(cls) = objc2::runtime::AnyClass::get(c"WKWebView") else { return false };
+        let Some(m) = cls.instance_method(objc2::sel!(_callAsyncJavaScript:arguments:inFrame:inContentWorld:withUserGesture:completionHandler:)) else { return false };
+        let arg = |i: usize| m.argument_type(i).map(|t| t.to_bytes().to_vec());
+        m.arguments_count() == 8 && m.return_type().to_bytes() == b"v" && (2..6).all(|i| arg(i).as_deref() == Some(b"@")) && arg(6).as_deref() == Some(b"B") && arg(7).as_deref() == Some(b"@?")
+    })
+}
+
+/// javascript_tool: run `body` as an async function body in the PAGE's own world (main frame), only
+/// if the tab is still on page `want_nav` (this bridge's page number, from the secrets read: it
+/// starts again at 1 when a sleeping tab wakes, so tabs.rs's count is not used), with no user gesture (`quiet_call_ok`; `gesture`, the
+/// selftest control, uses the public call, which gives one). `run`: the real run, not a compile
+/// probe (the view is then `scripted`). `reply` gets Ok(the function's string answer), Ok(Err(the
+/// script error's text)), or Err(STALE: the page changed before or while it ran). Main thread,
+/// called right after agent_tools' last checks (Stop, share, page, seal).
+pub fn page_call(label: &str, body: &str, want_nav: u64, run: bool, gesture: bool, reply: Sender<Result<Result<String, String>, String>>) {
+    PAGE_CALLS.fetch_add(1, Ordering::SeqCst);
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some((view, nav)) = TABS.with(|m| m.borrow().get(label).and_then(|t| Some((t.view.as_ref()?.load()?, t.gate.nav)))) else {
+        let _ = reply.send(Err("no view".into()));
+        return;
+    };
+    if nav != want_nav {
+        let _ = reply.send(Err(STALE.into()));
+        return;
+    }
+    if !gesture && !quiet_call_ok() {
+        let _ = reply.send(Err(crate::agent_tools::JS_NO_QUIET.into()));
+        return;
+    }
+    if run {
+        PAGE_RUNS.fetch_add(1, Ordering::SeqCst);
+        TABS.with(|m| m.borrow_mut().get_mut(label).map(|t| t.scripted = true));
+    }
+    let label = label.to_string();
+    let block = RcBlock::new(move |res: *mut AnyObject, err: *mut NSError| {
+        // SAFETY: WebKit passes a live result or null, and a live error or null, on the main thread.
+        let r = unsafe {
+            match Retained::retain(err) {
+                Some(e) => Ok(Err(js_error(&e))),
+                None => match res.as_ref().and_then(|o| o.downcast_ref::<NSString>()) {
+                    Some(s) if s.length() > MAX_AGENT => Err("too long".into()),
+                    Some(s) => Ok(Ok(s.to_string())),
+                    None => Ok(Ok(String::new())),
+                },
+            }
+        };
+        let now = TABS.with(|m| m.try_borrow().ok().and_then(|m| m.get(&label).map(|t| t.gate.nav)));
+        let _ = reply.send(if now == Some(nav) { r } else { Err(STALE.into()) });
+    });
+    // SAFETY: main thread (the marker proves it); a plain class property.
+    let world = unsafe { WKContentWorld::pageWorld(mtm) };
+    if gesture {
+        // SAFETY: main thread; the view is alive for the call; WebKit copies the string and the block.
+        // A null frame is the main frame; no arguments.
+        unsafe { view.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(&ns(body), None, None, &world, Some(&block)) };
+        return;
+    }
+    let (none, frame): (Option<&AnyObject>, Option<&AnyObject>) = (None, None);
+    // SAFETY: main thread; the view is alive for the call. WKWebView has this method with exactly
+    // these argument types (`quiet_call_ok`): an NSString, a null dictionary (no arguments), a null
+    // frame (the main frame), the world, a BOOL and the completion block, which WebKit copies.
+    unsafe {
+        let () = msg_send![&*view, _callAsyncJavaScript: &*ns(body), arguments: none, inFrame: frame, inContentWorld: &*world, withUserGesture: objc2::runtime::Bool::NO, completionHandler: &*block];
+    }
+}
+
+/// Fix H1: if a Claude script ran in this view (or Ali typed a secret after one, or an earlier fresh
+/// load failed), the page loads fresh (`reset_load`), so the script's timers, listeners and wrapped
+/// functions end with the page. Main thread.
+pub fn end_scripts(label: &str) {
+    let marked = blocked(label).is_some();
+    let view = TABS.with(|m| {
+        let m = m.try_borrow().ok()?;
+        let t = m.get(label)?;
+        (t.scripted || marked).then_some(())?;
+        t.view.as_ref()?.load()
+    });
+    if let Some(view) = view {
+        reset_load(label, &view, None, true);
+    }
+}
+
+/// Fix round 3: Ali's own address-bar load in a tab Iron blocks (`blocked`): a load Iron makes and
+/// records, so its commit ends the marks. `ptr` is Tauri's live WKWebView. Main thread.
+pub fn ali_load(label: &str, ptr: *mut c_void, url: tauri::Url) {
+    // SAFETY: Tauri passes the live WKWebView for the length of the call, on the main thread.
+    if let Some(wk) = unsafe { ptr.cast::<WKWebView>().as_ref() } {
+        reset_load(label, wk, Some(url), false);
+    }
+}
+
+fn addr(o: &AnyObject) -> usize {
+    o as *const AnyObject as usize
+}
+
+/// Iron's own fresh load of tab `label`: `to` (Ali's address), else the origin's root for a tab Ali
+/// typed in (a script can set the path and query with pushState, so the address proves nothing),
+/// else the current address without its fragment (a fragment-only load would keep the page; a reload
+/// could send a form again). Only the commit of this navigation ends the marks (`committed`). If it
+/// cannot start, or has not committed after RESET_WAIT, the tab is closed if Claude opened it
+/// (`close`), and every tool refuses it until a fresh load of Iron's commits. Main thread.
+fn reset_load(label: &str, view: &WKWebView, to: Option<tauri::Url>, close: bool) {
+    let Some(app) = crate::agent_tools::app().cloned() else { return };
+    let Some(nav) = start_load(label, view, to) else {
+        reset_failed(&app, label, close);
+        return;
+    };
+    let id = addr(&nav);
+    TABS.with(|m| {
+        if let Some(t) = m.borrow_mut().get_mut(label) {
+            t.reset = Some(nav);
+        }
+    });
+    let label = label.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(RESET_WAIT);
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let late = TABS.with(|m| {
+                let mut m = m.borrow_mut();
+                let Some(t) = m.get_mut(&label) else { return false };
+                let same = t.reset.as_ref().is_some_and(|n| addr(n) == id);
+                if same {
+                    t.reset = None;
+                }
+                same
+            });
+            if late {
+                reset_failed(&a, &label, close);
+            }
+        });
+    });
+}
+
+/// The load of `reset_load`: a GET through NSURLRequest by name (no new crate feature). The
+/// navigation WebKit returned, or None if none started.
+fn start_load(label: &str, view: &WKWebView, to: Option<tauri::Url>) -> Option<Retained<AnyObject>> {
+    // Selftest: as when the fresh load cannot start (the fill line).
+    #[cfg(feature = "selftest")]
+    if NO_RELOAD.load(Ordering::SeqCst) {
+        return None;
+    }
+    let url = match to {
+        Some(u) => u,
+        None => {
+            // SAFETY: main thread; a plain property read on a live view.
+            let now = (unsafe { view.URL() }).and_then(|u| u.absoluteString())?.to_string();
+            let mut url = tauri::Url::parse(&now).ok()?;
+            if typed(label) {
+                url = tauri::Url::parse(&url.origin().ascii_serialization()).ok()?;
+            }
+            url.set_fragment(None);
+            url
+        }
+    };
+    let cls = objc2::runtime::AnyClass::get(c"NSURLRequest")?;
+    let ns_url = objc2_foundation::NSURL::URLWithString(&ns(url.as_str()))?;
+    // SAFETY: NSURLRequest's public class method takes an NSURL and returns a request (or nil);
+    // WKWebView's public loadRequest: takes it and returns a navigation (or nil). Main thread.
+    let nav: Option<Retained<AnyObject>> = unsafe {
+        let req: Option<Retained<AnyObject>> = msg_send![cls, requestWithURL: &*ns_url];
+        msg_send![view, loadRequest: &*req?]
+    };
+    #[cfg(feature = "selftest")]
+    if RESET_STOP.load(Ordering::SeqCst) {
+        // SAFETY: main thread; WKWebView's public stopLoading on a live view.
+        unsafe { view.stopLoading() };
+    }
+    nav
+}
+
+/// The fresh load failed: every tool refuses the tab until Iron's own load of it commits, and a tab
+/// Claude opened is closed (off this thread: closing takes the tabs lock). Control `nostuck` skips it.
+fn reset_failed(app: &tauri::AppHandle, label: &str, close: bool) {
+    if crate::agent_tools::dev_control("nostuck") {
+        return;
+    }
+    eprintln!("bridge: the fresh load of {label} did not commit; every tool refuses the tab");
+    mark_stuck(label);
+    if let Some(id) = label.strip_prefix("tab-").and_then(|s| s.parse().ok()).filter(|_| close) {
+        let app = app.clone();
+        std::thread::spawn(move || crate::tabs::close_after_reset(&app, id));
+    }
+}
+
+/// The name of hook.js's once-per-page mark, new for each app run (fix L10). The event name itself
+/// is new for each recorder start (fix N4, `cap_install`).
+fn cap_event() -> &'static str {
+    static EV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EV.get_or_init(|| format!("iron-cap-{}", &crate::sync::new_id()[..12]))
+}
+
+/// What a console or request read found (`cap_read`).
+#[derive(Debug, Default)]
+pub struct CapRead {
+    /// The tool's first call on this tab view: recording starts now, nothing older is listed.
+    pub started: bool,
+    pub console: Vec<crate::agent_dev::Con>,
+    pub net: Vec<crate::agent_dev::Net>,
+    /// Entries dropped since recording started (or since the last clear) because a bound was full.
+    pub dropped: u64,
+}
+
+/// Put the recorder into this tab: both scripts at document start for every later page of this
+/// view (main frame only), and into the page already loaded, now. The private side starts empty
+/// (FROM_NOW). Main thread.
+fn cap_install(label: &str, view: &WKWebView, mtm: MainThreadMarker) {
+    CAP_INSTALLS.fetch_add(1, Ordering::SeqCst);
+    let guard = serde_json::to_string(cap_event()).unwrap_or_default();
+    // Selftest control `oneev`: one event name for the whole app run, as before fix N4.
+    let name = if crate::agent_tools::dev_control("oneev") { cap_event().to_string() } else { format!("iron-cap-{}", &crate::sync::new_id()[..12]) };
+    #[cfg(feature = "selftest")]
+    TABS.with(|m| m.borrow_mut().get_mut(label).map(|t| t.ev = name.clone()));
+    let ev = serde_json::to_string(&name).unwrap_or_default();
+    let hook = format!("{HOOK_JS}({guard},{ev});");
+    // SAFETY: main thread; plain object creation.
+    let scripts = unsafe {
+        vec![
+            WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(WKUserScript::alloc(mtm), &ns(&hook), WKUserScriptInjectionTime::AtDocumentStart, true, &WKContentWorld::pageWorld(mtm)),
+            WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(WKUserScript::alloc(mtm), &ns(&format!("{CAP_JS}({ev},false);")), WKUserScriptInjectionTime::AtDocumentStart, true, &world(mtm)),
+        ]
+    };
+    super::blocker::add_capture(label, scripts);
+    // A late addUserScript does not reach the loaded page: put both in now, the private side first.
+    eval(view, &format!("{CAP_JS}({ev},true);"), MAX_MSG, |_| {});
+    // SAFETY: main thread; the view is alive for the call.
+    unsafe { view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&ns(&hook), None, &WKContentWorld::pageWorld(mtm), None) };
+}
+
+/// read_console_messages (`kind` 0) and read_network_requests (1), on page `want_nav` of the tab:
+/// the first call of a kind starts recording (installing the recorder if this view has none) and
+/// lists nothing; a later call takes cap.js's buffer into the store and lists what is kept,
+/// clearing it if `clear`. `url` is the page's address (the store's site). Main thread; `reply`
+/// gets exactly one answer.
+pub fn cap_read(label: &str, url: &str, kind: usize, clear: bool, want_nav: u64, reply: Sender<Result<CapRead, String>>) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let found = TABS.with(|m| {
+        let mut m = m.borrow_mut();
+        let t = m.get_mut(label)?;
+        let view = t.view.as_ref()?.load()?;
+        let fresh = t.cap.is_none();
+        let c = t.cap.get_or_insert_with(|| crate::agent_dev::CapStore::new(url));
+        let on = if kind == 0 { c.console } else { c.net };
+        Some((view, t.gate.nav, fresh, on))
+    });
+    let Some((view, nav, fresh, on)) = found else {
+        let _ = reply.send(Err("no view".into()));
+        return;
+    };
+    if nav != want_nav {
+        let _ = reply.send(Err(STALE.into()));
+        return;
+    }
+    if fresh {
+        cap_install(label, &view, mtm);
+    }
+    let label = label.to_string();
+    // The buffer is taken even on a first call of this kind: entries recorded for the other kind go
+    // to the store, and this kind's (nobody asked yet) are dropped by `merge`.
+    eval(&view, "window.__ironCap ? window.__ironCap.take() : ''", MAX_CAP, move |r| {
+        let answer = TABS.with(|m| {
+            let mut m = m.try_borrow_mut().map_err(|_| "busy".to_string())?;
+            let t = m.get_mut(&label).ok_or("no view")?;
+            if t.gate.nav != nav {
+                return Err(STALE.to_string());
+            }
+            let c = t.cap.as_mut().ok_or("no recorder")?;
+            if let Ok(text) = r {
+                if let Ok(b) = serde_json::from_str::<crate::agent_dev::Batch>(&text) {
+                    c.merge(b);
+                }
+            }
+            if !on {
+                if kind == 0 {
+                    c.console = true;
+                } else {
+                    c.net = true;
+                }
+                c.clear(kind);
+                return Ok(CapRead { started: true, ..CapRead::default() });
+            }
+            let out = CapRead { started: false, console: if kind == 0 { c.console_list() } else { Vec::new() }, net: if kind == 1 { c.net_list() } else { Vec::new() }, dropped: c.dropped[kind] };
+            if clear {
+                c.clear(kind);
+            }
+            Ok(out)
+        });
+        let _ = reply.send(answer);
+    });
+}
+
+/// Stop recording in this tab view: what was kept goes, and the scripts leave the controller (the
+/// page already loaded keeps its copy until it goes, with nowhere to send to). Main thread.
+pub fn cap_stop(label: &str) {
+    let had = TABS.with(|m| m.try_borrow_mut().ok().and_then(|mut m| m.get_mut(label).and_then(|t| t.cap.take())).is_some());
+    if had {
+        super::blocker::drop_capture(label);
+    }
+}
+
+/// The recorder's latest event name in this tab view (selftest, fix N4).
+#[cfg(feature = "selftest")]
+pub fn cap_event_of(label: &str) -> Option<String> {
+    TABS.with(|m| m.borrow().get(label).map(|t| t.ev.clone()))
+}
+
+/// Is the recorder in this tab view, and how much text does it keep per kind? (selftest)
+#[cfg(feature = "selftest")]
+pub fn cap_state(label: &str) -> Option<[usize; 2]> {
+    TABS.with(|m| m.borrow().get(label).and_then(|t| t.cap.as_ref().map(crate::agent_dev::CapStore::bytes)))
 }
 
 /// What agent.js "rects" answers: the viewport size and the boxes of secret fields that hold a value.
@@ -584,10 +1164,12 @@ pub(super) fn eval(view: &WKWebView, js: &str, cap: usize, done: impl Fn(Result<
     unsafe { view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&ns(js), None, &world(mtm), Some(&block)) };
 }
 
-/// A message that passed the checks: a report, or field.js's save snapshot (no Debug: it holds a password).
+/// A message that passed the checks: a report, field.js's save snapshot (no Debug: it holds a
+/// password), or cap.js's buffer.
 enum Got {
     Msg(Msg),
     Save(super::save::Snap),
+    Cap(crate::agent_dev::Batch),
 }
 
 // A message from tab `label`. Only the checks decide what happens; the message never names its tab,
@@ -609,7 +1191,16 @@ fn receive(label: &str, msg: &WKScriptMessage) {
             let s = body.downcast_ref::<NSString>().ok_or(Refused::NotString)?;
             let units = s.length();
             // WebKit already copied the body into this process; Rust does not copy a long one again.
-            let mut text = if units <= MAX_SAVE { s.to_string() } else { String::new() };
+            let mut text = if units <= MAX_CAP { s.to_string() } else { String::new() };
+            // cap.js's buffer as its page goes away (only cap.js runs in this world with this start).
+            if text.starts_with(CAP_START) {
+                let batch = serde_json::from_str::<crate::agent_dev::Batch>(&format!("{{{}", &text[CAP_START.len()..])).map_err(|_| Refused::Shape)?;
+                return Ok(Got::Cap(batch));
+            }
+            if text.starts_with(SAVE_START) && units > MAX_SAVE {
+                crate::passwords::wipe_string(&mut text);
+                return Err(Refused::Size);
+            }
             if text.starts_with(SAVE_START) {
                 let snap = super::save::parse(&text);
                 crate::passwords::wipe_string(&mut text);
@@ -641,6 +1232,14 @@ fn receive(label: &str, msg: &WKScriptMessage) {
                 });
             }
             REFUSED[why as usize].fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Got::Cap(batch)) => {
+            ACCEPTED.fetch_add(1, Ordering::SeqCst);
+            TABS.with(|m| {
+                if let Some(c) = m.try_borrow_mut().ok().as_mut().and_then(|m| m.get_mut(label)).and_then(|t| t.cap.as_mut()) {
+                    c.merge(batch);
+                }
+            });
         }
         Ok(Got::Save(snap)) => {
             ACCEPTED.fetch_add(1, Ordering::SeqCst);
@@ -720,6 +1319,12 @@ pub mod test {
             let _ = done.send(r);
         });
         true
+    }
+
+    /// Make the tab's view its window's first responder, so a key goes to it (fix N1 line).
+    pub fn first_responder(label: &str) -> bool {
+        let Some(view) = TABS.with(|m| m.borrow().get(label).and_then(|t| t.view.as_ref().and_then(Weak::load))) else { return false };
+        view.window().is_some_and(|w| w.makeFirstResponder(Some(&view)))
     }
 
     /// Start the watchdog on the current page, whatever its host.

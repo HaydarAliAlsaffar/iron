@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod agent_dev;
 mod agent_tools;
 mod bookmarks;
 mod borrow;

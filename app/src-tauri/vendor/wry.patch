@@ -1,13 +1,13 @@
 diff -ru a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -386,8 +386,19 @@
+@@ -386,7 +386,18 @@
  #[cfg(any(target_os = "macos", target_os = "ios"))]
  use wkwebview::*;
  #[cfg(any(target_os = "macos", target_os = "ios"))]
 -pub use wkwebview::{PrintMargin, PrintOptions, WryWebView};
-+pub use wkwebview::{navigation_main_frame, navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
- 
++pub use wkwebview::{committing_navigation, navigation_history, navigation_main_frame, navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
++
 +/// Iron patch: the frame that asked for a new window (see `new_window_source`).
 +#[cfg(any(target_os = "macos", target_os = "ios"))]
 +#[derive(Debug, Clone)]
@@ -18,10 +18,9 @@ diff -ru a/src/lib.rs b/src/lib.rs
 +  pub scheme: String,
 +  pub host: String,
 +}
-+
+ 
  #[cfg(target_os = "windows")]
  pub(crate) mod webview2;
- #[cfg(target_os = "windows")]
 diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class/wry_web_view_ui_delegate.rs
 --- a/src/wkwebview/class/wry_web_view_ui_delegate.rs
 +++ b/src/wkwebview/class/wry_web_view_ui_delegate.rs
@@ -65,7 +64,7 @@ diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class
 diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 --- a/src/wkwebview/mod.rs
 +++ b/src/wkwebview/mod.rs
-@@ -105,7 +105,41 @@
+@@ -105,6 +105,59 @@
  use crate::util::Counter;
  
  static COUNTER: Counter = Counter::new();
@@ -93,20 +92,38 @@ diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 +  NAV_RESUBMIT.with(|c| c.get())
 +}
 +
++// Iron patch: the navigation committing (its WKNavigation's address, 0 outside the commit) and
++// whether the navigation being decided is a Back or Forward (main thread), see below.
++thread_local! {
++  pub(crate) static NAV_COMMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++  pub(crate) static NAV_HISTORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Iron patch: inside the page-load handler's Started call (macOS, main thread), the address of the
++/// WKNavigation that commits (the object `loadRequest:` returned for that load). 0 anywhere else.
++pub fn committing_navigation() -> usize {
++  NAV_COMMIT.with(|c| c.get())
++}
++
++/// Iron patch: inside the navigation handler (macOS, main thread), is this a Back or Forward
++/// (WebKit's BackForward, a page-cache restore too)? False anywhere else.
++pub fn navigation_history() -> bool {
++  NAV_HISTORY.with(|c| c.get())
++}
++
 +// Iron patch: the navigation being decided is for the top frame (main thread), see below.
 +thread_local! {
 +  pub(crate) static NAV_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 +}
- 
++
 +/// Iron patch: inside the navigation handler (macOS, main thread), is this navigation for the top
 +/// frame (a new window's, with no target frame, counts as the top)? True anywhere else.
 +pub fn navigation_main_frame() -> bool {
 +  NAV_MAIN.with(|c| c.get())
 +}
-+
+ 
  static WEBVIEW_STATE: LazyLock<RwLock<HashMap<String, WebViewState>>> =
    LazyLock::new(Default::default);
- 
 diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
 --- a/src/wkwebview/navigation.rs
 +++ b/src/wkwebview/navigation.rs
@@ -119,7 +136,18 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
  };
  
  #[cfg(target_os = "ios")]
-@@ -93,7 +93,22 @@
+@@ -22,7 +22,10 @@
+   unsafe {
+     // Call on_load_handler
+     if let Some(on_page_load) = &this.ivars().on_page_load_handler {
++      // Iron patch: which navigation commits, readable by the handler (`crate::committing_navigation`).
++      super::NAV_COMMIT.with(|c| c.set(_navigation as *const WKNavigation as usize));
+       on_page_load(PageLoadEvent::Started);
++      super::NAV_COMMIT.with(|c| c.set(0));
+     }
+ 
+     // Inject scripts
+@@ -93,7 +96,25 @@
        }
      } else {
        let function = &this.ivars().navigation_policy_function;
@@ -136,7 +164,10 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
 +      let main = action.targetFrame().map_or(true, |f| f.isMainFrame());
 +      super::NAV_MAIN.with(|c| c.set(main));
 +      super::NAV_RESUBMIT.with(|c| c.set(resubmit));
++      // Iron patch: a Back or Forward (`crate::navigation_history`).
++      super::NAV_HISTORY.with(|c| c.set(kind == WKNavigationType::BackForward));
 +      let allow = function(url.to_string());
++      super::NAV_HISTORY.with(|c| c.set(false));
 +      super::NAV_RESUBMIT.with(|c| c.set(false));
 +      super::NAV_MAIN.with(|c| c.set(true));
 +      match allow {

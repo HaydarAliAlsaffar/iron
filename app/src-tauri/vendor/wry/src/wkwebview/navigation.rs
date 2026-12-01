@@ -22,7 +22,10 @@ pub(crate) fn did_commit_navigation(
   unsafe {
     // Call on_load_handler
     if let Some(on_page_load) = &this.ivars().on_page_load_handler {
+      // Iron patch: which navigation commits, readable by the handler (`crate::committing_navigation`).
+      super::NAV_COMMIT.with(|c| c.set(_navigation as *const WKNavigation as usize));
       on_page_load(PageLoadEvent::Started);
+      super::NAV_COMMIT.with(|c| c.set(0));
     }
 
     // Inject scripts
@@ -105,7 +108,10 @@ pub(crate) fn navigation_policy(
       let main = action.targetFrame().map_or(true, |f| f.isMainFrame());
       super::NAV_MAIN.with(|c| c.set(main));
       super::NAV_RESUBMIT.with(|c| c.set(resubmit));
+      // Iron patch: a Back or Forward (`crate::navigation_history`).
+      super::NAV_HISTORY.with(|c| c.set(kind == WKNavigationType::BackForward));
       let allow = function(url.to_string());
+      super::NAV_HISTORY.with(|c| c.set(false));
       super::NAV_RESUBMIT.with(|c| c.set(false));
       super::NAV_MAIN.with(|c| c.set(true));
       match allow {

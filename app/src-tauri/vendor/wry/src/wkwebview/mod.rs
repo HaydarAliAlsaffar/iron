@@ -129,6 +129,25 @@ pub fn navigation_resubmits() -> bool {
   NAV_RESUBMIT.with(|c| c.get())
 }
 
+// Iron patch: the navigation committing (its WKNavigation's address, 0 outside the commit) and
+// whether the navigation being decided is a Back or Forward (main thread), see below.
+thread_local! {
+  pub(crate) static NAV_COMMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  pub(crate) static NAV_HISTORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Iron patch: inside the page-load handler's Started call (macOS, main thread), the address of the
+/// WKNavigation that commits (the object `loadRequest:` returned for that load). 0 anywhere else.
+pub fn committing_navigation() -> usize {
+  NAV_COMMIT.with(|c| c.get())
+}
+
+/// Iron patch: inside the navigation handler (macOS, main thread), is this a Back or Forward
+/// (WebKit's BackForward, a page-cache restore too)? False anywhere else.
+pub fn navigation_history() -> bool {
+  NAV_HISTORY.with(|c| c.get())
+}
+
 // Iron patch: the navigation being decided is for the top frame (main thread), see below.
 thread_local! {
   pub(crate) static NAV_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };

@@ -17,18 +17,50 @@
   function shown(el) {
     try { return typeof el.checkVisibility !== "function" || el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }); } catch (e) { return true; }
   }
-  // Text no person sees never reaches Claude (a page can hide orders there): script and the like,
-  // the hidden attribute, aria-hidden, and CSS. A display:contents element has no box, so
-  // checkVisibility says no; it counts as shown when it is visible and its nearest boxed parent is
-  // shown, so the real content under it is kept. A.nocontents: selftest control (the old rule).
+  // CSS-hidden, hidden and aria-hidden text never reaches Claude (a page can hide orders there):
+  // script and the like, the hidden attribute, aria-hidden, and CSS (display, visibility, opacity).
+  // A display:contents element has no box, so checkVisibility says no; it counts as shown when it
+  // is visible and its nearest boxed parent is shown, so the real content under it is kept. A.nocontents: selftest control (the old rule).
   var TSKIP = { script: 1, style: 1, noscript: 1, template: 1, svg: 1, object: 1, head: 1, meta: 1, link: 1 };
   function gone(n) {
     if (TSKIP[n.localName] || n.hidden || n.getAttribute("aria-hidden") === "true") return true;
-    if (shown(n)) return false;
+    if (shown(n)) return suppressed(n);
     if (A.nocontents) return true;
     var cs = getComputedStyle(n);
     return cs.display !== "contents" || cs.visibility !== "visible" || (!!n.parentElement && gone(n.parentElement));
   }
+  // Text that checkVisibility calls shown but nobody can see: clipped to nothing (clip-path inset of
+  // 50% or more, a circle of 0, clip: rect with no area on a positioned box), font-size 0, or a box
+  // of zero width or height that clips what overflows (not the body or the root: a page whose content
+  // is all positioned can have a zero-height body). Opacity 0 is checkVisibility's own. Not done:
+  // transparent colour (gradient headings use it with background-clip: text). A guard, not a
+  // boundary: visible page text is untrusted too. A.nosupp: selftest control (no check).
+  // The inline-block gap trick: font-size 0 on a row whose children set their own size (shown).
+  function sizedKid(n) {
+    for (var c = n.firstElementChild, k = 0; c && k < 50; c = c.nextElementSibling, k++) if (parseFloat(getComputedStyle(c).fontSize) > 0) return true;
+    return false;
+  }
+  function suppressed(n) {
+    if (A.nosupp) return false;
+    var cs = getComputedStyle(n);
+    if (parseFloat(cs.fontSize) === 0 && !sizedKid(n)) return true;
+    var cp = cs.clipPath || "";
+    var ins = /^inset\(\s*([\d.]+)%/.exec(cp);
+    if ((ins && parseFloat(ins[1]) >= 50) || /^circle\(\s*0(px|%)?[\s)]/.test(cp)) return true;
+    if (cs.position === "absolute" || cs.position === "fixed") {
+      var m = /^rect\(([^)]*)\)/.exec(cs.clip || "");
+      if (m) {
+        var r = m[1].split(/[\s,]+/).map(parseFloat);
+        if (r.length === 4 && r.every(function (x) { return x === x; }) && (r[2] <= r[0] || r[1] <= r[3])) return true;
+      }
+    }
+    if (n !== document.body && n !== document.documentElement && (cs.overflowX !== "visible" || cs.overflowY !== "visible")) {
+      var b = n.getBoundingClientRect();
+      if (b.width === 0 || b.height === 0) return true;
+    }
+    return false;
+  }
+
   // The same, for an element a walk starts at (a label, a ref_id): a hidden or aria-hidden parent
   // hides it too (CSS parents are already in checkVisibility). A.nohide: selftest control (no check).
   function hiddenAt(el) {
@@ -179,10 +211,21 @@
     return el.isContentEditable ? W(textOf(el, 200), 200) : "";
   }
 
-  // A list's first 20 option texts (form_input picks one by its text or value). Never for a secret list.
+  // A list's first 20 option texts (form_input picks one by its text or value). Never for a secret
+  // list. A hidden option (the hidden attribute, aria-hidden, or display none or visibility hidden,
+  // on it or its group) is left out, as for any text. Options of a closed list have no box, so
+  // checkVisibility (and `gone`) cannot judge them.
+  function optHidden(o) {
+    for (var e = o; e && e.localName !== "select"; e = e.parentElement) {
+      if (e.hidden || e.getAttribute("aria-hidden") === "true") return true;
+      var cs = getComputedStyle(e);
+      if (cs.display === "none" || cs.visibility !== "visible") return true;
+    }
+    return false;
+  }
   function optionsOf(el) {
     var o = el.options, out = [];
-    for (var i = 0; o && i < o.length && out.length < 20; i++) out.push(W(String(o[i].text).replace(/\s+/g, " ").trim(), 60));
+    for (var i = 0; o && i < o.length && out.length < 20 && i < 5000; i++) if (A.nohide || !optHidden(o[i])) out.push(W(String(o[i].text).replace(/\s+/g, " ").trim(), 60));
     return out;
   }
   // The option form_input asked for: its value exactly, else its text (spaces folded, any case).
@@ -861,9 +904,11 @@
   if (OP === "pagetext") {
     // An article's text size, counted up to 100,000 characters or 5,000 text nodes (textContent
     // would build its whole text first), inside the same time limit.
+    // Only text `gone` would keep counts (hidden text cannot make an article win). A.rawsize: selftest control.
     var sizeOf = function (el) {
-      var tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), n, k = 0, len = 0;
-      while (len < 100000 && k < 5000 && !((++k & 255) === 0 && late()) && (n = tw.nextNode())) len += n.length;
+      var keep = A.rawsize ? null : { acceptNode: function (x) { return x.nodeType === 1 && gone(x) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; } };
+      var tw = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, keep), n, k = 0, len = 0;
+      while (len < 100000 && k < 5000 && !((++k & 255) === 0 && late()) && (n = tw.nextNode())) if (n.nodeType === 3) len += n.length;
       return len;
     };
     var usable = function (el) { return shown(el) && !hiddenAt(el) && !inSecret(el); };
@@ -876,6 +921,66 @@
     var src = best || (mainEl && usable(mainEl) ? mainEl : null);
     var ptx = pageText(A.max, src);
     return JSON.stringify({ text: ptx.text, trunc: ptx.trunc, src: best ? "article" : src ? "main" : "body" });
+  }
+  // CiC round 4: the values Rust hides from javascript_tool, console and request output. Secret
+  // fields that hold something (the same rule as everywhere: marked fields, password type, card and
+  // code names), in the page and its same-origin frames (3 deep); token-looking cookie values, and
+  // cookie values under secret-looking names; storage values under secret-looking keys or shaped
+  // like tokens. They go only to Rust, which puts [hidden] in their place; they never reach Claude.
+  // f: a secret field holds a value (Iron then asks before every script on this page).
+  // o: the page held more than this looks at or sends (fix M5): Rust then shows no page output.
+  if (OP === "secrets") {
+    var vals = [], filled = false, seenEls = 0, over = false;
+    var addV = function (v) {
+      v = String(v == null ? "" : v);
+      if (v.length < 4 || vals.indexOf(v) >= 0) return;
+      if (v.length > 4096 || vals.length >= 200) { over = true; return; }
+      vals.push(v);
+    };
+    var fieldsOf = function (doc, depth) {
+      sweep(doc);
+      var tw = doc.createTreeWalker(doc.documentElement, NodeFilter.SHOW_ELEMENT);
+      for (var el = tw.currentNode; el; el = tw.nextNode()) {
+        if (++seenEls > 300000 || ((seenEls & 255) === 0 && late())) { over = true; return; }
+        var t = el.localName;
+        if (t === "iframe" || t === "frame") {
+          var inner = null;
+          try { inner = el.contentDocument; } catch (e) { inner = null; }
+          if (inner && inner.documentElement && depth < 3) fieldsOf(inner, depth + 1);
+          continue;
+        }
+        if (!secretCtl(el)) continue;
+        var v = t === "input" || t === "textarea" ? el.value : t === "select" ? "" : el.isContentEditable ? el.textContent : "";
+        if (v) { filled = true; addV(v); }
+      }
+    };
+    if (document.documentElement) fieldsOf(document, 0);
+    var tok = function (v) { return v.length >= 16 && /^[A-Za-z0-9._~+\/=%-]+$/.test(v) && /[0-9]/.test(v) && /[A-Za-z]/.test(v); };
+    var KEY = /token|auth|sess|secret|key|jwt|sid|csrf|xsrf|pass|bearer|cred|otp/i;
+    var kv = function (k, v) {
+      // A long value (a saved sign-in as JSON, fix N3): the token-shaped runs in it, the first 256 KB
+      // looked at; past that the page held more than this looks at.
+      if (v.length > 4096) {
+        if (A.longkv) return;
+        if (v.length > 262144) over = true;
+        (v.slice(0, 262144).match(/[A-Za-z0-9._~+\/=%-]{16,4096}/g) || []).forEach(function (t) { if (tok(t)) addV(t); });
+        return;
+      }
+      if (tok(v) || (KEY.test(k) && v.length >= 8)) addV(v);
+    };
+    String(document.cookie || "").split(";").forEach(function (p) {
+      var i = p.indexOf("="), k = i >= 0 ? p.slice(0, i).trim() : "", v = i >= 0 ? p.slice(i + 1).trim() : "";
+      kv(k, v);
+      try { var d = decodeURIComponent(v); if (d !== v) kv(k, d); } catch (e) {}
+    });
+    [function () { return localStorage; }, function () { return sessionStorage; }].forEach(function (get) {
+      try {
+        var st = get();
+        if (st.length > 500) over = true;
+        for (var i = 0; i < st.length && i < 500; i++) { var k = st.key(i); kv(String(k), String(st.getItem(k) || "")); }
+      } catch (e) {}
+    });
+    return JSON.stringify({ v: vals, f: filled, o: over });
   }
   if (OP === "rects") return JSON.stringify(rects());
   if (OP === "scroll") {

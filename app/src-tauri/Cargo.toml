@@ -29,6 +29,10 @@ psl = "=2.1.261"
 # flate2: deflate and CRC for the zip reader. sha2: the extension id and the file hashes.
 flate2 = "=1.1.11"
 sha2 = "=0.10.9"
+# CiC round 4 fix round 1 (approved by the lead 01/12/26): read_console_messages' `pattern`.
+# Already in the tree at this version (adblock, tauri), so nothing new is downloaded.
+# Its matcher runs in time linear in the text, so a pattern cannot hang Iron.
+regex = "=1.13.2"
 
 # WKBackForwardList, WKBackForwardListItem: Back and Forward read the item's address before going (agent_tools.rs go_history).
 # Phase 7 item 2: WKFindConfiguration and WKFindResult (find in page); NSPrintInfo and NSPrintOperation
@@ -62,7 +66,8 @@ libc = "=0.2.191"
 tauri-runtime-wry = { path = "vendor/tauri-runtime-wry" }
 # One small patch (vendor/wry.patch): the new-window handler can read which frame asked (main
 # frame or its origin), so a cross-site frame cannot spend the page's click; the navigation handler
-# can read whether a form is sent again and whether the navigation is the top frame's. Same version.
+# can read whether a form is sent again, whether the navigation is the top frame's and a Back or
+# Forward, and the page-load handler which WKNavigation commits. Same version.
 wry = { path = "vendor/wry" }
 
 [features]

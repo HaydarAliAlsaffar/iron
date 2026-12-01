@@ -165,7 +165,7 @@ thread_local! {
 }
 
 /// The WKWebView `v` is or sits in, as an address (only ever compared, never used).
-fn web_view_of(v: &NSView) -> Option<usize> {
+pub(super) fn web_view_of(v: &NSView) -> Option<usize> {
     if v.downcast_ref::<WKWebView>().is_some() {
         return Some(v as *const NSView as usize);
     }
