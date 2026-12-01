@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSImageCompressionFactor};
-use objc2_foundation::{NSDictionary, NSError, NSNumber};
+use objc2_foundation::{NSDictionary, NSError, NSNumber, NSPoint, NSRect, NSSize};
 use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 
 /// Widest picture, in pixels.
@@ -41,23 +41,56 @@ pub fn paint(px: &mut [u8], w: usize, h: usize, bpp: usize, bpr: usize, mask: &M
     }
 }
 
+/// Which part of the view, and how big (CiC round 3). `crop`: a zoom's region as parts of the view,
+/// [x, y, width, height] from 0 to 1 (None: all of it). `scale` (0.1 to 1) makes the picture smaller.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub crop: Option<[f64; 4]>,
+    pub scale: f64,
+}
+
+/// The mask for a zoom: the boxes moved into the region, which becomes the whole picture.
+pub fn crop_mask(mask: Mask, [fx, fy, fw, fh]: [f64; 4]) -> Mask {
+    let (x0, y0) = (fx * mask.w, fy * mask.h);
+    Mask { w: fw * mask.w, h: fh * mask.h, rects: mask.rects.iter().map(|[x, y, w, h]| [x - x0, y - y0, *w, *h]).collect() }
+}
+
 /// Take the snapshot with the mask painted over. `done` runs once, later, on the main thread (or at
-/// once on an early failure).
-pub fn take(view: &WKWebView, mask: Mask, done: impl Fn(Result<Vec<u8>, String>) + 'static) {
+/// once on an early failure), with the JPEG and the width in pixels of the full picture at scale 1
+/// (computer's coordinates are pixels in that one).
+pub fn take(view: &WKWebView, mask: Mask, frame: Frame, done: impl Fn(Result<(Vec<u8>, f64), String>) + 'static) {
     let Some(mtm) = MainThreadMarker::new() else { return done(Err("not on the main thread".into())) };
     // Pixels per point: 2 on a Retina screen. The width is asked in points.
-    let scale = view.window().map_or(1.0, |w| w.backingScaleFactor()).max(1.0);
-    let points = (MAX_WIDTH / scale).floor().min(view.frame().size.width.floor());
+    let backing = view.window().map_or(1.0, |w| w.backingScaleFactor()).max(1.0);
+    let size = view.frame().size;
+    let points = (MAX_WIDTH / backing).floor().min(size.width.floor());
     if points < 1.0 {
         return done(Err("the tab has no size".into()));
     }
-    // SAFETY: main thread; plain object creation and a property set with a valid number.
+    let full = points * backing;
+    // SAFETY: main thread; plain object creation.
     let cfg = unsafe { WKSnapshotConfiguration::new(mtm) };
-    unsafe { cfg.setSnapshotWidth(Some(&NSNumber::new_f64(points))) };
+    let (width, mask) = match frame.crop {
+        None => ((points * frame.scale).floor().max(1.0), mask),
+        Some(c) => {
+            let rect = NSRect::new(NSPoint::new(c[0] * size.width, c[1] * size.height), NSSize::new(c[2] * size.width, c[3] * size.height));
+            if rect.size.width < 1.0 || rect.size.height < 1.0 {
+                return done(Err("the region is too small".into()));
+            }
+            // SAFETY: main thread; `rect` is WKSnapshotConfiguration's CGRect property (view points).
+            // objc2-web-kit offers the typed setter only with a feature Iron does not turn on.
+            let () = unsafe { objc2::msg_send![&*cfg, setRect: rect] };
+            // The region fills a picture that fits in MAX_WIDTH x MAX_WIDTH pixels, times scale.
+            let px = MAX_WIDTH * (rect.size.width / rect.size.height).min(1.0) * frame.scale;
+            ((px / backing).floor().max(1.0), crop_mask(mask, c))
+        }
+    };
+    // SAFETY: main thread; a property set with a valid number.
+    unsafe { cfg.setSnapshotWidth(Some(&NSNumber::new_f64(width))) };
     let block = RcBlock::new(move |img: *mut NSImage, _err: *mut NSError| {
         // SAFETY: WebKit passes a live image or null, on the main thread. The error text is not used.
         let r = match unsafe { img.as_ref() } {
-            Some(i) => encode(i, mtm, &mask),
+            Some(i) => encode(i, mtm, &mask).map(|j| (j, full)),
             None => Err("no picture".into()),
         };
         done(r);
@@ -94,7 +127,7 @@ fn encode(img: &NSImage, mtm: MainThreadMarker, mask: &Mask) -> Result<Vec<u8>, 
 }
 
 /// What `analyse` counted: size, red and blue pixels, green pixels in the left and right half, and
-/// dark pixels in the left half of the bottom fifth.
+/// dark pixels in the left half of the bottom fifth, and dark pixels anywhere.
 #[cfg(feature = "selftest")]
 pub struct Seen {
     pub w: usize,
@@ -104,6 +137,7 @@ pub struct Seen {
     pub green_left: usize,
     pub green_right: usize,
     pub dark_left_bottom: usize,
+    pub dark: usize,
 }
 
 /// Selftest: decode a JPEG and count colours (the fixture draws a red and a blue block and two
@@ -120,11 +154,12 @@ pub fn analyse(jpeg: &[u8]) -> Result<Seen, String> {
     }
     // SAFETY: the rep owns bpr * h bytes at `bitmapData`, alive while `rep` is.
     let px = unsafe { std::slice::from_raw_parts(p, bpr * h) };
-    let (mut red, mut blue, mut gl, mut gr, mut dark) = (0, 0, 0, 0, 0);
+    let (mut red, mut blue, mut gl, mut gr, mut dark, mut all_dark) = (0, 0, 0, 0, 0, 0);
     for y in 0..h {
         for x in 0..w {
             let o = y * bpr + x * spp;
             let (r, g, b) = (i32::from(px[o]), i32::from(px[o + 1]), i32::from(px[o + 2]));
+            all_dark += usize::from(r < 50 && g < 50 && b < 50);
             if r > 170 && g < 60 && b < 70 {
                 red += 1;
             } else if b > 150 && r < 50 && g < 110 {
@@ -141,7 +176,7 @@ pub fn analyse(jpeg: &[u8]) -> Result<Seen, String> {
             }
         }
     }
-    Ok(Seen { w, h, red, blue, green_left: gl, green_right: gr, dark_left_bottom: dark })
+    Ok(Seen { w, h, red, blue, green_left: gl, green_right: gr, dark_left_bottom: dark, dark: all_dark })
 }
 
 #[cfg(test)]
@@ -165,5 +200,18 @@ mod tests {
         paint(&mut px2, w, h, spp, bpr, &Mask { w: 10.0, h: 5.0, rects: vec![[-50.0, -50.0, 10.0, 10.0], [9.0, 4.0, 500.0, 500.0], [f64::MAX, 0.0, 1.0, 1.0]] });
         assert_eq!(px2[bpr * 9 + 19 * spp], 0);
         assert_eq!(px2[0], 255);
+    }
+
+    #[test]
+    fn a_zoom_moves_the_boxes_into_its_region() {
+        // A 1000 x 800 CSS view; the zoom is its right half, lower quarter.
+        let m = crop_mask(Mask { w: 1000.0, h: 800.0, rects: vec![[600.0, 700.0, 50.0, 20.0], [10.0, 10.0, 5.0, 5.0]] }, [0.5, 0.75, 0.5, 0.25]);
+        assert_eq!((m.w, m.h), (500.0, 200.0));
+        assert_eq!(m.rects[0], [100.0, 100.0, 50.0, 20.0], "inside the region: moved");
+        // Outside: moved off the picture, so `paint` cuts it away.
+        let (w, h, spp, bpr) = (50, 20, 4, 200);
+        let mut px = vec![255u8; bpr * h];
+        paint(&mut px, w, h, spp, bpr, &Mask { rects: vec![m.rects[1]], ..m });
+        assert!(px.iter().all(|b| *b == 255), "the far box paints nothing");
     }
 }

@@ -273,6 +273,11 @@ pub fn attach(label: &str, ucc: &Retained<WKUserContentController>, mtm: MainThr
     }
     #[cfg(feature = "selftest")]
     test::frame_probe(ucc, &world, mtm);
+    // A new view starts its page numbers again at 1, so refs to this tab's old pages must go, or
+    // one could name an element of the new page.
+    if let Some(id) = label.strip_prefix("tab-").and_then(|s| s.parse().ok()) {
+        crate::agent_tools::forget_refs(id);
+    }
     let tab = Tab { ucc: ucc.clone(), handler, view: None, gate: Gate::new(Instant::now()), logged: 0, watch: false };
     TABS.with(|t| t.borrow_mut().insert(label.to_string(), tab));
 }
@@ -459,15 +464,18 @@ fn parse_rects(text: &str) -> Result<shot::Mask, String> {
     Ok(shot::Mask { w: r.w, h: r.h, rects: r.r })
 }
 
+/// `snapshot`'s answer: the JPEG, the view's CSS width and height, and the full picture's width.
+pub type Picture = (Vec<u8>, [f64; 2], f64);
+
 /// A JPEG of the tab's page (mac/shot.rs) with every visible secret field painted over. Fails
 /// closed: it asks agent.js for the boxes first; if that fails, times out or cannot be sure, there
 /// is no picture. After the picture the boxes are asked again, and a change means no picture. A
 /// page that changed meanwhile is stale. Sends exactly one answer. Main thread. `args` carries the
 /// secret word lists. `gen` is the page's store (0: a visible tab): the caller admits the first
 /// step, and each later hand-off to WebKit (the picture, the second look) is admitted on its own.
-/// The answer also carries the page's CSS width then (agent_tools.rs turns screenshot pixels into
-/// page points with it).
-pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<Result<(Vec<u8>, f64), String>>) {
+/// The answer also carries the view's CSS width and height then (agent_tools.rs turns screenshot
+/// pixels into page points with the width, and a zoom checks both).
+pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, frame: shot::Frame, reply: Sender<Result<Picture, String>>) {
     AGENT_RUNS.fetch_add(1, Ordering::SeqCst);
     let Some((view, nav)) = TABS.with(|m| m.borrow().get(label).and_then(|t| Some((t.view.as_ref()?.load()?, t.gate.nav)))) else {
         let _ = reply.send(Err("no view".into()));
@@ -485,7 +493,7 @@ pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<R
             Err(e) => return drop(reply.send(Err(e))),
         };
         let (first_text, mask) = mask;
-        let cw = mask.w;
+        let view = [mask.w, mask.h];
         #[cfg(feature = "selftest")]
         {
             *LAST_RECTS.lock().unwrap_or_else(|e| e.into_inner()) = mask.rects.clone();
@@ -495,7 +503,7 @@ pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<R
         let r2 = reply.clone();
         let took = crate::hidden::admit(gen, move || {
             later_step();
-            shot::take(&v2b, mask, move |pic| {
+            shot::take(&v2b, mask, frame, move |pic| {
                 let (reply, label, first_text) = (reply.clone(), label.clone(), first_text.clone());
                 let jpeg = match pic {
                     Ok(j) if current(&label) => j,
@@ -508,7 +516,7 @@ pub fn snapshot(label: &str, args: &serde_json::Value, gen: u64, reply: Sender<R
                     later_step();
                     eval(&v3, &js, MAX_AGENT, move |second| {
                         let _ = reply.send(match second {
-                            Ok(t) if t == first_text && current(&label) => Ok((jpeg.clone(), cw)),
+                            Ok(t) if t == first_text && current(&label) => Ok((jpeg.0.clone(), view, jpeg.1)),
                             _ => Err("the page moved while the picture was taken".into()),
                         });
                     });

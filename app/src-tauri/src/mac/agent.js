@@ -1,5 +1,5 @@
 // Iron's agent script (Phase 3 step 4). It runs only in the private world "iron-bridge", and only
-// when Claude calls read_page or scroll (mac/channel.rs `agent_run`). Normal page loads never run
+// when Claude calls a page tool (read_page, find, get_page_text, scroll, the actions; mac/channel.rs `agent_run`). Normal page loads never run
 // it. The page cannot see this world: the ids below live in a WeakMap here, never in the page's
 // DOM or window. Rust treats every string in the answer as untrusted page content.
 // NAV is the page's navigation number. OP is "read" or "scroll". A is the arguments object.
@@ -16,6 +16,25 @@
   // checkVisibility drops text and controls hidden by CSS (display, visibility, opacity, content-visibility).
   function shown(el) {
     try { return typeof el.checkVisibility !== "function" || el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }); } catch (e) { return true; }
+  }
+  // Text no person sees never reaches Claude (a page can hide orders there): script and the like,
+  // the hidden attribute, aria-hidden, and CSS. A display:contents element has no box, so
+  // checkVisibility says no; it counts as shown when it is visible and its nearest boxed parent is
+  // shown, so the real content under it is kept. A.nocontents: selftest control (the old rule).
+  var TSKIP = { script: 1, style: 1, noscript: 1, template: 1, svg: 1, object: 1, head: 1, meta: 1, link: 1 };
+  function gone(n) {
+    if (TSKIP[n.localName] || n.hidden || n.getAttribute("aria-hidden") === "true") return true;
+    if (shown(n)) return false;
+    if (A.nocontents) return true;
+    var cs = getComputedStyle(n);
+    return cs.display !== "contents" || cs.visibility !== "visible" || (!!n.parentElement && gone(n.parentElement));
+  }
+  // The same, for an element a walk starts at (a label, a ref_id): a hidden or aria-hidden parent
+  // hides it too (CSS parents are already in checkVisibility). A.nohide: selftest control (no check).
+  function hiddenAt(el) {
+    if (A.nohide) return false;
+    var p = el.parentElement;
+    return gone(el) || (!!p && !!p.closest('[hidden],[aria-hidden="true"]'));
   }
 
   // The secret-field rule, the same as agent_tools.rs `is_secret_field` (Rust sends its word lists in
@@ -76,18 +95,18 @@
 
   // The same bounded walk as channel.js "text" (not innerText, which builds the whole text first),
   // plus the CSS-hidden skip. Stops at max characters, 50,000 visited nodes, or the time limit.
-  function pageText(max) {
+  // `from`: the element to read (get_page_text's article), else the whole body.
+  function pageText(max, from) {
     var BUDGET = 50000, seen = 0, out = "", STOP = {};
     var SKIP = { script: 1, style: 1, noscript: 1, template: 1, svg: 1, iframe: 1, object: 1, head: 1, textarea: 1 };
     var BLOCK = { p: 1, div: 1, li: 1, tr: 1, br: 1, h1: 1, h2: 1, h3: 1, h4: 1, h5: 1, h6: 1, section: 1, article: 1, blockquote: 1, pre: 1, table: 1, ul: 1, ol: 1 };
-    var root = document.body || document.documentElement;
+    var root = from || document.body || document.documentElement;
     if (!root) return { text: "", trunc: false };
     var tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode: function (n) {
         if (++seen > BUDGET || ((seen & 255) === 0 && late())) throw STOP;
         if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
-        if (SKIP[n.localName] || n.hidden || n.getAttribute("aria-hidden") === "true" || secretCtl(n)) return NodeFilter.FILTER_REJECT;
-        return shown(n) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        return SKIP[n.localName] || gone(n) || secretCtl(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
       },
     });
     var trunc = false;
@@ -106,11 +125,12 @@
   }
 
   // A short text of an element (labels, button text): at most 120 nodes, max characters, never from
-  // a secret control (nor from one inside it).
+  // a secret control (nor from one inside it), never hidden text (`gone`, `hiddenAt`).
   function textOf(el, max) {
-    if (inSecret(el.nodeType === 1 ? el : el.parentElement)) return "";
+    var at = el.nodeType === 1 ? el : el.parentElement;
+    if (!at || inSecret(at) || hiddenAt(at)) return "";
     var tw = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: function (n) { return n.nodeType === 1 && secretCtl(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; },
+      acceptNode: function (n) { return n.nodeType === 1 && (secretCtl(n) || (!A.nohide && gone(n))) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; },
     }), out = "", k = 0;
     for (var n = tw.nextNode(); n && k++ < 120 && out.length < max; n = tw.nextNode()) if (n.nodeType === 3) out += n.substringData(0, 400) + " ";
     return out.replace(/\s+/g, " ").trim().slice(0, max);
@@ -173,8 +193,10 @@
     return -1;
   }
 
-  // Ids are numbers that are never reused on a page. At most about 5,000 are alive: past that the
-  // maps start over (old ids then say "gone"), with no scan.
+  // Ids are numbers that are never reused on a page. At most about 20,000 are alive: past 15,000, a
+  // read starts the maps over (old ids then say "gone"), with no scan. A read makes at most 4,000, so
+  // the ids in one answer always stay good.
+  function fresh() { if (S.refs.size > 15000) { S.ids = new WeakMap(); S.refs = new Map(); } }
   function idOf(el) {
     var id = S.ids.get(el);
     if (!id) {
@@ -190,7 +212,7 @@
   function controls(limit, view) {
     var root = document.body || document.documentElement, out = [], vw = innerWidth, vh = innerHeight;
     if (!root) return out;
-    if (S.refs.size > 4700) { S.ids = new WeakMap(); S.refs = new Map(); }
+    fresh();
     t0 = performance.now();
     var tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT), seen = 0, cand = 0, secretRoot = null;
     for (var el = tw.nextNode(); el && out.length < limit && seen++ < 50000 && cand < 5000; el = tw.nextNode()) {
@@ -209,19 +231,101 @@
       if (b.width <= 0 && b.height <= 0 && !fileField) continue;
       var inView = b.bottom > 0 && b.right > 0 && b.top < vh && b.left < vw;
       if (view && !inView && !fileField) continue;
-      var t = el.localName, checked = null;
-      if (t === "input" && (el.type === "checkbox" || el.type === "radio")) checked = !!el.checked;
-      else if (el.hasAttribute("aria-checked")) checked = el.getAttribute("aria-checked") === "true";
-      out.push({
-        i: idOf(el), r: role, n: nameOf(el), v: valueOf(el),
-        t: t === "input" ? typeOf(el) : "", a: W(el.getAttribute("autocomplete"), 40),
-        nm: W(el.getAttribute("name"), 60), d: W(el.id, 60), s: marked(el),
-        h: t === "a" && typeof el.href === "string" ? W(el.href, 2000) : "",
-        x: el.disabled === true || el.getAttribute("aria-disabled") === "true", c: checked, w: inView,
-        o: t === "select" && !secretCtl(el) ? optionsOf(el) : [],
-      });
+      out.push(ctl(el, role, inView));
     }
     return out;
+  }
+  // One control as Rust reads it (agent_tools.rs `RawEl`). Its value is raw: Rust hides secret ones.
+  function ctl(el, role, inView) {
+    var t = el.localName, checked = null;
+    if (t === "input" && (el.type === "checkbox" || el.type === "radio")) checked = !!el.checked;
+    else if (el.hasAttribute("aria-checked")) checked = el.getAttribute("aria-checked") === "true";
+    return {
+      i: idOf(el), r: role, n: nameOf(el), v: valueOf(el),
+      t: t === "input" ? typeOf(el) : "", a: W(el.getAttribute("autocomplete"), 40),
+      nm: W(el.getAttribute("name"), 60), d: W(el.id, 60), s: marked(el),
+      h: t === "a" && typeof el.href === "string" ? W(el.href, 2000) : "",
+      x: el.disabled === true || el.getAttribute("aria-disabled") === "true", c: checked, w: inView,
+      o: t === "select" && !secretCtl(el) ? optionsOf(el) : [],
+    };
+  }
+
+  // ---- CiC round 3: read_page's tree and find ----
+  // A node is a control (`ctl`, with its role) or a part of the page: a landmark, heading, list,
+  // table, paragraph, image or frame, or a bit of text no node above already names. Other elements
+  // (plain divs, spans) are not shown, but what is inside them is. CSS-hidden elements are skipped
+  // with everything inside them (a file field is kept: upload widgets hide it), and so is the inside
+  // of a secret control (the control is listed; Rust hides its value).
+  var PART = { h1: "heading", h2: "heading", h3: "heading", h4: "heading", h5: "heading", h6: "heading", img: "img", nav: "navigation", main: "main", header: "banner", footer: "contentinfo", aside: "complementary", form: "form", dialog: "dialog", section: "region", article: "article", ul: "list", ol: "list", li: "listitem", table: "table", tr: "row", td: "cell", th: "columnheader", p: "paragraph", iframe: "iframe", frame: "iframe" };
+  var AROLE = { heading: 1, img: 1, navigation: 1, main: 1, banner: 1, contentinfo: 1, complementary: 1, form: 1, dialog: 1, alertdialog: 1, region: 1, article: 1, list: 1, listitem: 1, table: 1, row: 1, cell: 1, columnheader: 1, rowheader: 1, paragraph: 1, alert: 1, status: 1, menu: 1, menubar: 1, tablist: 1, tabpanel: 1, toolbar: 1, group: 1, grid: 1, gridcell: 1, tree: 1, treeitem: 1, search: 1, figure: 1 };
+  // Parts named by their content: the text inside them is their name, not listed again below them.
+  var NAMED = { heading: 1, paragraph: 1, listitem: 1, cell: 1, columnheader: 1, rowheader: 1, gridcell: 1, treeitem: 1, img: 1 };
+  function partOf(el) {
+    var r = (el.getAttribute("role") || "").trim().toLowerCase().split(/\s+/)[0];
+    return AROLE[r] ? r : PART[el.localName] || "";
+  }
+  function partName(el, r) {
+    if (r === "iframe") { try { var u = new URL(el.getAttribute("src") || "", location.href); return /^https?:$/.test(u.protocol) ? W(u.host, 100) : ""; } catch (e) { return ""; } }
+    if (NAMED[r]) return nameOf(el);
+    var s = el.getAttribute("aria-label") || "", by = el.getAttribute("aria-labelledby");
+    if (!s && by) s = by.split(/\s+/).slice(0, 5).map(function (id) { var e = document.getElementById(id); return e ? textOf(e, 100) : ""; }).join(" ");
+    return W(String(s || el.getAttribute("title") || "").trim(), 100);
+  }
+  // The text directly in an element (not in its children), for a bit of text.
+  function ownText(el) {
+    var s = "";
+    for (var n = el.firstChild; n && s.length < 400; n = n.nextSibling) if (n.nodeType === 3) s += n.substringData(0, 400) + " ";
+    return W(s.replace(/\s+/g, " ").trim(), 200);
+  }
+  // The nodes from `root` down, depth first, in page order. `all` false: controls only, flat. A node
+  // at depth `depth` or more is not shown, nor anything inside it. Limits: 50,000 elements visited,
+  // 4,000 nodes, about 200,000 characters of answer, 3 s; past one, `more` is set. The walk keeps one
+  // frame per level (the next sibling to look at), so a node with a million children costs nothing extra.
+  function tree(root, all, depth) {
+    var out = [], size = 0, seen = 0, more = false, vw = innerWidth, vh = innerHeight;
+    fresh();
+    t0 = performance.now();
+    var stack = [], el = root, k = 0, named = false;
+    for (;;) {
+      if (el) {
+        if (++seen > 50000 || ((seen & 255) === 0 && late()) || out.length >= 4000 || size > 200000) { more = true; break; }
+        var go = visit(el, k, named);
+        if (go && el.firstElementChild) stack.push({ n: el.firstElementChild, k: go.k, named: go.named });
+      }
+      var f = stack[stack.length - 1];
+      if (!f) break;
+      el = f.n;
+      if (!el) { stack.pop(); continue; }
+      f.n = el.nextElementSibling;
+      k = f.k;
+      named = f.named;
+    }
+    return { els: out, more: more };
+    // One element: its node if it is one, and how its children are walked (null: not at all).
+    function visit(el, k, named) {
+      var t = el.localName;
+      if (TSKIP[t] || k >= depth) return null;
+      var role = roleOf(el), file = t === "input" && el.type === "file";
+      // A ref_id root is checked too, with its parents (the body as root is not: it is the page).
+      if (!file && (el !== root ? gone(el) : !!A.root && hiddenAt(el))) return null;
+      var node = null;
+      if (role) {
+        var b = el.getBoundingClientRect();
+        node = ctl(el, role, b.bottom > 0 && b.right > 0 && b.top < vh && b.left < vw);
+      } else if (all) {
+        var part = partOf(el), own = part || named ? "" : ownText(el);
+        if (part) node = { i: idOf(el), r: part, n: partName(el, part) };
+        else if (own) node = { i: idOf(el), r: "generic", n: own };
+      }
+      if (node) {
+        node.k = all ? k : 0;
+        out.push(node);
+        size += JSON.stringify(node).length;
+      }
+      // Nothing inside a secret control, a frame (another document), a text box or a list.
+      if (secretCtl(el) || t === "iframe" || t === "frame" || t === "textarea" || t === "select") return null;
+      return { k: node && all ? k + 1 : k, named: named || (!!node && (!!role || !!NAMED[node.r])) };
+    }
   }
 
   // The on-screen boxes of secret fields that hold something, for the screenshot (Rust paints them
@@ -285,17 +389,6 @@
     }
     walk(document, 0, 0, 0);
     return { ok: ok, w: vw, h: vh, r: out };
-  }
-
-  function frames() {
-    var f = document.querySelectorAll("iframe,frame"), seen = {}, out = [];
-    for (var i = 0; i < f.length && i < 200 && out.length < 20; i++) {
-      try {
-        var u = new URL(f[i].getAttribute("src") || "", location.href);
-        if (/^https?:$/.test(u.protocol) && !seen[u.host]) { seen[u.host] = 1; out.push(W(u.host, 100)); }
-      } catch (e) {}
-    }
-    return out;
   }
 
   function focus() {
@@ -750,10 +843,39 @@
     if (A.end && S.sm) { S.sm.disconnect(); S.sm = null; }
     return sres;
   }
+  // read_page and find: the tree from the body, or from the element A.root (an id from an earlier
+  // read). Nothing inside a secret control is ever a root.
   if (OP === "read") {
-    var tx = pageText(A.max);
-    var els = A.elements ? controls(250, false) : [];
-    return JSON.stringify({ text: tx.text, trunc: tx.trunc, els: els, frames: frames(), focus: focus(), s: scroll() });
+    var rootEl = document.body || document.documentElement;
+    if (A.root) {
+      var rr = S.refs.get(A.root);
+      rootEl = rr && rr.deref();
+      if (!rootEl || !rootEl.isConnected) return JSON.stringify({ gone: true });
+      if (rootEl.parentElement && inSecret(rootEl.parentElement)) return JSON.stringify({ secret: true });
+    }
+    if (!rootEl) return JSON.stringify({ els: [], more: false });
+    return JSON.stringify(tree(rootEl, !!A.all, A.depth > 0 ? A.depth : 1));
+  }
+  // get_page_text: the page's text, article first: the article with the most text (over 200
+  // characters; at most 20 looked at), else main, else the body.
+  if (OP === "pagetext") {
+    // An article's text size, counted up to 100,000 characters or 5,000 text nodes (textContent
+    // would build its whole text first), inside the same time limit.
+    var sizeOf = function (el) {
+      var tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), n, k = 0, len = 0;
+      while (len < 100000 && k < 5000 && !((++k & 255) === 0 && late()) && (n = tw.nextNode())) len += n.length;
+      return len;
+    };
+    var usable = function (el) { return shown(el) && !hiddenAt(el) && !inSecret(el); };
+    var arts = document.getElementsByTagName("article"), best = null, most = 200;
+    for (var ai = 0; ai < arts.length && ai < 20 && !A.noarticle; ai++) {
+      var al = sizeOf(arts[ai]);
+      if (al > most && usable(arts[ai])) { most = al; best = arts[ai]; }
+    }
+    var mainEl = A.noarticle ? null : document.querySelector("main,[role=main]");
+    var src = best || (mainEl && usable(mainEl) ? mainEl : null);
+    var ptx = pageText(A.max, src);
+    return JSON.stringify({ text: ptx.text, trunc: ptx.trunc, src: best ? "article" : src ? "main" : "body" });
   }
   if (OP === "rects") return JSON.stringify(rects());
   if (OP === "scroll") {

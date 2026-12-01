@@ -171,6 +171,10 @@ pub struct Tab {
     /// The address the stop cancelled last, for the tool to ask about.
     #[serde(skip)]
     stopped: Option<String>,
+    /// Ali is being asked about the load a wake's stop cancelled (agent_tools `wake_stop`, fix round
+    /// 1): only then does `stopped` make the tab unsettled. Cleared by Continue and by the answer.
+    #[serde(skip)]
+    asking: bool,
     /// The sidebar job this agent tab belongs to (0: Ali shared it for outside clients). While that
     /// job runs only it sees the tab, and it sees only its own tabs (step 7).
     #[serde(skip)]
@@ -256,7 +260,7 @@ pub struct Tab {
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, job: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -800,7 +804,7 @@ fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(
         } else if !on {
             (t.job, t.added) = (0, false);
         }
-        (t.guard, t.nav_pass, t.stopped) = (None, None, None);
+        (t.guard, t.nav_pass, t.stopped, t.asking) = (None, None, None, false);
         if freeze {
             t.freeze = next_freeze();
         }
@@ -849,10 +853,15 @@ pub fn start_failed(app: &AppHandle) {
 /// refused), or built with no page committed yet (or only a popup's blank start). When its job ends or
 /// Stop comes it stays frozen and closes (`close_unused`). A tab whose page committed stays as a normal
 /// tab even while it still loads (fix round 2: its result must not be lost). An allowed tab still
-/// asleep is settled too: it stays, as a normal sleeping tab.
+/// asleep is settled too: it stays, as a normal sleeping tab. A woken parked popup whose load the
+/// navigation stop cancelled, while Ali is asked about it (`asking`), is unsettled too (round 2
+/// review). A stop on a tab whose page committed (a click's stop) leaves it settled (fix round 1).
+/// Selftest controls: `stopsettled` (a tab being asked counts as settled), `anystopped` (any stop
+/// counts, the old rule).
 fn unsettled(t: &Tab) -> bool {
     let early = if popup_control("oldunsettled") { !t.loaded && t.commits <= 1 } else { t.commits == 0 || t.url == "about:blank" };
-    t.agent && t.opened && (t.frozen || (!t.lazy && early)) && !popup_control("endkeep")
+    let asking = (t.asking || (popup_control("anystopped") && t.stopped.is_some())) && !popup_control("stopsettled");
+    t.agent && t.opened && (t.frozen || asking || (!t.lazy && early)) && !popup_control("endkeep")
 }
 
 /// Stop (the kill switch): every agent tab becomes a normal tab (Claude's unsettled ones stay frozen
@@ -874,7 +883,7 @@ pub fn clear_agent(app: &AppHandle) {
                 (t.agent, t.allowed, t.frozen, t.once, t.opened) = (false, None, false, false, false);
             }
             any = true;
-            (t.guard, t.nav_pass, t.stopped, t.job, t.added) = (None, None, None, 0, false);
+            (t.guard, t.nav_pass, t.stopped, t.asking, t.job, t.added) = (None, None, None, false, 0, false);
         }
         (gone, any, shut)
     });
@@ -1131,7 +1140,7 @@ pub fn end_job(app: &AppHandle, job: u64) {
                 shut.push(t.id);
             } else if t.added {
                 (t.agent, t.allowed, t.frozen, t.once, t.opened, any) = (false, None, false, false, false, true);
-                (t.guard, t.nav_pass, t.stopped) = (None, None, None);
+                (t.guard, t.nav_pass, t.stopped, t.asking) = (None, None, None, false);
             }
             (t.job, t.added) = (0, false);
         }
@@ -1153,7 +1162,7 @@ pub fn end_job(app: &AppHandle, job: u64) {
 pub fn arm_guard(app: &AppHandle, id: u32, pass: Option<String>) {
     with(app, |i| {
         if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id && t.agent) {
-            (t.guard, t.nav_pass, t.stopped, t.guard_from) = (Some(Instant::now() + GUARD), pass, None, None);
+            (t.guard, t.nav_pass, t.stopped, t.asking, t.guard_from) = (Some(Instant::now() + GUARD), pass, None, false, None);
         }
     });
 }
@@ -1165,6 +1174,17 @@ pub fn has_stopped(app: &AppHandle, id: u32) -> bool {
 
 pub fn take_stopped(app: &AppHandle, id: u32) -> Option<String> {
     with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.stopped.take()))
+}
+
+/// The address a wake's stop cancelled, left in place, and the tab marked `asking` in the same step:
+/// while Ali is asked, a job's end or a Stop counts the tab as unsettled and closes it (`unsettled`).
+/// `wake_continue` clears both.
+pub fn ask_stopped(app: &AppHandle, id: u32) -> Option<String> {
+    with(app, |i| {
+        let t = i.tabs.iter_mut().find(|t| t.id == id)?;
+        t.asking |= t.stopped.is_some();
+        t.stopped.clone()
+    })
 }
 
 /// Open a new tab in the agent group, in the background: the active tab stays active and nothing is
@@ -1288,8 +1308,10 @@ pub fn wake_agent(app: &AppHandle, id: u32, seen: u64) -> Result<bool, String> {
         // navigation stop, as if from that click: its own address goes once, a redirect to a purchase,
         // send or delete address stops and asks (`agent_tools::wake`).
         if t.opened && !t.from.is_empty() && !popup_control("nowakeguard") {
-            (t.guard, t.nav_pass, t.stopped, t.guard_from) = (Some(Instant::now() + GUARD), Some(t.target.clone()), None, None);
+            (t.guard, t.nav_pass, t.guard_from) = (Some(Instant::now() + GUARD), Some(t.target.clone()), None);
         }
+        // Any stop the wake's tool then asks about is from this wake, never an old one (fix round 1).
+        (t.stopped, t.asking) = (None, false);
         Ok(true)
     })?;
     if go {
@@ -1311,7 +1333,7 @@ pub fn wake_continue(app: &AppHandle, id: u32, url: &str, seen: u64) -> Result<(
     with(app, |i| {
         let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && !t.frozen && !t.lazy && owned_by_caller(t.job, seen) && !crate::agent::stopped(seen)).ok_or(SHARE_STOPPED)?;
         // The cancelled load may have been marked failed by its watch while Ali was asked.
-        (t.guard, t.nav_pass, t.stopped, t.failed) = (Some(Instant::now() + GUARD), Some(url.to_string()), None, false);
+        (t.guard, t.nav_pass, t.stopped, t.asking, t.failed) = (Some(Instant::now() + GUARD), Some(url.to_string()), None, false, false);
         Ok::<(), &str>(())
     })?;
     let watch = Watch::start(app, id); // replaces the cancelled load's watch
@@ -2061,11 +2083,19 @@ const FRAME_ACTIVATION: Duration = Duration::from_secs(1);
 /// Fix round 2: `nonavpark` lets such a popup's load to another site go (it freezes only at commit),
 /// `oldunsettled` closes Claude's tabs still on their first load at the job's end (round 1's rule),
 /// `reuse` lets Claude's click open more than one popup, `nowakeguard` wakes a parked popup with no
-/// navigation stop, `framenav` reads every navigation as the top frame's.
+/// navigation stop, `framenav` reads every navigation as the top frame's. CiC round 3: `closefail`
+/// makes every close at a job's end fail (the unshare fallback runs), `stopsettled` lets a tab still
+/// waiting on its stop question count as settled. CiC round 3 fix round 1: `anystopped` counts any
+/// stop as unsettled (a click's too), `noblank` leaves a frozen tab whose close failed on its page.
 #[cfg(feature = "selftest")]
 fn popup_control(name: &str) -> bool {
     std::env::var("IRON_POPUP_CONTROL").is_ok_and(|v| v == name)
 }
+
+/// Selftest only: the next closes of Claude's unused tabs fail, so the unshare fallback runs (the
+/// `closefail` control, for one selftest line inside a normal run).
+#[cfg(feature = "selftest")]
+pub static CLOSE_FAIL: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "selftest"))]
 fn popup_control(_: &str) -> bool {
     false
@@ -2611,12 +2641,46 @@ fn close_unused(app: &AppHandle, ids: Vec<u32>) {
         let _op = op_lock(&app);
         for id in ids {
             let ok = with(&app, |i| i.tabs.iter().any(|t| t.id == id && t.opened));
-            if ok && close_locked(&app, id).is_err() {
+            #[cfg(feature = "selftest")]
+            let forced = CLOSE_FAIL.load(Ordering::SeqCst) || popup_control("closefail");
+            #[cfg(not(feature = "selftest"))]
+            let forced = false;
+            let failed = ok && (forced || close_locked(&app, id).is_err());
+            if failed {
+                // A frozen tab's page is on a site Claude was never let into: it must not run on as a
+                // normal tab. Its load stops first, while it is still frozen (nothing new commits),
+                // then it is unshared and sent to about:blank (a frozen tab cancels that load too).
+                let frozen = with(&app, |i| i.tabs.iter().any(|t| t.id == id && t.frozen));
+                if frozen {
+                    stop_loading(&app, id);
+                }
                 with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.agent, t.allowed, t.frozen, t.once, t.opened, t.job, t.added) = (false, None, false, false, false, 0, false)));
+                if frozen && !popup_control("noblank") && !blank_tab(&app, id) {
+                    // about:blank could not start: the tab stays frozen (every load cancelled).
+                    with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.agent, t.frozen) = (true, true)));
+                }
                 push(&app);
             }
         }
     });
+}
+
+/// Fix 1 (round 2 review): stop tab `id`'s load and send it to about:blank, or, with no view, keep it
+/// a placeholder on about:blank, so nothing of a page that was never allowed is left live. Op lock
+/// held. False if the blank load could not start (the caller keeps the tab frozen).
+fn blank_tab(app: &AppHandle, id: u32) -> bool {
+    let blank = Url::parse("about:blank").expect("about:blank parses");
+    with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| t.target = blank.to_string()));
+    match webview(app, id) {
+        Ok(w) => {
+            stop_loading(app, id);
+            w.navigate(blank).is_ok()
+        }
+        Err(_) => {
+            with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.lazy, t.url, t.loaded) = (true, "about:blank".into(), false)));
+            true
+        }
+    }
 }
 
 /// A Claude popup (opened by its click, never used by Ali) whose new site was refused or denied
@@ -3503,6 +3567,12 @@ mod tests {
         t.opened = false;
         (t.lazy, t.frozen) = (false, true);
         assert!(!unsettled(&t), "a tab Claude did not open never closes");
+        let mut t = Tab { agent: true, opened: true, commits: 2, url: "https://a.test/".into(), ..Tab::blank(4) };
+        assert!(!unsettled(&t), "committed: stays");
+        t.stopped = Some("https://a.test/checkout".into());
+        assert!(!unsettled(&t), "a click's stop on a committed page: stays (fix round 1)");
+        t.asking = true;
+        assert!(unsettled(&t), "a woken popup's stopped load while Ali is asked: closes");
     }
 
     // CiC round 2: a Claude tab's popup needs Claude's own fresh token from this page, used once,

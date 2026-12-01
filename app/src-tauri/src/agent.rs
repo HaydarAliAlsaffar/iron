@@ -1261,7 +1261,7 @@ mod tests {
         // The good calls.
         assert_eq!(run(&mut s, r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#).unwrap()["result"], json!({}));
         let tools = run(&mut s, r#"{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{}}"#).unwrap()["result"]["tools"].clone();
-        assert_eq!(tools.as_array().map(|t| t.len()), Some(12));
+        assert_eq!(tools.as_array().map(|t| t.len()), Some(14));
         assert_eq!(tools[0]["name"], "list_tabs");
         assert_eq!(tools[1]["name"], "open_url");
         assert_eq!(tools[4]["name"], "screenshot");
@@ -1498,7 +1498,7 @@ mod tests {
         let mut r = std::io::BufReader::new(s.try_clone().unwrap());
         (&s).write_all(format!("{INIT}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}\n").as_bytes()).unwrap();
         assert_eq!(read_reply(&mut r)["id"], 1);
-        assert_eq!(read_reply(&mut r)["result"]["tools"].as_array().map(Vec::len), Some(12));
+        assert_eq!(read_reply(&mut r)["result"]["tools"].as_array().map(Vec::len), Some(14));
         // A second connection while the first is open is closed at once.
         let two = UnixStream::connect(&path).unwrap();
         two.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1568,7 +1568,7 @@ mod tests {
         a.write_all(format!("{INIT}\n").as_bytes()).unwrap();
         assert_eq!(read_reply(&mut r)["result"]["serverInfo"]["name"], "iron");
         a.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n\xff\xfe\n").unwrap();
-        assert_eq!(read_reply(&mut r)["result"]["tools"].as_array().map(|t| t.len()), Some(12));
+        assert_eq!(read_reply(&mut r)["result"]["tools"].as_array().map(|t| t.len()), Some(14));
         assert_eq!(read_reply(&mut r)["error"]["code"], PARSE_ERROR, "bad UTF-8 gets a parse error");
         // Over 1 MB with no newline: the server closes.
         let w = a.try_clone().unwrap();

@@ -480,6 +480,11 @@ pub fn forget(app: &AppHandle, label: &str) {
     crate::rulelog::forget(label);
     crate::claude::tab_closed(label);
     crate::watchdog::forget(label);
+    // Its view is gone (a close, a sleep, a park): a ref to it must not reach the next view, whose
+    // page numbers start again at 1. Selftest control `refkeep`: kept.
+    if let Some(id) = label.strip_prefix("tab-").and_then(|s| s.parse().ok()).filter(|_| !crate::agent_tools::read_control("refkeep")) {
+        crate::agent_tools::forget_refs(id);
+    }
     if let Some(s) = shield(app) {
         lock(&s.tops).remove(label);
     }
