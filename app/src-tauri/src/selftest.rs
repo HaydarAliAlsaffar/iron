@@ -351,6 +351,13 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         // Import from Brave: the page shows the cookies its script can see in its title.
         ("GET", "/cookies") => (200, "<!doctype html><title>wait</title><script>document.title = 'C:' + document.cookie</script>".into()),
         ("GET", "/shield") => (200, shield_page(fx, query)),
+        // YOUTUBE group: inline scripts that uBO's rpnt and rmnt rules rewrite and empty (csp=1 adds Trusted Types).
+        ("GET", "/rpnt") => {
+            if param(query, "csp").as_deref() == Some("1") {
+                extra = "Content-Security-Policy: require-trusted-types-for 'script'\r\n".into();
+            }
+            (200, RPNT_PAGE.replace("__N__", &param(query, "n").unwrap_or_default()))
+        }
         ("GET", "/bridge") => {
             if param(query, "csp").as_deref() == Some("sandbox") {
                 extra = "Content-Security-Policy: sandbox allow-scripts\r\n".into();
@@ -10311,6 +10318,16 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_AGENT_READ").is_some() {
             run.agent_read();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the YouTube shield tests (IRON_ONLY_YOUTUBE=1; needs the network for
+        // its live lines, IRON_YT_CONTROL=nodetext is the negative control).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_YOUTUBE").is_some() {
+            run.youtube_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -21560,5 +21577,264 @@ impl Run {
         } else {
             Err(format!("first refused {}, store before {had:?}, deleted {r:?}, store after {gone:?}, trashed {trashed}, listed {listed}", first.is_err()))
         }
+    }
+}
+
+// ---- YouTube (IRON_ONLY_YOUTUBE): uBO's YouTube rules, the anti-detection script and the ad payload ----
+
+// Two inline scripts that uBO-style rules rewrite (rpnt) and empty (rmnt) before they run, then a report.
+const RPNT_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>rpnt</title>
+<script>window.__ran = "original"; (function serverContract() { window.__sc = 1; })();</script>
+<script>window.__rm = "ran"; var probe = 'window,"fetch"';</script>
+<div class="iron-yt-spared">spared</div>
+<script>addEventListener("load", function () { navigator.sendBeacon("/report", JSON.stringify({ n: "__N__", ran: window.__ran, rm: window.__rm || "none", tt: typeof trustedTypes, spared: getComputedStyle(document.querySelector(".iron-yt-spared")).display })); });</script>"#;
+
+// The fixture rules, in a list saved under a uAssets address (never fetched), so it is trusted like
+// quick-fixes. Shaped like quick-fixes lines 25 and 77 (01/12/26).
+const RPNT_LIST: &str = r#"127.0.0.1##+js(rpnt, script, /(\(function serverContract\(\))/, window.__ran="rewritten";$1, sedCount, 1, condition, serverContract)
+127.0.0.1##+js(rmnt, script, 'window,"fetch"')
+##.iron-yt-spared
+127.0.0.1#@#.iron-yt-spared
+"#;
+
+// What the watch page shows, read in the page world (it writes the answer on <html> for the private world to read).
+const YT_PROBE_JS: &str = r#"(function () {
+  var r = {}, keys = ["adPlacements", "playerAds", "adSlots"];
+  var has = function (o) { return o ? keys.filter(function (k) { return o[k] !== undefined; }) : null; };
+  var p = window.ytInitialPlayerResponse;
+  r.player = !!p; r.ads = has(p); r.status = p && p.playabilityStatus ? p.playabilityStatus.status : null;
+  var mp = document.getElementById("movie_player"), pr = null;
+  try { pr = mp && mp.getPlayerResponse && mp.getPlayerResponse(); } catch (e) {}
+  r.mp = !!pr; r.mpAds = has(pr);
+  r.enforce = !!document.querySelector("ytd-enforcement-message-view-model");
+  var scripts = Array.prototype.slice.call(document.scripts);
+  r.marker = scripts.some(function (s) { return s.text.indexOf("onAbnormalityDetected") >= 0 && s.text.indexOf("YOUTUBE_PREMIUM_LOGO") >= 0; });
+  r.fetchScripts = scripts.filter(function (s) { return s.text.indexOf('window,"fetch"') >= 0; }).length;
+  var va = document.querySelector(".video-ads"); r.videoAds = va ? getComputedStyle(va).display : "absent";
+  var v = document.querySelector("video"); r.paused = v ? v.paused : null;
+  r.loggedIn = window.ytcfg && ytcfg.data_ ? ytcfg.data_.LOGGED_IN : null;
+  window.__ironHook = "untouched";
+  Promise.resolve().then(function onAbnormalityDetected() { window.__ironHook = "ran"; });
+  setTimeout(function () { r.hook = window.__ironHook; document.documentElement.dataset.ironYt = JSON.stringify(r); }, 50);
+})();"#;
+
+#[cfg(target_os = "macos")]
+impl Run {
+    // A real page in this run must never be heard (Ali works on this Mac): the window is hidden
+    // (main.rs) and, right after the tab is made, before the page can run any script, its view is
+    // muted and all its media is suspended. (wry turns autoplay on for every view, whatever the
+    // configuration says, so a configuration setting cannot do this.) The watch line checks that
+    // WebKit reports nothing playing.
+    fn yt_silence(&self, id: u32) -> Result<(), String> {
+        let wv = self.app.get_webview(&format!("tab-{id}")).ok_or("no tab view")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        wv.with_webview(move |pw| {
+            let wk = pw.inner().cast::<objc2_web_kit::WKWebView>();
+            // SAFETY: main thread; `wk` is the tab's live WKWebView for this call. `_setPageMuted:` takes
+            // an NSUInteger mask (1 = audio muted); the WebPageProxy keeps it across loads and processes.
+            let muted = unsafe {
+                let can: bool = objc2::msg_send![wk, respondsToSelector: objc2::sel!(_setPageMuted:)];
+                if can {
+                    let _: () = objc2::msg_send![wk, _setPageMuted: 1usize];
+                }
+                (*wk).setAllMediaPlaybackSuspended_completionHandler(true, None);
+                can
+            };
+            let _ = tx.send(muted);
+        })
+        .map_err(|e| e.to_string())?;
+        let muted = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "the view did not answer".to_string())?;
+        if !muted {
+            println!("INFO youtube: this WebKit has no page mute; media is only suspended");
+        }
+        Ok(())
+    }
+
+    fn youtube_group(&mut self) {
+        let control = std::env::var("IRON_YT_CONTROL").unwrap_or_default();
+        if !control.is_empty() {
+            println!("INFO negative control IRON_YT_CONTROL={control}: the node-text lines must FAIL");
+        }
+        let (r, spared) = match self.yt_fixture() {
+            Ok(both) => both,
+            Err(e) => (Err(e.clone()), Err(e)),
+        };
+        self.report("youtube: rpnt and rmnt rules rewrite and empty inline scripts before they run, also under Trusted Types (fixture, offline)", r);
+        self.report("shield: a site exception (site#@#sel) spares that site from a generic hide, other sites still hide (fixture, offline)", spared);
+        // The live lines need the network. Offline they are skipped, not failed.
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
+        if let Err(e) = agent.get("https://www.youtube.com/robots.txt").call() {
+            println!("SKIP youtube: live watch page (offline: {e})");
+            return;
+        }
+        let r = self.yt_real_lists();
+        let ok = r.is_ok();
+        self.report("youtube: the real lists download from their real addresses and attach", r);
+        if !ok {
+            return;
+        }
+        // Real pages get a fresh WebKit store of their own. Never the default store: a selftest bundle has
+        // daily Iron's bundle id, so the default store holds Ali's own sign-ins (YouTube included).
+        let mut store = [0u8; 16];
+        if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut store)).is_err() || store == [0; 16] {
+            return self.report("youtube: a fresh store for the real pages", Err("no random id".into()));
+        }
+        *crate::profiles::test::STORE.lock().unwrap() = Some(Some(store));
+        self.yt_live();
+        *crate::profiles::test::STORE.lock().unwrap() = None;
+        sleep(Duration::from_secs(1)); // the closed views let go of the store
+        match crate::mac::stores::remove_profile_store(&self.app, store) {
+            Ok(()) => println!("INFO youtube: the fresh store was removed from disk"),
+            Err(e) => println!("INFO youtube: the fresh store could not be removed: {e}"),
+        }
+    }
+
+    // The watch page and the cost loads, in the fresh store `youtube_group` set.
+    fn yt_live(&mut self) {
+        // "1 Minute Silent Timer" (66 s, no sound, carried an ad payload on 01/12/26). Never a music video.
+        let id = match tabs::open(&self.app, Url::parse("https://www.youtube.com/watch?v=2FL19ITMDl4").unwrap()) {
+            Ok(id) => id,
+            Err(e) => return self.report("youtube: watch page", Err(e)),
+        };
+        if let Err(e) = self.yt_silence(id) {
+            let _ = tabs::close(&self.app, id);
+            return self.report("youtube: watch page (muted)", Err(format!("could not mute the tab, closed it: {e}")));
+        }
+        let page = self.yt_look(id);
+        let r = page.clone().and_then(|v| {
+            let (marker, hook, enforce) = (v["marker"] == true, v["hook"] == "untouched", v["enforce"] == true);
+            let silent = v["playing"] == false && v["paused"] != false;
+            if marker && hook && !enforce && silent {
+                Ok(format!("uBO's anti-detection script is in the page (the abnormality hook holds, rmnt left {} fetch script(s)), no enforcement dialog, nothing playing; playability {}, signed in {}", v["fetchScripts"], v["status"], v["loggedIn"]))
+            } else {
+                Err(format!("anti-detection script in page {marker}, abnormality handler blocked {hook}, enforcement dialog {enforce}, silent {silent}; {v}"))
+            }
+        });
+        self.report("youtube: watch page has uBO's anti-detection script and no enforcement dialog", r);
+        let stripped = |v: &Value| v["ads"].as_array().is_some_and(|a| a.is_empty()) && v["mpAds"].as_array().is_none_or(|a| a.is_empty());
+        if let Ok(v) = &page {
+            println!("INFO youtube: .video-ads display on the watch page: {} (EasyList spares it on YouTube; absent in a hidden run is normal)", v["videoAds"]);
+        }
+        match &page {
+            Ok(v) if v["player"] != true => println!("SKIP youtube: no ad payload (the page gave no player response: {v})"),
+            Ok(v) => {
+                // The control first: with the shield Off the same page must carry the ad payload, else the line proves nothing.
+                let off = shield::set_site_mode(&self.app, "youtube.com", "off").and_then(|()| {
+                    sleep(Duration::from_secs(2)); // the reload runs in the background
+                    self.yt_look(id)
+                });
+                let _ = shield::set_site_mode(&self.app, "youtube.com", "full");
+                match off {
+                    Ok(o) if !stripped(&o) => {
+                        let r = if stripped(v) { Ok(format!("Full: no adPlacements, playerAds or adSlots (player's own response too: {}); Off: {}", v["mp"], o["ads"])) } else { Err(format!("ad payload left: {v}")) };
+                        self.report("youtube: no ad payload in the watch page (Shield Off control carries it)", r);
+                    }
+                    Ok(o) => println!("SKIP youtube: no ad payload (YouTube sent none with the shield Off either: {o})"),
+                    Err(e) => println!("SKIP youtube: no ad payload (the Off control page did not answer: {e})"),
+                }
+            }
+            Err(e) => println!("SKIP youtube: no ad payload (no page answer: {e})"),
+        }
+        let _ = tabs::close(&self.app, id);
+        self.yt_cost();
+    }
+
+    // (the rpnt and rmnt line, the site exception line). Err: the fixture itself could not run.
+    #[allow(clippy::type_complexity)]
+    fn yt_fixture(&mut self) -> Result<(Result<String, String>, Result<String, String>), String> {
+        let dir = self.app.state::<crate::db::DataDir>().0.join("filters");
+        let w = |name: &str, text: &str| std::fs::write(dir.join(name), text).map_err(|e| e.to_string());
+        w("sources.json", r#"[{"name":"ubo-fixture","url":"https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt"}]"#)?;
+        w("lists/ubo-fixture.txt", RPNT_LIST)?;
+        shield::refresh(&self.app)?;
+        let mut seen = vec![];
+        // localhost has no rules but the generic hide: its page is the "still hidden elsewhere" side.
+        for (n, host, csp) in [("ytrp", "127.0.0.1", ""), ("ytrptt", "127.0.0.1", "&csp=1"), ("ytsl", "localhost", "")] {
+            let id = tabs::open(&self.app, Url::parse(&self.fx.url(host, &format!("/rpnt?n={n}{csp}"))).unwrap())?;
+            let got = wait(|| self.fx.report(n).is_some());
+            let _ = tabs::close(&self.app, id);
+            if !got {
+                return Err(format!("no report from {n}"));
+            }
+            seen.push((n, self.fx.report(n).unwrap()));
+        }
+        let spared = if seen[0].1["spared"] != "none" && seen[2].1["spared"] == "none" {
+            Ok(format!("##.iron-yt-spared with 127.0.0.1#@#: shown on 127.0.0.1 ({}), hidden on localhost", seen[0].1["spared"]))
+        } else {
+            Err(format!("127.0.0.1 display {} (want shown), localhost display {} (want none)", seen[0].1["spared"], seen[2].1["spared"]))
+        };
+        let bad: Vec<String> = seen[..2].iter().filter(|(_, v)| v["ran"] != "rewritten" || v["rm"] != "none").map(|(n, v)| format!("{n}: {v}")).collect();
+        let rewritten = if bad.is_empty() {
+            Ok(format!("the serverContract script ran rewritten and the fetch script ran empty, with and without the CSP (trustedTypes is {} here)", seen[1].1["tt"]))
+        } else {
+            Err(bad.join("; "))
+        };
+        Ok((rewritten, spared))
+    }
+
+    // The default sources (uBO lists from uAssets, EasyList, EasyPrivacy, Peter Lowe), downloaded now.
+    fn yt_real_lists(&self) -> Result<String, String> {
+        let dir = self.app.state::<crate::db::DataDir>().0.join("filters");
+        let _ = std::fs::remove_file(dir.join("lists/ubo-fixture.txt"));
+        std::fs::write(dir.join("sources.json"), include_str!("../../filters-default/sources.json")).map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let got = filters::update_all(&dir, crate::db::now_ms().max(0) as u64)?;
+        let failed: Vec<String> = got.iter().filter_map(|s| s.result.as_ref().err().map(|e| format!("{}: {e}", s.name))).collect();
+        let fetched = t.elapsed().as_millis();
+        if !failed.is_empty() {
+            return Err(format!("downloads failed: {failed:?}"));
+        }
+        let t = Instant::now();
+        shield::refresh(&self.app)?;
+        Ok(format!("{} lists fetched in {fetched} ms; convert, WebKit compile and scriptlet engine in {} ms", got.len(), t.elapsed().as_millis()))
+    }
+
+    // Wait for tab `id` to load and the player to settle, then read the page.
+    fn yt_look(&self, id: u32) -> Result<Value, String> {
+        let label = format!("tab-{id}");
+        let loaded = || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded);
+        if wait_for(Duration::from_secs(40), loaded).is_none() {
+            return Err("the watch page did not finish loading in 40 s".into());
+        }
+        sleep(Duration::from_secs(8));
+        let _ = self.private_eval(&label, "delete document.documentElement.dataset.ironYt; ''");
+        self.app.get_webview(&label).ok_or("no tab view")?.eval(YT_PROBE_JS).map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        wait_for(Duration::from_secs(10), || {
+            answer = self.private_eval(&label, "document.documentElement.dataset.ironYt || ''").unwrap_or_default();
+            !answer.is_empty()
+        });
+        let mut v: Value = serde_json::from_str(&answer).map_err(|_| format!("no answer from the page ({answer:?})"))?;
+        // WebKit's own answer: is any media playing in this tab?
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wv = self.app.get_webview(&label).ok_or("no tab view")?;
+        wv.with_webview(move |pw| crate::mac::busy(pw.inner(), move |b| { let _ = tx.send(b); })).map_err(|e| e.to_string())?;
+        v["playing"] = rx.recv_timeout(Duration::from_secs(5)).map_or(Value::Null, Value::Bool);
+        Ok(v)
+    }
+
+    // Load cost on a page with no YouTube rules: navigation timing and how many scripts the tab got.
+    // Three loads, each in a new tab; the network makes single loads noisy.
+    fn yt_cost(&self) {
+        let url = "https://en.wikipedia.org/wiki/Web_browser";
+        let mut seen = vec![];
+        for _ in 0..3 {
+            let Ok(id) = tabs::open(&self.app, Url::parse(url).unwrap()) else { return println!("INFO cost: could not open {url}") };
+            let label = format!("tab-{id}");
+            wait_for(Duration::from_secs(30), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded));
+            sleep(Duration::from_secs(1));
+            let js = "(function(){var n=performance.getEntriesByType('navigation')[0];document.documentElement.dataset.ironCost=n?Math.round(n.domContentLoadedEventEnd)+'/'+Math.round(n.loadEventEnd):'none'})()";
+            let _ = self.app.get_webview(&label).map(|w| w.eval(js));
+            let mut t = String::new();
+            wait_for(Duration::from_secs(5), || {
+                t = self.private_eval(&label, "document.documentElement.dataset.ironCost || ''").unwrap_or_default();
+                !t.is_empty()
+            });
+            let l = label.clone();
+            let scripts = self.on_main(move || crate::mac::blocker::script_count(&l)).unwrap_or(0);
+            seen.push(format!("{t} ms ({scripts} user scripts)"));
+            let _ = tabs::close(&self.app, id);
+        }
+        println!("INFO cost: {url} DOMContentLoaded/load per load: {}", seen.join(", "));
     }
 }

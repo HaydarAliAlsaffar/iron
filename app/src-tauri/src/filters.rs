@@ -2,7 +2,7 @@ use adblock::content_blocking::{CbRuleEquivalent, CbType};
 use adblock::lists::{parse_filter, ParseOptions, ParsedLine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -254,7 +254,27 @@ fn site_modes(dir: &Path) -> Result<(BTreeMap<String, String>, Vec<String>), Str
     Ok((modes, dropped))
 }
 
-fn convert(text: &str, normal: &mut Vec<Value>, exceptions: &mut Vec<Value>) -> Result<usize, String> {
+/// From `a.com,b.com#@#sel` lines in all the lists: for each selector, the sites where a generic
+/// `##sel` must not hide (uBO drops the hide there). `convert` puts them in the hide rule's
+/// `unless-domain`, since the exception line itself is skipped (see `is_cosmetic_exception`).
+// shortcut: `~site`, `site.*` and site-less `#@#sel` exceptions, and `site##sel` hides, stay as
+// before (WebKit has no way to say most of them). Add them if a real site breaks.
+fn hide_exceptions<'a>(texts: impl IntoIterator<Item = &'a str>) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in texts.into_iter().flat_map(str::lines).filter(|l| rule_line(l)) {
+        let Some((sites, sel)) = line.trim().split_once("#@#") else { continue };
+        if sites.is_empty() || sel.is_empty() || sel.starts_with("+js(") { continue; }
+        let names = map.entry(sel.to_owned()).or_default();
+        for site in sites.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| valid_host(s)) {
+            let name = format!("*{site}");
+            if !names.contains(&name) { names.push(name); }
+        }
+    }
+    map.retain(|_, names| !names.is_empty());
+    map
+}
+
+fn convert(text: &str, unhide: &HashMap<String, Vec<String>>, normal: &mut Vec<Value>, exceptions: &mut Vec<Value>) -> Result<usize, String> {
     let mut count = 0;
     for line in text.lines().filter(|line| rule_line(line)) {
         // Cosmetic exceptions (`site#@#sel`) come out of adblock-rust as a hide-everywhere-else
@@ -266,8 +286,12 @@ fn convert(text: &str, normal: &mut Vec<Value>, exceptions: &mut Vec<Value>) -> 
         // Host-only rules (`||ads.com^`) stay as they are: the fix on them made WebKit compile 13x slower.
         let pattern = line.split('$').next().unwrap_or("").trim_end_matches('|');
         let trailing_sep = pattern.ends_with('^') && pattern.trim_start_matches(['|', '@']).contains('/');
+        let spared = line.trim().strip_prefix("##").and_then(|sel| unhide.get(sel));
         for mut rule in rules {
             fix_separators(&mut rule.trigger.url_filter, trailing_sep);
+            if let (Some(sites), None) = (spared, &rule.trigger.if_domain) {
+                rule.trigger.unless_domain.get_or_insert_with(Vec::new).extend(sites.iter().cloned());
+            }
             let is_exception = rule.action.typ == CbType::IgnorePreviousRules;
             let value = serde_json::to_value(rule).map_err(|e| e.to_string())?;
             if is_exception { exceptions.push(value); } else { normal.push(value); }
@@ -305,10 +329,17 @@ pub fn build_to(dir: &Path, out: &Path) -> Result<EngineInputs, String> {
     inputs.dropped_sites = dropped;
     inputs.modes = modes.clone();
     let (mut normal, mut exceptions) = (Vec::new(), Vec::new());
-    for list in &inputs.lists {
-        if convert(list, &mut normal, &mut exceptions)? == 0 { return Err("list has no convertible rules".into()); }
+    #[allow(unused_mut)]
+    let mut unhide = hide_exceptions(inputs.lists.iter().chain([&inputs.custom]).map(String::as_str));
+    // Selftest "before" build (IRON_YT_CONTROL=old): hides as they were before 01/12/26.
+    #[cfg(feature = "selftest")]
+    if std::env::var("IRON_YT_CONTROL").is_ok_and(|v| v == "old") {
+        unhide.clear();
     }
-    convert(&inputs.custom, &mut normal, &mut exceptions)?;
+    for list in &inputs.lists {
+        if convert(list, &unhide, &mut normal, &mut exceptions)? == 0 { return Err("list has no convertible rules".into()); }
+    }
+    convert(&inputs.custom, &unhide, &mut normal, &mut exceptions)?;
     normal.extend(exceptions);
     let mut light: Vec<Value> = normal.iter().filter(|r| r["action"]["type"] != "css-display-none").cloned().collect();
     // Full cannot ignore only cosmetic rules for one site. The caller attaches Light there.
@@ -395,7 +426,7 @@ pub fn publish(staged: &Path, compiled: &Path) -> Result<(), String> {
 }
 
 /// Bump when `convert` changes its output: start-up then rebuilds from the saved lists.
-pub const CONVERT_VERSION: &str = "3";
+pub const CONVERT_VERSION: &str = "4";
 
 /// True when the compiled lists were made by an older `convert`.
 pub fn compiled_is_stale(compiled: &Path) -> bool {

@@ -11,11 +11,16 @@ const { builtinScriptlets } = await import(pathToFileURL(join(dir, 'resources', 
 const mimeFor = (name) =>
   name.endsWith('.js') ? 'application/javascript' : name.endsWith('.fn') ? 'fn/javascript' : null;
 
+// uBO runs ISOLATED-world scriptlets in a content script. Iron runs every scriptlet in the page
+// world at document start, so most stay out. These two only rewrite or empty inline <script> text
+// with the DOM, which works the same from the page world, and YouTube's current uBO rules need them
+// (docs/DECISIONS.md, 01/12/26).
+const PAGE_WORLD_OK = new Set(['remove-node-text.js', 'trusted-replace-node-text.js']);
+
 const out = [];
 for (const s of builtinScriptlets) {
   const mime = mimeFor(s.name);
-  // ISOLATED-world scriptlets need a content script, which we do not have here.
-  if (!mime || s.world === 'ISOLATED' || typeof s.fn !== 'function') continue;
+  if (!mime || (s.world === 'ISOLATED' && !PAGE_WORLD_OK.has(s.name)) || typeof s.fn !== 'function') continue;
   out.push({
     name: s.name,
     aliases: s.aliases ?? [],

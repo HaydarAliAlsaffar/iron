@@ -367,7 +367,7 @@ fn build_returns_the_modes_it_used_and_publish_copies_staged_files() {
 #[test]
 fn cosmetic_exceptions_never_hide_everywhere() {
     let (mut normal, mut exceptions) = (Vec::new(), Vec::new());
-    convert("redtube.com#@#svg\nexample.com#@#.ad\nexample.com##.box\n", &mut normal, &mut exceptions).unwrap();
+    convert("redtube.com#@#svg\nexample.com#@#.ad\nexample.com##.box\n", &Default::default(), &mut normal, &mut exceptions).unwrap();
     let hides: Vec<_> = normal.iter().filter(|r| r["action"]["type"] == "css-display-none").collect();
     assert_eq!(hides.len(), 1, "{normal:?}");
     assert_eq!(hides[0]["action"]["selector"], ".box");
@@ -378,9 +378,28 @@ fn cosmetic_exceptions_never_hide_everywhere() {
 }
 
 #[test]
+fn site_exceptions_spare_their_sites_from_a_generic_hide() {
+    // EasyList hides `.video-ads` everywhere but not on YouTube; uBO unbreak may add sites from another list.
+    // A commented-out exception (`!` line) spares nothing.
+    let lists = ["##.video-ads\n##.box\n~skip.com##.other\nads.google.com,YouTube.com#@#.video-ads\nbad.*,~neg.com#@#.box\n!c.com,d.com#@#.video-ads\n! e.com#@#.box\n", "m.example.org#@#.video-ads\nexample.com#@#+js(set, a, b)\n"];
+    let unhide = hide_exceptions(lists);
+    let (mut n, mut e) = (Vec::new(), Vec::new());
+    for l in lists {
+        convert(l, &unhide, &mut n, &mut e).unwrap();
+    }
+    let hide = |sel: &str| n.iter().find(|r| r["action"]["selector"] == sel).unwrap_or_else(|| panic!("{sel}: {n:?}")).clone();
+    assert_eq!(hide(".video-ads")["trigger"]["unless-domain"], serde_json::json!(["*ads.google.com", "*youtube.com", "*m.example.org"]));
+    // Sites WebKit cannot name are left out; with none left the hide is as before.
+    assert!(hide(".box")["trigger"].get("unless-domain").is_none(), "{:?}", hide(".box"));
+    assert!(!unhide.contains_key("+js(set, a, b)"));
+    // A `~site##sel` hide is adblock-rust's own (it writes the site without `*`), untouched.
+    assert_eq!(hide(".other")["trigger"]["unless-domain"], serde_json::json!(["skip.com"]));
+}
+
+#[test]
 fn separators_do_not_over_match() {
     let (mut n, mut e) = (Vec::new(), Vec::new());
-    convert("||google.com/log^$domain=~accounts.google.com\n||ads.example.com^\n||x.com/a^b\n||z.com/p^|\n@@||y.com/ok^\n", &mut n, &mut e).unwrap();
+    convert("||google.com/log^$domain=~accounts.google.com\n||ads.example.com^\n||x.com/a^b\n||z.com/p^|\n@@||y.com/ok^\n", &Default::default(), &mut n, &mut e).unwrap();
     let f: Vec<String> = n.iter().chain(e.iter()).map(|r| r["trigger"]["url-filter"].as_str().unwrap().to_string()).collect();
     let sep = "([^-A-Za-z0-9_.%].*)?$";
     assert_eq!(f[0], format!(r"^[^:]+:(//)?([^/]+\.)?google\.com/log{sep}"));

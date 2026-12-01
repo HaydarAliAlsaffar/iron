@@ -18,7 +18,13 @@ pub fn build_engine(trusted: &[bool], lists: &[String], custom: &str) -> Result<
     }
     set.add_filter_list(custom.to_string(), ParseOptions::default());
     let mut engine = Engine::new_with_filter_set(set);
-    let resources: Vec<Resource> = serde_json::from_str(RESOURCES).map_err(|e| format!("bad scriptlet resources: {e}"))?;
+    #[allow(unused_mut)]
+    let mut resources: Vec<Resource> = serde_json::from_str(RESOURCES).map_err(|e| format!("bad scriptlet resources: {e}"))?;
+    // Selftest negative control (IRON_YT_CONTROL=nodetext, or old): the resources as they were before 01/12/26.
+    #[cfg(feature = "selftest")]
+    if std::env::var("IRON_YT_CONTROL").is_ok_and(|v| v == "nodetext" || v == "old") {
+        resources.retain(|r| !matches!(r.name.as_str(), "remove-node-text.js" | "trusted-replace-node-text.js"));
+    }
     engine.use_resources(resources);
     Ok(engine)
 }
@@ -87,6 +93,22 @@ mod tests {
         assert!(frame_js(&e, "https://other.org/").is_none());
         assert!(js.contains("var scriptletGlobals = {};"));
         assert!(frame_js(&e, "http://localhost:8080/").is_none());
+    }
+
+    #[test]
+    fn node_text_scriptlets_reach_the_page() {
+        // The shape of uBO's YouTube rules (quick-fixes, 01/12/26): escaped commas and quotes in a
+        // replacement, named options, and a quoted argument with a comma inside.
+        let list = "example.com##+js(rpnt, script, /(\\(function serverContract\\(\\))/, (()=>{var a=[\"x\"\\,\"y\"]})();$1, sedCount, 1, condition, serverContract)\nexample.com##+js(rmnt, script, 'window,\"fetch\"')\n";
+        let js = frame_js(&engine(list), "https://example.com/").unwrap().js;
+        assert!(js.contains("function replaceNodeTextFn("), "{js}");
+        assert!(js.contains(r#"(()=>{var a=[\"x\",\"y\"]})();$1"#), "{js}");
+        assert!(js.contains(r#"window,\"fetch\""#), "{js}");
+        assert!(js.contains("\nreplaceNodeText(\"script\"") && js.contains("\nremoveNodeText(\"script\""), "{js}");
+        // rpnt needs trust; rmnt does not.
+        let plain = build_engine(&[false], &[list.into()], "").unwrap();
+        let js = frame_js(&plain, "https://example.com/").unwrap().js;
+        assert!(!js.contains("\nreplaceNodeText(") && js.contains("\nremoveNodeText("), "{js}");
     }
 
     #[test]
