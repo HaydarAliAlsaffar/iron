@@ -61,7 +61,8 @@ libc = "=0.2.191"
 # child webview built on the offered configuration. Re-apply it on any Tauri update.
 tauri-runtime-wry = { path = "vendor/tauri-runtime-wry" }
 # One small patch (vendor/wry.patch): the new-window handler can read which frame asked (main
-# frame or its origin), so a cross-site frame cannot spend the page's click. Same version.
+# frame or its origin), so a cross-site frame cannot spend the page's click; the navigation handler
+# can read whether a form is sent again and whether the navigation is the top frame's. Same version.
 wry = { path = "vendor/wry" }
 
 [features]

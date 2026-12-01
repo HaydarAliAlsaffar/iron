@@ -129,6 +129,17 @@ pub fn navigation_resubmits() -> bool {
   NAV_RESUBMIT.with(|c| c.get())
 }
 
+// Iron patch: the navigation being decided is for the top frame (main thread), see below.
+thread_local! {
+  pub(crate) static NAV_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Iron patch: inside the navigation handler (macOS, main thread), is this navigation for the top
+/// frame (a new window's, with no target frame, counts as the top)? True anywhere else.
+pub fn navigation_main_frame() -> bool {
+  NAV_MAIN.with(|c| c.get())
+}
+
 static WEBVIEW_STATE: LazyLock<RwLock<HashMap<String, WebViewState>>> =
   LazyLock::new(Default::default);
 

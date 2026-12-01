@@ -401,7 +401,7 @@ pub fn list() -> Value {
     json!([
         {
             "name": "list_tabs",
-            "description": "List the tabs shared with Claude. The user's other tabs are never listed.",
+            "description": "List the tabs shared with Claude. The user's other tabs are never listed. A sleeping tab (`sleeping: true`) wakes when a tool first uses it. A click that opens a new tab adds it here; the click's result names it in `new_tab`.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         },
         {
@@ -650,6 +650,9 @@ fn tab_json(t: &GroupTab) -> Value {
     let mut v = json!({"tab": t.id, "title": clean(&t.title, MAX_TITLE), "url": safe_url(&t.url), "active": t.active, "loading": t.loading, "frozen": t.frozen});
     if t.hidden {
         v["hidden"] = json!(true);
+    }
+    if t.sleeping {
+        v["sleeping"] = json!(true);
     }
     if crate::hidden::host_of(t.store).is_some() {
         v["signed_in"] = json!(true);
@@ -1181,6 +1184,7 @@ struct Ready {
 /// The tab Claude named, checked again for each call: in the group, not frozen, committed, and its
 /// site not refused or missing a grant. A read never asks (`Ask` is an http or `ask` site).
 fn ready(app: &AppHandle, tab: u32, seen: u64) -> Result<Ready, &'static str> {
+    wake(app, tab, seen)?;
     let t = pick(&group(app, seen), tab).map_err(|e| gone_or(app, tab, seen, e))?.clone();
     let url = Url::parse(&t.url).ok().filter(|u| nav::is_web_url(u)).filter(|_| !t.failed).ok_or(NO_LOAD)?;
     let bound = bound_of(&t).ok_or(NO_LOAD)?;
@@ -1197,6 +1201,87 @@ fn ready(app: &AppHandle, tab: u32, seen: u64) -> Result<Ready, &'static str> {
         Verdict::Refuse => Err(SITE_REFUSED),
         Verdict::NewSite => Err(NOT_ALLOWED),
         Verdict::Act | Verdict::Ask => Ok(Ready { host: host_of(url.as_str()), t, bound, verdict }),
+    }
+}
+
+/// How long a tool waits for a sleeping tab to wake (the wake itself gives up after 20 s).
+const WAKE_WAIT: Duration = Duration::from_secs(25);
+pub const NO_WAKE: &str = "That tab was asleep and did not wake. Try again.";
+
+/// A sleeping or restored tab of the caller's group wakes before a tool uses it (CiC round 2): Iron
+/// builds its view in the background (tabs.rs `wake_agent`) and waits for its page, hearing Stop
+/// within 50 ms. Then `ready` runs its usual checks on the woken page. Nothing to do for a tab that
+/// is awake, or one the caller cannot see (`ready` answers that).
+fn wake(app: &AppHandle, tab: u32, seen: u64) -> Result<(), &'static str> {
+    let find = || group(app, seen).into_iter().find(|t| t.id == tab);
+    let Some(t) = find().filter(|t| t.sleeping && !act_control("nowake")) else { return Ok(()) };
+    // Its site is still being decided (a new tab asking): nothing to wake yet.
+    if t.frozen {
+        return Err(FROZEN);
+    }
+    if tabs::wake_agent(app, tab, seen).is_err() {
+        return Err(if agent::stopped(seen) { confirm::STOPPED } else { NO_WAKE });
+    }
+    let mut end = Instant::now() + WAKE_WAIT;
+    // A commit the switch lets in is frozen for a moment (see `settle`): count a freeze seen twice.
+    let mut frozen_once = false;
+    loop {
+        if agent::stopped(seen) {
+            return Err(confirm::STOPPED);
+        }
+        // A parked popup's wake met its navigation stop (tabs.rs `wake_agent`): ask, as for a click.
+        if let Some(u) = tabs::take_stopped(app, tab) {
+            wake_stop(app, tab, seen, &u)?;
+            end = Instant::now() + WAKE_WAIT;
+            continue;
+        }
+        let t = find().ok_or_else(|| gone_or(app, tab, seen, NOT_SHARED))?;
+        if t.frozen && frozen_once {
+            return Err(FROZEN);
+        }
+        frozen_once = t.frozen;
+        if t.frozen {
+            std::thread::sleep(POLL);
+            continue;
+        }
+        if t.failed {
+            return Err(NO_LOAD);
+        }
+        if !t.sleeping && !t.loading && t.nav > 0 {
+            return Ok(());
+        }
+        // A wake that failed puts the tab back to sleep (its view closed).
+        if tabs::is_lazy(app, tab) || Instant::now() >= end {
+            return Err(NO_WAKE);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Fix round 2: a woken popup's load went to a purchase, send or delete address inside its 2 s stop.
+/// Ali is asked Continue or Leave it. Leave it (or no answer) closes the tab, which never loaded;
+/// Continue sends it there once, and the wake goes on waiting for that page.
+fn wake_stop(app: &AppHandle, tab: u32, seen: u64, url: &str) -> Result<(), &'static str> {
+    let shown = safe_url(url);
+    note("stopped a step", &shown, "A new tab tried to go to a purchase, send or delete address as it woke.");
+    let target = Url::parse(url).map_err(|_| STEP_LEFT)?;
+    let origin = grants::origin_key(&target).ok_or(STEP_LEFT)?;
+    let nav = group(app, seen).into_iter().find(|t| t.id == tab).map(|t| u64::from(t.nav)).ok_or(NOT_SHARED)?;
+    let bind = Binding { tab, origin, nav, element: String::new(), action: Action::Open, fingerprint: String::new(), gen: 0 };
+    let req = Request { bind: bind.clone(), kind: Kind::Stop, url: target, reason: STOP_WHY.into(), label: String::new(), risky: false };
+    match confirm::ask(app, req, seen).and_then(|pass| pass.spend(app, &bind)) {
+        Ok(()) => {
+            tabs::wake_continue(app, tab, url, seen).map_err(|_| if agent::stopped(seen) { confirm::STOPPED } else { NO_WAKE })?;
+            note("continued a step", &shown, "The user pressed Continue.");
+            Ok(())
+        }
+        Err(why) => {
+            note("step left", &shown, why);
+            if why != confirm::STOPPED {
+                tabs::close_denied(app, tab);
+            }
+            Err(if why == confirm::DENIED { STEP_LEFT } else { why })
+        }
     }
 }
 
@@ -2208,6 +2293,17 @@ fn arms(doing: &Doing) -> bool {
     }
 }
 
+/// May this action open one new tab (target=_blank, window.open) like CiC? Only the native events a
+/// person uses for that: a left click, Enter or Space (CiC round 2).
+fn opens_tabs(doing: &Doing) -> bool {
+    match doing {
+        Doing::Click { button: Button::Left, .. } => true,
+        Doing::Type { enter, .. } => *enter,
+        Doing::Key(k) => matches!(k.key, Key::Enter | Key::Space),
+        _ => false,
+    }
+}
+
 /// The confirm bar's action and the log's word.
 fn action_of(doing: &Doing) -> (Action, &'static str) {
     match doing {
@@ -2246,7 +2342,8 @@ fn prep_of(doing: &Doing, aim: &Aim) -> &'static str {
 /// resubmission through the navigation stop, "keepopened" keeps a tab Claude opened after Ali used
 /// it, "anyquery" lets Continue's pass ignore the query, "keepdest" keeps Back's destination allowed
 /// with no commit, "noinlist" ignores a list in a frame, "oldopaque" and "shallowdrag" bring back
-/// round 1's agent.js checks. Always false in a normal build.
+/// round 1's agent.js checks, "nowake" leaves a sleeping tab asleep for the tools. Always false in a
+/// normal build.
 pub fn act_control(what: &str) -> bool {
     cfg!(feature = "selftest") && std::env::var("IRON_ACT_CONTROL").is_ok_and(|v| v == what)
 }
@@ -2932,11 +3029,18 @@ fn continue_step(app: &AppHandle, seen: u64, r: &Ready, (nav, aim): (u64, &Aim),
 /// The result after an action: the state, with `changed` navigated, dom or none.
 #[cfg(target_os = "macos")]
 fn finish(app: &AppHandle, r: &Ready, nav: u64, done: Settled, seen: u64) -> Result<Reply, &'static str> {
+    // A tab the action opened (target=_blank, window.open) is named, so Claude can use it.
+    let new_tab = |mut v: Value| {
+        if let Some(n) = tabs::take_popped(app, r.t.id) {
+            v["new_tab"] = json!(n);
+        }
+        v
+    };
     match done {
         Settled::Same(st) => {
             same_page(app, r, seen)?;
             let t = pick(&group(app, seen), r.t.id)?.clone();
-            Ok(Reply::ok(&r.host, &act_json(&t, nav, &st, if st.dirty { "dom" } else { "none" })).from(t.store))
+            Ok(Reply::ok(&r.host, &new_tab(act_json(&t, nav, &st, if st.dirty { "dom" } else { "none" }))).from(t.store))
         }
         Settled::Navigated | Settled::Stopped(_) => {
             // The new page must be one Claude may read (a page on another site froze the tab).
@@ -2944,7 +3048,7 @@ fn finish(app: &AppHandle, r: &Ready, nav: u64, done: Settled, seen: u64) -> Res
             let (nav2, answer) = run_script(app, &r2.bound, r2.t.id, "state", json!({"els": true}), None, seen)?;
             same_page(app, &r2, seen)?;
             let st: RawState = serde_json::from_str(&answer).map_err(|_| BAD_ANSWER)?;
-            Ok(Reply::ok(&r2.host, &act_json(&r2.t, nav2, &st, "navigated")).from(r2.t.store))
+            Ok(Reply::ok(&r2.host, &new_tab(act_json(&r2.t, nav2, &st, "navigated"))).from(r2.t.store))
         }
     }
 }
@@ -3033,6 +3137,11 @@ fn press_key(view: &objc2_web_kit::WKWebView, k: Press) -> Result<(), &'static s
 #[allow(clippy::too_many_arguments)]
 fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &Doing, click: u8, first: &Probe, check: &Recheck, gap1: f64, arm: bool, pass: Option<String>, shot: Option<(f64, f64)>, seen: u64) -> Result<String, &'static str> {
     use crate::mac::input;
+    // `new_tab` names only a tab this action opens, never one a page opened before it (cleared once
+    // per action: the second click of a double click keeps the first click's tab).
+    if click == 1 {
+        tabs::take_popped(app, tab);
+    }
     let prep = prep_of(doing, aim);
     let ptr = pointer(doing);
     let (fp, bx, app2, doing, check, gen, want) = (fingerprint(first), box_of(first), app.clone(), doing.clone(), check.clone(), r.bound.gen, first.id);
@@ -3075,6 +3184,9 @@ fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doin
                 }
                 if arm {
                     tabs::arm_guard(&app2, tab, pass);
+                }
+                if click == 1 && opens_tabs(&doing) {
+                    tabs::claude_gesture(&app2, tab, seen);
                 }
                 Ok(match &doing {
                     Doing::Click { button: Button::Left, mods, .. } => input::click_n(view, p.cx, p.cy, p.vw, gap1, isize::from(click), *mods),
@@ -3276,6 +3388,7 @@ fn decide(app: &AppHandle, tab: u32, url: &str, nav: u32, freeze: u64, was_froze
     let shown = safe_url(url.as_str());
     if grants::trailing_dot(&url) {
         note("tab stays frozen", &shown, "A host with a trailing dot is never allowed.");
+        tabs::close_denied(app, tab);
         return;
     }
     let verdict = step_verdict(grants::verdict(app, &url, false), was_frozen);
@@ -3291,11 +3404,14 @@ fn decide(app: &AppHandle, tab: u32, url: &str, nav: u32, freeze: u64, was_froze
         }
         Verdict::Refuse => {
             note("tab stays frozen", &shown, "The site is blocked.");
+            tabs::close_denied(app, tab);
             return;
         }
         Verdict::NewSite => Kind::Site,
         Verdict::Ask => Kind::Once,
     };
+    // A popup Claude's click opened loses its view (and so its window.opener) while Ali decides.
+    tabs::park_popup(app, tab, url.as_str());
     let bind = Binding { tab, origin: origin.clone(), nav: u64::from(nav), element: String::new(), action: Action::Open, fingerprint: String::new(), gen };
     let req = Request { bind: bind.clone(), kind, url, reason: "A page in Claude's tab went to another site.".into(), label: String::new(), risky: false };
     match confirm::ask(app, req, seen).and_then(|pass| pass.spend_lasting(app, &bind)) {
@@ -3304,7 +3420,13 @@ fn decide(app: &AppHandle, tab: u32, url: &str, nav: u32, freeze: u64, was_froze
                 note("unfroze a tab", &shown, "The user allowed the site.");
             }
         }
-        Err(why) => note("tab stays frozen", &shown, why),
+        Err(why) => {
+            note("tab stays frozen", &shown, why);
+            // A Stop or the job's end closes Claude's unsettled tabs itself (tabs.rs `unsettled`).
+            if why != confirm::STOPPED {
+                tabs::close_denied(app, tab);
+            }
+        }
     }
 }
 
@@ -3313,7 +3435,7 @@ mod tests {
     use super::*;
 
     fn gt(id: u32, frozen: bool) -> GroupTab {
-        GroupTab { id, title: "t".into(), url: format!("https://e{id}.test/p?q=1"), active: false, loading: false, failed: false, frozen, nav: 1, job: 0, hidden: false, settled: false, store: 0 }
+        GroupTab { id, title: "t".into(), url: format!("https://e{id}.test/p?q=1"), active: false, loading: false, failed: false, frozen, nav: 1, job: 0, hidden: false, settled: false, store: 0, sleeping: false }
     }
 
     // Fix 2: (tab's job, caller's job, live job).

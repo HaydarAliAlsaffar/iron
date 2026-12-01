@@ -386,7 +386,7 @@ pub(crate) mod wkwebview;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use wkwebview::*;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use wkwebview::{navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
+pub use wkwebview::{navigation_main_frame, navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
 
 /// Iron patch: the frame that asked for a new window (see `new_window_source`).
 #[cfg(any(target_os = "macos", target_os = "ios"))]

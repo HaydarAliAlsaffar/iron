@@ -6,7 +6,7 @@ diff -ru a/src/lib.rs b/src/lib.rs
  use wkwebview::*;
  #[cfg(any(target_os = "macos", target_os = "ios"))]
 -pub use wkwebview::{PrintMargin, PrintOptions, WryWebView};
-+pub use wkwebview::{navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
++pub use wkwebview::{navigation_main_frame, navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
  
 +/// Iron patch: the frame that asked for a new window (see `new_window_source`).
 +#[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -65,10 +65,11 @@ diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class
 diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 --- a/src/wkwebview/mod.rs
 +++ b/src/wkwebview/mod.rs
-@@ -106,6 +106,29 @@
+@@ -105,7 +105,41 @@
+ use crate::util::Counter;
  
  static COUNTER: Counter = Counter::new();
- 
++
 +// Iron patch: the frame of the new-window request being handled (main thread), or None.
 +thread_local! {
 +  pub(crate) static NEW_WINDOW_SOURCE: RefCell<Option<crate::NewWindowSource>> = const { RefCell::new(None) };
@@ -92,6 +93,17 @@ diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 +  NAV_RESUBMIT.with(|c| c.get())
 +}
 +
++// Iron patch: the navigation being decided is for the top frame (main thread), see below.
++thread_local! {
++  pub(crate) static NAV_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
++}
+ 
++/// Iron patch: inside the navigation handler (macOS, main thread), is this navigation for the top
++/// frame (a new window's, with no target frame, counts as the top)? True anywhere else.
++pub fn navigation_main_frame() -> bool {
++  NAV_MAIN.with(|c| c.get())
++}
++
  static WEBVIEW_STATE: LazyLock<RwLock<HashMap<String, WebViewState>>> =
    LazyLock::new(Default::default);
  
@@ -107,7 +119,7 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
  };
  
  #[cfg(target_os = "ios")]
-@@ -93,7 +93,18 @@
+@@ -93,7 +93,22 @@
        }
      } else {
        let function = &this.ivars().navigation_policy_function;
@@ -120,9 +132,13 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
 +        .is_some_and(|m| m.to_string().eq_ignore_ascii_case("POST"));
 +      let resubmit = kind == WKNavigationType::FormResubmitted
 +        || (post && (kind == WKNavigationType::BackForward || kind == WKNavigationType::Reload));
++      // Iron patch: the top frame or a sub frame (`crate::navigation_main_frame`).
++      let main = action.targetFrame().map_or(true, |f| f.isMainFrame());
++      super::NAV_MAIN.with(|c| c.set(main));
 +      super::NAV_RESUBMIT.with(|c| c.set(resubmit));
 +      let allow = function(url.to_string());
 +      super::NAV_RESUBMIT.with(|c| c.set(false));
++      super::NAV_MAIN.with(|c| c.set(true));
 +      match allow {
          true => (*handler).call((WKNavigationActionPolicy::Allow,)),
          false => (*handler).call((WKNavigationActionPolicy::Cancel,)),

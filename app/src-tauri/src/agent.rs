@@ -73,8 +73,6 @@ const FULL: &str = "Iron already has 2 agent connections.";
 pub static THREADS: AtomicUsize = AtomicUsize::new(0);
 /// The same for the sidebar job's socket.
 pub static SIDE_THREADS: AtomicUsize = AtomicUsize::new(0);
-/// Tool calls one sidebar job may make. The next one is refused and the job is stopped.
-pub const MAX_SIDE_CALLS: usize = 60;
 
 /// Which slot a connection takes.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -653,8 +651,6 @@ struct Side {
     conns: Vec<Conn>,
     /// Its one connection came. No other is ever taken, even after that one goes.
     used: bool,
-    /// Tool calls this job has made.
-    calls: usize,
     /// The job's `claude` pid, which leads its process group (claude.rs, at spawn). Only a peer in
     /// that group (Claude Code's own nc) may connect.
     leader: Option<i32>,
@@ -706,26 +702,25 @@ pub fn side_verified(job: u64) {
 #[derive(Debug, PartialEq)]
 enum SideCall {
     Go,
-    Capped,
     /// The job is not live (or has no socket).
     Gone,
     /// Claude's init line has not been checked yet.
     Unchecked,
 }
 
-/// Count one tool call of job `job`, unless its init line is not checked yet.
+/// May job `job` make a tool call now (its init line checked)? There is no call cap (CiC round 2,
+/// like CiC); a call counts as the job being busy for its idle limit (claude.rs `touch`).
 fn side_call(job: u64) -> SideCall {
-    let mut g = side();
-    let Some(s) = g.as_mut().filter(|s| s.job == job) else { return SideCall::Gone };
-    if !s.verified {
-        return SideCall::Unchecked;
+    let go = match side().as_ref().filter(|s| s.job == job) {
+        None => SideCall::Gone,
+        Some(s) if !s.verified => SideCall::Unchecked,
+        Some(_) => SideCall::Go,
+    };
+    // Outside the SIDE lock: claude.rs takes its own job lock.
+    if go == SideCall::Go {
+        crate::claude::touch(job);
     }
-    s.calls += 1;
-    if s.calls <= MAX_SIDE_CALLS {
-        SideCall::Go
-    } else {
-        SideCall::Capped
-    }
+    go
 }
 
 const UNCHECKED: &str = "Iron has not checked Claude's tools yet.";
@@ -792,7 +787,7 @@ fn open_side(dir: &Path, path: &Path, job: u64) -> Result<PathBuf, Fail> {
             remove_if_same(path, file);
             return Err(fail("sidebar", "a sidebar socket is already open, or the job ended"));
         }
-        *g = Some(Side { job, path: path.to_path_buf(), file, stop: stop.clone(), conns: vec![], used: false, calls: 0, leader: None, verified: false });
+        *g = Some(Side { job, path: path.to_path_buf(), file, stop: stop.clone(), conns: vec![], used: false, leader: None, verified: false });
     }
     let run = Running::on(&SIDE_THREADS);
     std::thread::Builder::new()
@@ -1008,10 +1003,9 @@ fn serve(mut s: UnixStream, busy: &AtomicBool, mut session: Session) {
             None => true,
         };
         busy.store(false, Ordering::SeqCst);
-        if session.capped {
-            // The sidebar job used all its calls: it is stopped, like Cancel.
-            crate::claude::capped(session.job);
-            return;
+        // A call that waited long (a question to Ali) counts as busy at its end too.
+        if session.job != 0 {
+            crate::claude::touch(session.job);
         }
         if !sent || session.should_close() {
             return;
@@ -1048,15 +1042,13 @@ pub struct Session {
     last_shot: Option<Instant>,
     /// The sidebar job this connection belongs to, or 0 for an outside client.
     job: u64,
-    /// Set when the sidebar job asked for more than MAX_SIDE_CALLS tool calls.
-    capped: bool,
     /// The hidden stores the answer being sent took its text from (`Reply.gens`).
     gens: Vec<u64>,
 }
 
 impl Session {
     pub fn new(now: Instant) -> Session {
-        Session { ready: false, bucket: Bucket::new(now, RATE), bad: 0, last_shot: None, job: 0, capped: false, gens: Vec::new() }
+        Session { ready: false, bucket: Bucket::new(now, RATE), bad: 0, last_shot: None, job: 0, gens: Vec::new() }
     }
 
     fn sidebar(now: Instant, job: u64) -> Session {
@@ -1109,8 +1101,8 @@ fn call_ok(params: Option<&Value>) -> bool {
 /// the text. A second `screenshot` within a second of the last one is refused (per connection).
 fn tool_result(s: &mut Session, params: Option<&Value>, now: Instant) -> Value {
     let seen = mark(s.job);
-    // A sidebar job: a stopped or ended job gets nothing, nor does one whose init line is not checked;
-    // it gets MAX_SIDE_CALLS calls in all, and the next is refused.
+    // A sidebar job: a stopped or ended job gets nothing, nor does one whose init line is not checked.
+    // There is no call cap (CiC round 2).
     if s.job != 0 {
         let refuse = |text: &str| json!({"content": [{"type": "text", "text": text}], "isError": true});
         if stopped(seen) {
@@ -1118,10 +1110,6 @@ fn tool_result(s: &mut Session, params: Option<&Value>, now: Instant) -> Value {
         }
         match side_call(s.job) {
             SideCall::Go => {}
-            SideCall::Capped => {
-                s.capped = true;
-                return refuse(crate::claude::CAPPED);
-            }
             SideCall::Gone => return refuse(crate::confirm::STOPPED),
             SideCall::Unchecked => return refuse(UNCHECKED),
         }
@@ -1399,6 +1387,8 @@ mod tests {
     #[test]
     fn stop_closes_everything_at_once() {
         use std::os::unix::fs::DirBuilderExt;
+        // Stop clears the session grants that grants.rs's tests count (a 1 in 4 flake before this).
+        let _g = crate::grants::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("iron-agent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -1520,21 +1510,17 @@ mod tests {
         let call = json!({"name": "list_tabs", "arguments": {}});
         assert_eq!(tool_result(&mut sess, Some(&call), Instant::now())["content"][0]["text"], UNCHECKED);
         side_verified(job);
-        // The cap: 60 calls go to the tools, the 61st is refused and marks the session.
-        for i in 0..MAX_SIDE_CALLS {
+        // No call cap (CiC round 2): call 61 and on still go to the tools (here: no app, "not ready").
+        for i in 0..100 {
             let v = tool_result(&mut sess, Some(&call), Instant::now());
-            assert_ne!(v["content"][0]["text"], crate::claude::CAPPED, "call {i}");
-            assert!(!sess.capped);
+            assert_eq!(v["content"][0]["text"], "Iron is not ready.", "call {i}");
         }
-        let v = tool_result(&mut sess, Some(&call), Instant::now());
-        assert_eq!((v["content"][0]["text"].as_str(), v["isError"].as_bool()), (Some(crate::claude::CAPPED), Some(true)));
-        assert!(sess.capped);
-        // Another job's leftover session spends nothing of this one and gets no tools.
+        // Another job's leftover session gets no tools.
         let mut old = Session::sidebar(Instant::now(), job + 7);
         assert_eq!(tool_result(&mut old, Some(&call), Instant::now())["content"][0]["text"], crate::confirm::STOPPED);
-        // Outside calls are never counted.
+        // Outside calls are not the job's.
         let mut out = Session::new(Instant::now());
-        assert_ne!(tool_result(&mut out, Some(&call), Instant::now())["content"][0]["text"], crate::claude::CAPPED);
+        assert_ne!(tool_result(&mut out, Some(&call), Instant::now())["content"][0]["text"], UNCHECKED);
         close_sidebar(job + 1); // another job's close changes nothing
         assert!(sidebar_open() && !stopped(seen));
         let t0 = Instant::now();

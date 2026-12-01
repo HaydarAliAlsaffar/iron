@@ -23,7 +23,8 @@
 // `read_page`, and every result says the page is untrusted. Grants, confirms and Stop apply as for any
 // agent client; the agent switch does not (the click in the sidebar is the consent). An agent job
 // does not stop on a tab switch or a page change; it stops on Cancel, the kill switch, its last
-// agent tab going, 10 minutes, or 60 tool calls.
+// agent tab going, 10 minutes with no output and no tool call, or 4 hours in all. Like CiC there is
+// no step cap (CiC round 2, DECISIONS 30/11/26).
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -47,8 +48,15 @@ const MAX_LINE: usize = 1 << 20;
 /// Lines waiting between the reader and the sender (each at most MAX_LINE).
 const QUEUE: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(120);
-/// An agent job's time limit.
-const AGENT_TIMEOUT: Duration = Duration::from_secs(600);
+/// An agent job's backstop: a long task runs until done or stopped, like CiC, but not forever.
+const AGENT_MAX: Duration = Duration::from_secs(4 * 3600);
+/// An agent job with no output line and no tool call for this long is stuck, and stops.
+const IDLE_LIMIT: Duration = Duration::from_secs(600);
+/// A running agent job asks "Keep going?" this often (CiC has no cap; this is Iron's check-in).
+const KEEP_EVERY: Duration = Duration::from_secs(30 * 60);
+const KEEP_WHY: &str = "Claude has worked for 30 minutes. Allow to let it go on.";
+/// Past the check-in, how long a job with no web page to ask on may go on (fix round 2), then it stops.
+const KEEP_GRACE: Duration = Duration::from_secs(60);
 /// How long an agent job waits for its shared tab's share decision before Claude starts.
 const SHARE_WAIT: Duration = Duration::from_secs(1);
 const TEXT_WAIT: Duration = Duration::from_secs(10);
@@ -186,8 +194,10 @@ pub const TOO_LONG: &str = "The answer was too long, so Iron cut it off.";
 pub const NO_PAGE: &str = "This tab has no page to read.";
 pub const NO_TEXT: &str = "Could not read the page. Try again.";
 pub const NOT_ACTIVE: &str = "Switch to the tab first.";
-pub const CAPPED: &str = "Claude took 60 steps, so Iron stopped it.";
-pub const AGENT_TIMED_OUT: &str = "Claude worked for 10 minutes, so Iron stopped it.";
+pub const AGENT_TIMED_OUT: &str = "Claude worked for 4 hours, so Iron stopped it.";
+pub const AGENT_IDLE: &str = "Claude did nothing for 10 minutes, so Iron stopped it.";
+pub const AGENT_DECLINED: &str = "Claude worked for 30 minutes and was not told to keep going, so Iron stopped it.";
+pub const AGENT_NO_PAGE: &str = "Claude worked for 30 minutes with no page Iron could ask on, so Iron stopped it.";
 pub const NO_TABS: &str = "Claude has no shared tab left, so Iron stopped it.";
 pub const BAD_TOOLS: &str = "Claude started with tools Iron did not give it, so Iron stopped it.";
 
@@ -478,6 +488,8 @@ struct Job {
     stopped: Arc<AtomicBool>,
     /// Agent mode: it outlives tab switches and page changes, and has its own socket.
     agent: bool,
+    /// The last sign of work: an output line from `claude` or a tool call starting or ending.
+    busy: Instant,
 }
 
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
@@ -569,9 +581,24 @@ pub fn cancel_job(id: u64) -> bool {
     stop(|j| j.id == id, STOPPED)
 }
 
-/// Agent job `job` asked for more than its 60 tool calls (agent.rs).
-pub fn capped(job: u64) {
-    stop(|j| j.agent && j.id == job, CAPPED);
+/// Agent job `job` is working: a tool call started or ended (agent.rs). Resets its idle limit.
+pub fn touch(job: u64) {
+    #[cfg(feature = "selftest")]
+    if test::control("notouch") {
+        return;
+    }
+    busy_now(job);
+}
+
+fn busy_now(id: u64) {
+    if let Some(j) = job().as_mut().filter(|j| j.id == id) {
+        j.busy = Instant::now();
+    }
+}
+
+/// When job `id` last showed work (None once it ended).
+fn busy_at(id: u64) -> Option<Instant> {
+    job().as_ref().filter(|j| j.id == id).map(|j| j.busy)
 }
 
 fn release(id: u64) {
@@ -620,7 +647,7 @@ pub fn ask_job(app: &AppHandle, tab: u32, question: &str, act: bool, history: &[
         if act && !crate::agent::reserve_side(id) {
             return Err(FAILED.into());
         }
-        *g = Some(Job { id, tab: label.clone(), pid: None, stop: None, stopped: stopped.clone(), agent: act });
+        *g = Some(Job { id, tab: label.clone(), pid: None, stop: None, stopped: stopped.clone(), agent: act, busy: Instant::now() });
         id
     };
     // From here every way out of an agent job (a failed start too) ends it the same way.
@@ -789,6 +816,8 @@ fn start(app: &AppHandle, tab: u32, label: &str, id: u64, question: &str, histor
         while let Ok(Some(line)) = read_line_capped(&mut r, MAX_LINE) {
             #[cfg(feature = "selftest")]
             test::saw(&line);
+            // Any line is work (thinking, a tool call, its result), even the ones dropped here.
+            busy_now(id);
             if let Some(l) = parse_line(&line) {
                 if tx.send(Some(l)).is_err() {
                     return; // the sender is gone
@@ -797,6 +826,10 @@ fn start(app: &AppHandle, tab: u32, label: &str, id: u64, question: &str, histor
         }
         let _ = tx.send(None);
     });
+    if act {
+        let app = app.clone();
+        std::thread::spawn(move || keep_going(&app, id));
+    }
     let app = app.clone();
     std::thread::spawn(move || {
         // An agent job also ends when none of its own tabs is left (closed, unshared, or Stop). A job
@@ -809,7 +842,7 @@ fn start(app: &AppHandle, tab: u32, label: &str, id: u64, question: &str, histor
             }
             act && had.load(Ordering::SeqCst) && !any
         };
-        let outcome = stream(&rx, &stopped, &sink, act, gone, || crate::agent::side_verified(id));
+        let outcome = stream(&rx, &stopped, &sink, act, gone, || crate::agent::side_verified(id), || busy_at(id));
         let why = job().as_ref().filter(|j| j.id == id).and_then(|j| j.stop);
         drop(run);
         let end = final_event(outcome, why);
@@ -841,8 +874,10 @@ fn agent_setup(dir: &Path, id: u64) -> Result<Vec<OsString>, String> {
 
 // Forward text until the result line, the end of output, a stop, `gone`, or the deadline.
 // Agent mode: the init line must show only Iron's tools and server (then `verified` lets its tool
-// calls go), else the job is killed. Until then every tool call is refused (agent.rs).
-fn stream(rx: &Receiver<Option<Line>>, stopped: &AtomicBool, sink: &impl Fn(Event), act: bool, gone: impl Fn() -> bool, verified: impl Fn()) -> Result<(), &'static str> {
+// calls go), else the job is killed. Until then every tool call is refused (agent.rs). It also ends
+// after IDLE_LIMIT with no sign of work (`busy`: the last output line or tool call).
+#[allow(clippy::too_many_arguments)]
+fn stream(rx: &Receiver<Option<Line>>, stopped: &AtomicBool, sink: &impl Fn(Event), act: bool, gone: impl Fn() -> bool, verified: impl Fn(), busy: impl Fn() -> Option<Instant>) -> Result<(), &'static str> {
     let deadline = Instant::now() + timeout(act);
     let mut sent = 0;
     loop {
@@ -855,6 +890,9 @@ fn stream(rx: &Receiver<Option<Line>>, stopped: &AtomicBool, sink: &impl Fn(Even
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(if act { AGENT_TIMED_OUT } else { TIMED_OUT });
+        }
+        if act && busy().is_some_and(|b| b.elapsed() >= idle_limit()) {
+            return Err(AGENT_IDLE);
         }
         match rx.recv_timeout(left.min(TICK)) {
             Ok(Some(Line::Text(t))) => {
@@ -977,10 +1015,87 @@ fn timeout(act: bool) -> Duration {
         return Duration::from_millis(ms);
     }
     if act {
-        AGENT_TIMEOUT
+        AGENT_MAX
     } else {
         TIMEOUT
     }
+}
+
+/// An agent job's idle limit (the selftest's shorter one if set).
+fn idle_limit() -> Duration {
+    #[cfg(feature = "selftest")]
+    if let ms @ 1.. = test::IDLE_MS.load(Ordering::SeqCst) {
+        return Duration::from_millis(ms);
+    }
+    IDLE_LIMIT
+}
+
+/// How often a running agent job asks "Keep going?" (the selftest's shorter one if set).
+fn keep_every() -> Duration {
+    #[cfg(feature = "selftest")]
+    if let ms @ 1.. = test::KEEP_MS.load(Ordering::SeqCst) {
+        return Duration::from_millis(ms);
+    }
+    KEEP_EVERY
+}
+
+/// How long past the check-in a job with no page to ask on may go on (the selftest's interval if set).
+fn keep_grace() -> Duration {
+    #[cfg(feature = "selftest")]
+    if let ms @ 1.. = test::KEEP_MS.load(Ordering::SeqCst) {
+        return Duration::from_millis(ms);
+    }
+    KEEP_GRACE
+}
+
+/// Agent job `id`'s check-in (fix round 1): every KEEP_EVERY the bar asks "Keep going?". Allow goes on;
+/// Deny or no answer in 120 s stops the job. A Stop or the job's end ends the wait at once (the
+/// question takes the job's stop mark, taken at each ask). The clock starts only with no other
+/// question up, and the job's tab must have a web page to ask on; until then it waits and retries.
+/// A job with no such page for KEEP_GRACE past the check-in stops (fix round 2), so it never runs on
+/// unasked.
+fn keep_going(app: &AppHandle, id: u64) {
+    let mut due = Instant::now() + keep_every();
+    let mut no_page: Option<Instant> = None;
+    loop {
+        if busy_at(id).is_none() {
+            return; // the job ended
+        }
+        #[cfg(feature = "selftest")]
+        if test::control("nokeep") {
+            due = Instant::now() + keep_every();
+        }
+        let ready = Instant::now() >= due && !crate::confirm::asking();
+        let ask = ready.then(|| keep_request(app, id)).flatten();
+        let Some(req) = ask else {
+            no_page = if ready { no_page.or(Some(Instant::now())) } else { None };
+            if no_page.is_some_and(|t| t.elapsed() >= keep_grace()) {
+                stop(|j| j.id == id, AGENT_NO_PAGE);
+                return;
+            }
+            std::thread::sleep(TICK);
+            continue;
+        };
+        no_page = None;
+        match crate::confirm::ask(app, req, crate::agent::mark(id)) {
+            Ok(_) => due = Instant::now() + keep_every(),
+            Err(crate::confirm::BUSY | crate::confirm::BAD_REQUEST) => std::thread::sleep(TICK),
+            Err(crate::confirm::STOPPED) => return,
+            Err(_) => {
+                stop(|j| j.id == id, AGENT_DECLINED);
+                return;
+            }
+        }
+    }
+}
+
+/// The "Keep going?" question, on the job's first tab that shows a web page.
+fn keep_request(app: &AppHandle, id: u64) -> Option<crate::confirm::Request> {
+    use crate::confirm::{Action, Binding, Kind, Request};
+    let (tab, nav, url) = crate::tabs::group(app).into_iter().filter(|t| t.job == id && !t.hidden).find_map(|t| tauri::Url::parse(&t.url).ok().filter(|u| crate::grants::origin_key(u).is_some()).map(|u| (t.id, t.nav, u)))?;
+    let origin = crate::grants::origin_key(&url)?;
+    let bind = Binding { tab, origin, nav: u64::from(nav), element: String::new(), action: Action::KeepGoing, fingerprint: String::new(), gen: 0 };
+    Some(Request { bind, kind: Kind::Once, url, reason: KEEP_WHY.into(), label: String::new(), risky: false })
 }
 
 fn find() -> Option<Exe> {
@@ -1030,6 +1145,10 @@ pub mod test {
         }
     }
     pub static TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
+    /// A shorter agent idle limit (ms), 0 for the real one.
+    pub static IDLE_MS: AtomicU64 = AtomicU64::new(0);
+    /// A shorter "Keep going?" interval (ms), 0 for the real 30 minutes.
+    pub static KEEP_MS: AtomicU64 = AtomicU64::new(0);
     static LAST: Mutex<Vec<super::Turn>> = Mutex::new(Vec::new());
     /// Control "keepchat": a message with no earlier turns gets the last ones sent.
     pub fn keep_chat(h: &[super::Turn]) -> Vec<super::Turn> {

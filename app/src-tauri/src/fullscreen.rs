@@ -190,9 +190,14 @@ fn apply(app: &AppHandle, ev: Ev, which: impl Fn(u32) -> bool, gen: Option<u64>,
             crate::tabs::clear_activation(app, tab);
         }
         let _ = crate::tabs::layout(app);
+        crate::tabs::focus_page(app, tab);
         if tell_page {
             tell(app, tab, "window.__ironFs&&__ironFs.out()");
         }
+    }
+    // The window's full-screen switch leaves the keyboard with no page (Space did nothing on YouTube).
+    if matches!(ev, Ev::EnterDone | Ev::ExitDone) {
+        crate::tabs::focus_page(app, tab);
     }
     match step {
         Step::ExitNow => exit_window(app, gen_now),
@@ -387,6 +392,7 @@ fn commit(app: &AppHandle, id: u32) {
         settle_later(app, gen);
     }
     let _ = crate::tabs::layout(app);
+    crate::tabs::focus_page(app, id);
 }
 
 /// Ask the window to leave full screen, and note when it has.

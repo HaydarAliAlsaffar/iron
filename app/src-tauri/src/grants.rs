@@ -402,13 +402,14 @@ pub fn verdict(app: &AppHandle, url: &Url, risky: bool) -> Verdict {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use Level::*;
     use Verdict as V;
 
-    // Tests that clear or count the shared session set run one at a time.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    // Tests that clear or count the shared session set run one at a time (agent.rs's Stop test too:
+    // Stop clears session grants).
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     fn key(s: &str) -> Option<String> {
         origin_key(&Url::parse(s).unwrap())

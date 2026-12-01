@@ -56,8 +56,8 @@ pub const STOPPED: &str = "Claude was stopped, so Iron said no.";
 /// The hidden page the question was about was closed (its store was torn down).
 pub const CLOSED: &str = "That hidden page was closed, so Iron said no.";
 pub const CHANGED: &str = "The page changed after the question, so Iron did not act.";
-const BUSY: &str = "Iron is already asking too many questions.";
-const BAD_REQUEST: &str = "Iron could not ask about that address.";
+pub const BUSY: &str = "Iron is already asking too many questions.";
+pub const BAD_REQUEST: &str = "Iron could not ask about that address.";
 
 // Iron's sentences for the chrome.
 pub const GONE: &str = "That question is no longer open.";
@@ -84,6 +84,8 @@ pub enum Action {
     Borrow,
     /// Put a file from the Mac into a page's file field (upload_file).
     Upload,
+    /// Go on with a long sidebar job (claude.rs asks every 30 minutes). Nothing to spend.
+    KeepGoing,
 }
 
 impl Action {
@@ -99,6 +101,7 @@ impl Action {
             Action::Hover => "point at something",
             Action::Borrow => "use your sign-in",
             Action::Upload => "upload a file",
+            Action::KeepGoing => "keep going",
         }
     }
 }
@@ -807,6 +810,11 @@ pub fn answer(id: u64, choice: &str) -> Result<(), String> {
         }
     }
     r.map_err(String::from)
+}
+
+/// Is any question up or waiting? (claude.rs asks "Keep going?" only when none is.)
+pub fn asking() -> bool {
+    book().head().is_some()
 }
 
 // ---- selftest views ----

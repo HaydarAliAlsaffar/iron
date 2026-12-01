@@ -101,9 +101,13 @@ pub(crate) fn navigation_policy(
         .is_some_and(|m| m.to_string().eq_ignore_ascii_case("POST"));
       let resubmit = kind == WKNavigationType::FormResubmitted
         || (post && (kind == WKNavigationType::BackForward || kind == WKNavigationType::Reload));
+      // Iron patch: the top frame or a sub frame (`crate::navigation_main_frame`).
+      let main = action.targetFrame().map_or(true, |f| f.isMainFrame());
+      super::NAV_MAIN.with(|c| c.set(main));
       super::NAV_RESUBMIT.with(|c| c.set(resubmit));
       let allow = function(url.to_string());
       super::NAV_RESUBMIT.with(|c| c.set(false));
+      super::NAV_MAIN.with(|c| c.set(true));
       match allow {
         true => (*handler).call((WKNavigationActionPolicy::Allow,)),
         false => (*handler).call((WKNavigationActionPolicy::Cancel,)),

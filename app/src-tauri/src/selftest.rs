@@ -374,6 +374,28 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         ("GET", "/agentwide") => (200, AGENT_WIDE.into()),
         ("GET", "/agentinputs") => (200, AGENT_INPUTS.into()),
         ("GET", "/agentact") => (200, AGENT_ACT.into()),
+        ("GET", "/agentpop") => (200, AGENT_POP.into()),
+        ("GET", "/agentpopframe") => (200, AGENT_POP_FRAME.into()),
+        ("GET", "/popframe") => (200, POP_FRAME.into()),
+        // A harmless-looking address that the server sends on to a checkout (fix round 1).
+        ("GET", "/bounce") => {
+            extra = format!("Location: {}\r\n", fx.url("localhost", "/act/checkout/pay?n=bounce"));
+            (302, String::new())
+        }
+        // Fix round 2: a same-site address that the server sends on to another site (127.0.0.1).
+        ("GET", "/out") => {
+            extra = format!("Location: {}\r\n", fx.url("127.0.0.1", "/page?n=agout"));
+            (302, String::new())
+        }
+        // Fix round 2: on 127.0.0.1, a harmless-looking address sent on to that site's own checkout.
+        ("GET", "/farbounce") => {
+            extra = format!("Location: {}\r\n", fx.url("127.0.0.1", "/act/checkout/pay?n=farpay"));
+            (302, String::new())
+        }
+        // Fix round 2: a same-site page whose own script sends it on to another site while it loads.
+        ("GET", "/jsout") => (200, "<!doctype html><title>jsout</title><script>location.href = location.protocol + \"//127.0.0.1:\" + location.port + \"/page?n=agjsout\";</script>".into()),
+        // Fix round 2: a page that commits and then keeps loading (its image takes 20 s).
+        ("GET", "/midload") => (200, "<!doctype html><title>midload</title><p>MIDLOAD</p><img src=\"/stuck.mp4\">".into()),
         ("GET", "/agentkeys") => (200, AGENT_KEYS.into()),
         ("GET", "/agentupload") => (200, AGENT_UPLOAD.into()),
         ("GET", "/agentside") => (200, AGENT_SIDE.into()),
@@ -1171,7 +1193,17 @@ impl Run {
 
     // A target=_blank link opens a tab with the right URL, and that tab still has no IPC.
     fn blank_link(&self, victim: u32) -> Result<String, String> {
-        let before = ipc_guard::PASSED.load(Ordering::SeqCst);
+        // The count is global: the chrome's own calls (Home's four, after the last line closed its tab;
+        // measured 30/11/26) must be over before the count starts. Start once it is still for 0.5 s.
+        let mut before = ipc_guard::PASSED.load(Ordering::SeqCst);
+        for _ in 0..10 {
+            sleep(Duration::from_millis(500));
+            let now = ipc_guard::PASSED.load(Ordering::SeqCst);
+            if now == before {
+                break;
+            }
+            before = now;
+        }
         let (new, opened, _) = self.popup_case(&format!("blank&victim={victim}"))?;
         let want = format!("/attack?n=blank&victim={victim}");
         let ok = matches!(new.as_slice(), [t] if opened == 1 && t.target.ends_with(&want));
@@ -4510,6 +4542,32 @@ const AGENT_ACT: &str = r#"<!doctype html><meta charset="utf-8"><title>agentact<
 <script>function beacon(n) { navigator.sendBeacon("/report", JSON.stringify({ n: "agact-" + n })); }</script>"#;
 // The CiC-shaped tools: a form that posts to a send address with one field (Enter submits it), a
 // list, a checkbox and a button that counts clicks, double clicks and mouse overs.
+/// CiC round 2: ways a page opens a new tab. Another site is 127.0.0.1 (from localhost), a blocked
+/// one [::1]. `?timer=1` opens one by itself 300 ms after load (no click).
+const AGENT_POP: &str = r#"<!doctype html><meta charset="utf-8"><title>agentpop</title>
+<style>body{font:14px sans-serif;margin:8px} div{margin:6px 0}</style>
+<div><a href="/page?n=agpopblank" target="_blank">New tab</a></div>
+<div><button onclick="window.open('/page?n=agpopwin')">Open window</button></div>
+<div><button onclick="window.open(location.protocol + '//127.0.0.1:' + location.port + '/page?n=agpopother')">Other site</button></div>
+<div><button onclick="window.open(location.protocol + '//[::1]:' + location.port + '/page?n=agpopnever')">Blocked site</button></div>
+<div><span role="button" onclick="window.open('/act/checkout/pay?n=agpop')">More info</span></div>
+<div><button onclick="setTimeout(function () { window.open('/page?n=agpoplate'); }, 5600)">Later</button></div>
+<div><a href="/bounce" target="_blank">Details</a></div>
+<div><span role="button" onclick="var w = window.open(''); w.location = '/act/checkout/pay?n=blankpay';">Extra</span></div>
+<div><span role="button" onclick="var w = window.open(''); w.location = location.protocol + '//127.0.0.1:' + location.port + '/page?n=aghop';">Hop</span></div>
+<div><a href="/out" target="_blank">Away</a></div>
+<div><a href="/jsout" target="_blank">Jump</a></div>
+<div><span role="button" onclick="var w = window.open(''); w.document.write('<iframe src=&quot;' + location.protocol + '//127.0.0.1:' + location.port + '/page?n=agpopiframe&quot;></iframe>');">Framed</span></div>
+<div><button onclick="window.open('/page?n=agtwice1'); setTimeout(function () { window.open('/page?n=agtwice2'); }, 1500);">Twice</button></div>
+<div><span role="button" onclick="window.open(location.protocol + '//127.0.0.1:' + location.port + '/farbounce')">Far</span></div>
+<script>if (location.search.indexOf("timer=1") >= 0) setTimeout(function () { window.open("/page?n=agpoptimer"); }, 300);</script>"#;
+/// Fix round 1: a frame of another site (127.0.0.1) that opens a page of the top's own site when the
+/// top page tells it to, right after Claude's click on the top page.
+const AGENT_POP_FRAME: &str = r#"<!doctype html><meta charset="utf-8"><title>agentpopframe</title>
+<iframe id="pf" style="width:200px;height:40px"></iframe>
+<script>document.getElementById("pf").src = location.protocol + "//127.0.0.1:" + location.port + "/popframe";</script>
+<div><button onclick="document.getElementById('pf').contentWindow.postMessage('open', '*')">Ask frame</button></div>"#;
+const POP_FRAME: &str = r#"<!doctype html><title>pf</title><script>addEventListener("message", function () { window.open(location.protocol + "//localhost:" + location.port + "/page?n=agpopframe"); });</script>"#;
 /// upload_file: file fields (one hidden, one disabled) and a text field. Each file field reports
 /// what it got (name, size, type, SHA-256, input events) as "agup-<id>".
 const AGENT_UPLOAD: &str = r#"<!doctype html><meta charset="utf-8"><title>agentupload</title>
@@ -6432,7 +6490,82 @@ impl Run {
         self.report("agent read: a page that loops forever times out at 5 s; Stop ends each tool within 1 s", r);
         let r = self.agent_read_cost();
         self.report("agent read: agent.js never runs on a normal page load; median load off vs on", r);
+        let r = self.agent_read_sleeping();
+        self.report("agent read: a sleeping tab and a restored tab are shared without waking; list_tabs shows them sleeping; read_page wakes each in the background and reads it; a later about:blank from the page freezes it (IRON_ACT_CONTROL=nowake or IRON_POPUP_CONTROL=anyblank fails it)", r);
         agent::stop();
+    }
+
+    /// CiC round 2: sleeping and restored tabs can be shared and used.
+    fn agent_read_sleeping(&self) -> Result<String, String> {
+        let origin = grants::origin_key(&Url::parse(&self.fx.url("localhost", "/")).unwrap()).unwrap_or_default();
+        grants::TEST_LEVELS.lock().unwrap().push((origin.clone(), grants::Level::Act));
+        crate::sleep::set_idle_for_tests(2);
+        let url = |n: &str| self.fx.url("localhost", &format!("/page?n={n}"));
+        let mut made = vec![];
+        let res = (|| -> Result<String, String> {
+            agent::start(&self.app.state::<crate::db::DataDir>().0)?; // agent_read_cost stopped it
+            let a = tabs::open(&self.app, Url::parse(&url("agsleepa")).unwrap())?;
+            made.push(a);
+            tabs::SLEEP_MIN_ID.store(a, Ordering::SeqCst); // only this line's tabs sleep
+            let b = tabs::open(&self.app, Url::parse(&url("agsleepb")).unwrap())?;
+            made.push(b);
+            let tab = |id: u32| tabs::snapshot(&self.app).tabs.into_iter().find(|t| t.id == id);
+            if !wait(|| tab(a).is_some_and(|t| t.loaded) && tab(b).is_some_and(|t| t.loaded) && self.fx.hits("agsleepa") == 1) {
+                return Err("the pages did not load".into());
+            }
+            sleep(Duration::from_millis(2600));
+            let n = crate::sleep::round_for_tests(&self.app, false);
+            let view = |id: u32| self.app.get_webview(&format!("tab-{id}")).is_some();
+            if !tab(a).is_some_and(|t| t.asleep) || view(a) {
+                return Err(format!("tab a did not sleep (slept {n})"));
+            }
+            // A restored tab that never loaded: the session's active one (d) is built, c is not.
+            let session = crate::session::Session { tabs: vec![url("agsleepc"), url("agsleepd")], active: 1, closed: vec![] };
+            let before: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).collect();
+            tabs::restore(&self.app, &session, None)?;
+            let added: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).filter(|id| !before.contains(id)).collect();
+            made.extend(&added);
+            let c = *added.first().ok_or("no restored tab")?;
+            tabs::switch(&self.app, b)?;
+            if !tab(c).is_some_and(|t| t.lazy) || view(c) {
+                return Err("the restored tab was built".into());
+            }
+            for id in [a, c] {
+                tabs::share(&self.app, id, true)?;
+            }
+            if wait_for(Duration::from_secs(10), || tabs::group(&self.app).iter().filter(|g| (g.id == a || g.id == c) && !g.frozen).count() == 2).is_none() {
+                return Err(format!("the share decision did not let them in: {:?}", tabs::group(&self.app)));
+            }
+            let (e, t, _) = self.agent_json("list_tabs", serde_json::json!({}), 10)?;
+            let list = Self::data(&t);
+            let sleeping = |id: u32| list.as_array().into_iter().flatten().any(|v| v["tab"] == id && v["sleeping"] == true);
+            if e || !sleeping(a) || !sleeping(c) || view(a) || view(c) {
+                return Err(format!("list_tabs: {e} {t:.300}; views a {} c {}", view(a), view(c)));
+            }
+            let mut got = vec![];
+            for (id, n) in [(a, "agsleepa"), (c, "agsleepc")] {
+                let (e, t, _) = self.agent_json("read_page", serde_json::json!({"tab": id}), 40)?;
+                let title = Self::data(&t)["state"]["title"].as_str().unwrap_or("").to_string();
+                if e || title != n || !view(id) || tabs::active_id(&self.app) != Some(b) {
+                    return Err(format!("read_page {n}: {e} {t:.200}; view {}, active {:?} (want {b})", view(id), tabs::active_id(&self.app)));
+                }
+                got.push(format!("{n} (server loads {})", self.fx.hits(n)));
+            }
+            // Only a view's first about:blank is Iron's blank start; one the page goes to later freezes.
+            self.private_eval(&format!("tab-{a}"), "(location.href = 'about:blank', 'ok')")?;
+            if wait_for(Duration::from_secs(5), || tabs::group(&self.app).iter().any(|g| g.id == a && g.frozen)).is_none() {
+                return Err(format!("the page's own about:blank did not freeze the tab: {:?}", tabs::group(&self.app).into_iter().find(|g| g.id == a)));
+            }
+            Ok(format!("shared asleep (no view); list_tabs said sleeping; read_page woke and read {}; tab {b} stayed active; the page's own about:blank froze it", got.join(", ")))
+        })();
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+        tabs::clear_closed(&self.app);
+        tabs::SLEEP_MIN_ID.store(0, Ordering::SeqCst);
+        crate::sleep::set_idle_for_tests(0);
+        grants::TEST_LEVELS.lock().unwrap().retain(|(o, l)| !(*o == origin && *l == grants::Level::Act));
+        res
     }
 }
 
@@ -6655,11 +6788,7 @@ impl Run {
             Ok((false, _)) if wait_for(Duration::from_secs(5), || downloads::REFUSED_AGENT_TAB.load(Ordering::SeqCst) > refused).is_some() => {}
             other => bad.push(format!("download: {other:?}, refused {}", downloads::REFUSED_AGENT_TAB.load(Ordering::SeqCst) - refused)),
         }
-        let (popups, count) = (tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst), self.tab_count());
-        match self.act_free(tab, "New tab", "click", serde_json::json!({})) {
-            Ok((false, _)) if wait_for(Duration::from_secs(3), || tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst) > popups).is_some() && self.tab_count() == count => {}
-            other => bad.push(format!("popup: {other:?}, tabs {} -> {}", count, self.tab_count())),
-        }
+        // Popups from Claude's clicks: the act_popup lines (CiC round 2 lets them open group tabs).
         // A key the page does not use comes back to NSApplication; the monitor must skip it.
         self.reload_agent(tab, "localhost", "/agentact")?;
         let (counted, skipped) = (crate::mac::GESTURES_COUNTED.load(Ordering::SeqCst), crate::mac::TAGGED_SKIPPED.load(Ordering::SeqCst));
@@ -6683,7 +6812,7 @@ impl Run {
         }
         let _ = tabs::close(&self.app, tab);
         if bad.is_empty() {
-            Ok(format!("covered gave \"covered by \\\"Cookie banner\\\"\"; a download and a popup from agent clicks were refused; a stray key was not counted (the monitor saw and skipped {skipped}); the log holds \"13 characters\", not the text"))
+            Ok(format!("covered gave \"covered by \\\"Cookie banner\\\"\"; a download from an agent click was refused; a stray key was not counted (the monitor saw and skipped {skipped}); the log holds \"13 characters\", not the text"))
         } else {
             Err(bad.join("; "))
         }
@@ -7811,6 +7940,409 @@ impl Run {
         res
     }
 
+    /// The group tabs that are not in `before`.
+    fn new_group_tabs(&self, before: &[u32]) -> Vec<tabs::GroupTab> {
+        tabs::group(&self.app).into_iter().filter(|g| !before.contains(&g.id)).collect()
+    }
+
+    /// CiC round 2: Claude's clicks open group tabs in the background; another site freezes and asks;
+    /// a blocked one opens none.
+    fn act_popup_opens(&self) -> Result<String, String> {
+        let never = grants::origin_key(&Url::parse(&self.fx.url("[::1]", "/")).unwrap()).unwrap_or_default();
+        grants::TEST_LEVELS.lock().unwrap().push((never.clone(), grants::Level::Never));
+        let tab = self.agent_page("localhost", "/agentpop");
+        let res = tab.clone().and_then(|tab| {
+            let mut bad = vec![];
+            let active = tabs::active_id(&self.app);
+            // Same site, by a link and by a button: one tab each, loaded, not frozen, named in new_tab.
+            for (name, n) in [("New tab", "agpopblank"), ("Open window", "agpopwin")] {
+                let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+                let (e, t) = self.act_free(tab, name, "click", serde_json::json!({}))?;
+                let named = Self::data(&t)["new_tab"].as_u64().map(|v| v as u32);
+                let up = wait_for(Duration::from_secs(10), || self.new_group_tabs(&before).iter().any(|g| !g.loading && g.nav > 0 && !g.frozen && g.title == n));
+                let new = self.new_group_tabs(&before);
+                let one = new.len() == 1 && named == new.first().map(|g| g.id);
+                if e || up.is_none() || !one || self.fx.hits(n) != 1 || tabs::active_id(&self.app) != active || new.iter().any(|g| g.job != 0) {
+                    bad.push(format!("{name}: {e} {t:.160}, new {:?}, named {named:?}, hits {}, active {:?} (was {active:?})", new.iter().map(|g| (g.id, g.title.clone(), g.frozen)).collect::<Vec<_>>(), self.fx.hits(n), tabs::active_id(&self.app)));
+                }
+                // Claude opened it, so tabs_close closes it.
+                for g in &new {
+                    let (e, t, _) = self.agent_json("tabs_close", serde_json::json!({"tabId": g.id}), 15)?;
+                    if e {
+                        bad.push(format!("{name}: tabs_close {t}"));
+                        let _ = tabs::close(&self.app, g.id);
+                    }
+                }
+                sleep(Duration::from_millis(900)); // one popup per 0.8 s
+            }
+            // Another site: a sleeping frozen tab (no view, so no window.opener) asks before any
+            // request; Deny closes it and the server never sees it.
+            let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+            let rx = self.agent_tool("click", self.act_args(tab, "Other site", serde_json::json!({}))?, 30);
+            match self.deny_next(None) {
+                Ok(_) => {
+                    let _ = self.agent_result(&rx, 15);
+                    if wait_for(Duration::from_secs(3), || self.new_group_tabs(&before).is_empty()).is_none() || self.fx.hits("agpopother") != 0 {
+                        bad.push(format!("other site, Deny: new {:?}, hits {}", self.new_group_tabs(&before).iter().map(|g| (g.id, g.frozen, g.sleeping)).collect::<Vec<_>>(), self.fx.hits("agpopother")));
+                    }
+                }
+                Err(e) => bad.push(format!("other site did not ask: {e}; reply {:?}", self.agent_result(&rx, 5))),
+            }
+            for g in self.new_group_tabs(&before) {
+                let _ = tabs::close(&self.app, g.id);
+            }
+            sleep(Duration::from_millis(900));
+            // Allow (127.0.0.1 asks every time): the tab stays asleep until read_page wakes it, and
+            // that single approval lets its first page in.
+            let rx = self.agent_tool("click", self.act_args(tab, "Other site", serde_json::json!({}))?, 30);
+            match self.allow_next(None) {
+                Ok(_) => {
+                    let _ = self.agent_result(&rx, 15);
+                    wait_for(Duration::from_secs(3), || self.new_group_tabs(&before).iter().any(|g| !g.frozen && g.sleeping));
+                    let new = self.new_group_tabs(&before);
+                    match new.first() {
+                        Some(g) if self.fx.hits("agpopother") == 0 => {
+                            let (e, t, _) = self.agent_json("read_page", serde_json::json!({"tab": g.id}), 40)?;
+                            if e || Self::data(&t)["state"]["title"] != "agpopother" || self.fx.hits("agpopother") != 1 {
+                                bad.push(format!("other site, Allow: read_page {e} {t:.160}, hits {}", self.fx.hits("agpopother")));
+                            }
+                        }
+                        _ => bad.push(format!("other site, Allow: new {:?}, hits {}", self.new_group_tabs(&before).iter().map(|g| (g.id, g.frozen, g.sleeping)).collect::<Vec<_>>(), self.fx.hits("agpopother"))),
+                    }
+                }
+                Err(e) => bad.push(format!("other site did not ask again: {e}")),
+            }
+            for g in self.new_group_tabs(&before) {
+                let _ = tabs::close(&self.app, g.id);
+            }
+            sleep(Duration::from_millis(900));
+            // A blocked site: no tab at all, and the server never sees it.
+            let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+            let refused = tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst);
+            match self.act_free(tab, "Blocked site", "click", serde_json::json!({})) {
+                Ok((false, _)) if wait_for(Duration::from_secs(3), || tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst) > refused).is_some() && self.new_group_tabs(&before).is_empty() && self.fx.hits("agpopnever") == 0 => {}
+                other => bad.push(format!("blocked site: {other:?}, new {}, hits {}", self.new_group_tabs(&before).len(), self.fx.hits("agpopnever"))),
+            }
+            for g in self.new_group_tabs(&before) {
+                let _ = tabs::close(&self.app, g.id);
+            }
+            if bad.is_empty() {
+                Ok("a link and a button each opened one loaded background tab in the group, named in new_tab and closed by tabs_close; another site's tab asked before loading, Deny closed it, Allow let read_page wake and read it; a blocked site opened none".to_string())
+            } else {
+                Err(bad.join("; "))
+            }
+        });
+        grants::TEST_LEVELS.lock().unwrap().retain(|(o, _)| *o != never);
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        res
+    }
+
+    /// CiC round 2: a page in a Claude tab opens no tab by itself: a timer at load (no click at all),
+    /// and one 5.6 s after Claude's click (past the 5 s token).
+    fn act_popup_refused(&self) -> Result<String, String> {
+        let r0 = tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst);
+        let tab = self.agent_page("localhost", "/agentpop?timer=1")?;
+        let res = (|| -> Result<String, String> {
+            let mut bad = vec![];
+            let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+            let count = self.tab_count();
+            if wait_for(Duration::from_secs(3), || self.fx.hits("agpoptimer") > 0 || tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst) > r0).is_none() {
+                bad.push("the timer's popup never reached Iron".into());
+            }
+            sleep(Duration::from_millis(900));
+            let refused = tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst);
+            let (e, t) = self.act_free(tab, "Later", "click", serde_json::json!({}))?;
+            let reached = wait_for(Duration::from_secs(9), || tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst) > refused || self.fx.hits("agpoplate") > 0);
+            sleep(Duration::from_millis(500));
+            if e || reached.is_none() || !self.new_group_tabs(&before).is_empty() || self.tab_count() != count || self.fx.hits("agpoptimer") + self.fx.hits("agpoplate") != 0 {
+                bad.push(format!("click {e} {t:.120}; new group tabs {}, tabs {} -> {}, server saw timer {} late {}", self.new_group_tabs(&before).len(), count, self.tab_count(), self.fx.hits("agpoptimer"), self.fx.hits("agpoplate")));
+            }
+            for g in self.new_group_tabs(&before) {
+                let _ = tabs::close(&self.app, g.id);
+            }
+            if bad.is_empty() {
+                Ok("the page's own popup at load and one 5.6 s after Claude's click were refused; no tab, the server saw neither".into())
+            } else {
+                Err(bad.join("; "))
+            }
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
+    /// CiC round 2: the navigation stop covers a new tab too. An unasked click whose script opens
+    /// /act/checkout/pay in a new tab is stopped and asks; Leave it opens nothing, Continue opens it once.
+    fn act_popup_stop(&self) -> Result<String, String> {
+        let tab = self.agent_page("localhost", "/agentpop")?;
+        let res = (|| -> Result<String, String> {
+            let mut bad = vec![];
+            let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+            // /act/ pages count as "<method> <path>"; other lines reach the same path, so count from here.
+            let base = self.fx.hits("GET /act/checkout/pay");
+            let hits = || self.fx.hits("GET /act/checkout/pay") - base;
+            sleep(Duration::from_millis(900));
+            // The opener's own check refuses the popup outright: no tab is ever made (the new tab's
+            // copied stop is a second layer, act_popup_guard's line).
+            let opened = tabs::TAB_POPUPS_OPENED.load(Ordering::SeqCst);
+            let rx = self.agent_tool("click", self.act_args(tab, "More info", serde_json::json!({}))?, 30);
+            let (id, ..) = self.shown().map_err(|e| format!("Leave it: no question ({e}); reply {:?}, new {}", self.agent_result(&rx, 5), self.new_group_tabs(&before).len()))?;
+            let kind = confirm::head().map(|v| v.kind);
+            self.press_deny(id)?;
+            let (err, text) = self.agent_result(&rx, 10)?;
+            sleep(Duration::from_millis(400));
+            let made = tabs::TAB_POPUPS_OPENED.load(Ordering::SeqCst) - opened;
+            if !err || text != crate::agent_tools::STEP_LEFT || kind != Some(confirm::Kind::Stop) || !self.new_group_tabs(&before).is_empty() || hits() != 0 || made != 0 {
+                bad.push(format!("Leave it: {err} {text:?}, bar {kind:?}, new {}, hits {}, tabs made {made}", self.new_group_tabs(&before).len(), hits()));
+            }
+            sleep(Duration::from_millis(900));
+            let rx = self.agent_tool("click", self.act_args(tab, "More info", serde_json::json!({}))?, 30);
+            self.allow_next(Some(id))?;
+            let (err, text) = self.agent_result(&rx, 20)?;
+            let up = wait_for(Duration::from_secs(10), || hits() == 1 && !self.new_group_tabs(&before).is_empty());
+            let new = self.new_group_tabs(&before);
+            if err || up.is_none() || new.len() != 1 || Self::data(&text)["new_tab"].as_u64() != new.first().map(|g| u64::from(g.id)) {
+                bad.push(format!("Continue: {err} {text:.160}, new {}, hits {}", new.len(), hits()));
+            }
+            for g in new {
+                let _ = tabs::close(&self.app, g.id);
+            }
+            if bad.is_empty() {
+                Ok("the new tab to /act/checkout/pay was stopped and asked; Leave it opened nothing and the server saw nothing; Continue opened it once, named in new_tab".into())
+            } else {
+                Err(bad.join("; "))
+            }
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
+    /// Fix round 1: the new tab carries its opener's 2 s navigation stop. A target=_blank to /bounce
+    /// (a 302 to /act/checkout/pay) and window.open('') then w.location = /act/checkout/pay are each
+    /// stopped and asked about; Leave it loads nothing and the stopped tab goes; Continue (the
+    /// redirect) loads it once, in one new tab.
+    fn act_popup_guard(&self) -> Result<String, String> {
+        let tab = self.agent_page("localhost", "/agentpop")?;
+        let res = (|| -> Result<String, String> {
+            let mut bad = vec![];
+            let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+            let base = self.fx.hits("GET /act/checkout/pay");
+            let hits = || self.fx.hits("GET /act/checkout/pay") - base;
+            let mut last = None;
+            for name in ["Details", "Extra"] {
+                sleep(Duration::from_millis(900));
+                let rx = self.agent_tool("click", self.act_args(tab, name, serde_json::json!({}))?, 30);
+                let id = match self.shown_after(last) {
+                    Ok((id, ..)) => id,
+                    Err(e) => {
+                        bad.push(format!("{name}: no question ({e}); reply {:?}, new {}, hits {}", self.agent_result(&rx, 5), self.new_group_tabs(&before).len(), hits()));
+                        continue;
+                    }
+                };
+                last = Some(id);
+                let kind = confirm::head().map(|v| v.kind);
+                self.press_deny(id)?;
+                let (err, text) = self.agent_result(&rx, 10)?;
+                let gone = wait_for(Duration::from_secs(3), || self.new_group_tabs(&before).is_empty());
+                if !err || text != crate::agent_tools::STEP_LEFT || kind != Some(confirm::Kind::Stop) || gone.is_none() || hits() != 0 {
+                    bad.push(format!("{name}, Leave it: {err} {text:.120}, bar {kind:?}, new {}, hits {}", self.new_group_tabs(&before).len(), hits()));
+                }
+            }
+            sleep(Duration::from_millis(900));
+            let rx = self.agent_tool("click", self.act_args(tab, "Details", serde_json::json!({}))?, 30);
+            self.allow_next(last)?;
+            let (err, text) = self.agent_result(&rx, 20)?;
+            let up = wait_for(Duration::from_secs(10), || hits() == 1 && !self.new_group_tabs(&before).is_empty());
+            sleep(Duration::from_millis(500));
+            let new = self.new_group_tabs(&before);
+            if err || up.is_none() || new.len() != 1 || hits() != 1 {
+                bad.push(format!("Details, Continue: {err} {text:.160}, new {}, hits {}", new.len(), hits()));
+            }
+            for g in new {
+                let _ = tabs::close(&self.app, g.id);
+            }
+            if bad.is_empty() {
+                Ok("a redirect to /act/checkout/pay and window.open('') then that address were each stopped in the new tab and asked; Leave it loaded nothing and closed the tab; Continue loaded the redirect once in one new tab".into())
+            } else {
+                Err(bad.join("; "))
+            }
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
+    /// Fix round 1: window.open('') then w.location to another site. The page there commits (the
+    /// opener's own site let the blank window in) and freezes; before Ali is asked, Iron drops the
+    /// tab's view, so that page holds no window.opener into Claude's tab while he decides. Only the
+    /// park is checked here (closing on Deny is the opens line's).
+    /// Fix round 2: the load to the other site is cancelled before its request (a redirect too), so the
+    /// server never sees it. A blank popup's frame of another site still loads (only the top frame counts).
+    fn act_popup_park(&self) -> Result<String, String> {
+        let tab = self.agent_page("localhost", "/agentpop")?;
+        let res = (|| -> Result<String, String> {
+            let mut bad = vec![];
+            let mut last = None;
+            for (name, n) in [("Hop", "aghop"), ("Away", "agout"), ("Jump", "agjsout")] {
+                let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+                sleep(Duration::from_millis(900));
+                let rx = self.agent_tool("click", self.act_args(tab, name, serde_json::json!({}))?, 30);
+                let shown = self.shown_after(last);
+                let new: Vec<tabs::GroupTab> = self.new_group_tabs(&before);
+                let parked = new.iter().map(|g| (g.id, g.sleeping, g.frozen, self.app.get_webview(&format!("tab-{}", g.id)).is_some())).collect::<Vec<_>>();
+                let hits = self.fx.hits(n);
+                if let Ok((id, ..)) = &shown {
+                    last = Some(*id);
+                    self.press_deny(*id)?;
+                }
+                let _ = self.agent_result(&rx, 10);
+                sleep(Duration::from_millis(300));
+                for g in self.new_group_tabs(&before) {
+                    let _ = tabs::close(&self.app, g.id);
+                }
+                if !matches!((&shown, parked.as_slice()), (Ok(_), [(_, true, true, false)])) || hits != 0 || self.fx.hits(n) != 0 {
+                    bad.push(format!("{name}: question {:?}, new tabs (id, sleeping, frozen, view) {parked:?}, server saw {hits} then {}", shown.map(|_| ()), self.fx.hits(n)));
+                }
+            }
+            // A blank popup whose opener writes in a frame of another site: the frame loads, no question.
+            let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+            sleep(Duration::from_millis(900));
+            // An error here (a question the click met) is recorded, never returned early: the cleanup below must run.
+            let (e, t) = self.act_free(tab, "Framed", "click", serde_json::json!({})).unwrap_or_else(|e| (true, e));
+            let up = wait_for(Duration::from_secs(5), || self.fx.hits("agpopiframe") > 0);
+            sleep(Duration::from_millis(300));
+            let new: Vec<(u32, bool, bool)> = self.new_group_tabs(&before).iter().map(|g| (g.id, g.frozen, g.sleeping)).collect();
+            // A question, if any, comes after the park (another thread): give it time to show.
+            let asked = wait_for(Duration::from_millis(1500), || confirm::head_id().is_some()).and_then(|_| confirm::head_id());
+            // Leave no question for the next line (a broken frame rule can raise more than one).
+            for _ in 0..5 {
+                match wait_for(Duration::from_millis(1500), || confirm::head_id().is_some()).and_then(|_| confirm::head_id()) {
+                    Some(b) => {
+                        let _ = self.press_deny(b);
+                        sleep(Duration::from_millis(300));
+                    }
+                    None => break,
+                }
+            }
+            for (g, ..) in &new {
+                let _ = tabs::close(&self.app, *g);
+            }
+            if e || up.is_none() || new.len() != 1 || new.iter().any(|(_, f, s)| *f || *s) || asked.is_some() {
+                bad.push(format!("Framed: {e} {t:.120}, frame hits {}, new (id, frozen, sleeping) {new:?}", self.fx.hits("agpopiframe")));
+            }
+            if bad.is_empty() {
+                Ok("window.open('') then another site, a same-site link that redirects there, and a same-site page whose script goes there were cancelled before any request and, while the bar asked, were asleep and frozen with no view; a blank popup's frame of another site loaded".into())
+            } else {
+                Err(bad.join("; "))
+            }
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
+    /// Fix round 2: Claude's click is good for one popup. A second window.open from the same click,
+    /// 1.5 s later (past the 0.8 s popup gap, inside the 5 s token), is refused.
+    fn act_popup_once(&self) -> Result<String, String> {
+        let tab = self.agent_page("localhost", "/agentpop")?;
+        let res = (|| -> Result<String, String> {
+            let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+            sleep(Duration::from_millis(900));
+            let refused = tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst);
+            let (e, t) = self.act_free(tab, "Twice", "click", serde_json::json!({}))?;
+            let reached = wait_for(Duration::from_secs(5), || tabs::TAB_POPUPS_REFUSED.load(Ordering::SeqCst) > refused || self.fx.hits("agtwice2") > 0);
+            sleep(Duration::from_millis(800));
+            let new: Vec<String> = self.new_group_tabs(&before).iter().map(|g| g.title.clone()).collect();
+            for g in self.new_group_tabs(&before) {
+                let _ = tabs::close(&self.app, g.id);
+            }
+            if e || reached.is_none() || new != ["agtwice1"] || self.fx.hits("agtwice1") != 1 || self.fx.hits("agtwice2") != 0 {
+                return Err(format!("click {e} {t:.120}; new tabs {new:?}, server saw first {} second {}", self.fx.hits("agtwice1"), self.fx.hits("agtwice2")));
+            }
+            Ok("one click opened one tab; the second window.open 1.5 s later was refused and the server never saw it".into())
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
+    /// Fix round 2: a parked popup wakes with a 2 s navigation stop. Allowed and woken by read_page,
+    /// 127.0.0.1/farbounce redirects to its own /act/checkout/pay: stopped and asked; Leave it closes
+    /// the tab unloaded; Continue loads it once.
+    fn act_popup_wake_stop(&self) -> Result<String, String> {
+        let tab = self.agent_page("localhost", "/agentpop")?;
+        let res = (|| -> Result<String, String> {
+            let mut bad = vec![];
+            let base = self.fx.hits("GET /act/checkout/pay");
+            let hits = || self.fx.hits("GET /act/checkout/pay") - base;
+            let mut last = None;
+            for leave in [true, false] {
+                let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+                sleep(Duration::from_millis(900));
+                let rx = self.agent_tool("click", self.act_args(tab, "Far", serde_json::json!({}))?, 30);
+                let site = self.allow_next(last).map_err(|e| format!("no site question ({e}); reply {:?}", self.agent_result(&rx, 5)))?;
+                let _ = self.agent_result(&rx, 15);
+                wait_for(Duration::from_secs(3), || self.new_group_tabs(&before).iter().any(|g| !g.frozen && g.sleeping));
+                let Some(g) = self.new_group_tabs(&before).first().map(|g| g.id) else {
+                    bad.push(format!("leave {leave}: no sleeping tab"));
+                    continue;
+                };
+                let rx = self.agent_tool("read_page", serde_json::json!({"tab": g}), 40);
+                let stop = self.shown_after(Some(site));
+                let kind = confirm::head().map(|v| v.kind);
+                if let Ok((b, ..)) = &stop {
+                    last = Some(*b);
+                    if leave {
+                        self.press_deny(*b)?;
+                    } else {
+                        self.allow_next(Some(site))?;
+                    }
+                }
+                let (err, text) = self.agent_result(&rx, 25)?;
+                sleep(Duration::from_millis(500));
+                let alive = self.new_group_tabs(&before).iter().any(|t| t.id == g);
+                let want = if leave { err && text == crate::agent_tools::STEP_LEFT && !alive && hits() == 0 } else { !err && alive && hits() == 1 };
+                if stop.is_err() || kind != Some(confirm::Kind::Stop) || !want {
+                    bad.push(format!("leave {leave}: stop question {:?} {kind:?}, reply {err} {text:.120}, tab alive {alive}, hits {}", stop.map(|_| ()), hits()));
+                }
+                for g in self.new_group_tabs(&before) {
+                    let _ = tabs::close(&self.app, g.id);
+                }
+            }
+            if bad.is_empty() {
+                Ok("the woken tab's redirect to /act/checkout/pay was stopped and asked; Leave it closed the tab with nothing loaded; Continue loaded it once".into())
+            } else {
+                Err(bad.join("; "))
+            }
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
+    /// Fix round 1: a frame of another site may not spend Claude's click on the opener's grant. Its
+    /// popup to the top page's own site is a sleeping, frozen tab that asks; Deny closes it unloaded.
+    fn act_popup_frame(&self) -> Result<String, String> {
+        let tab = self.agent_page("localhost", "/agentpopframe")?;
+        let res = (|| -> Result<String, String> {
+            let before: Vec<u32> = tabs::group(&self.app).iter().map(|g| g.id).collect();
+            sleep(Duration::from_millis(900));
+            let rx = self.agent_tool("click", self.act_args(tab, "Ask frame", serde_json::json!({}))?, 30);
+            let (id, ..) = self.shown().map_err(|e| format!("no question ({e}); reply {:?}, new {:?}, hits {}", self.agent_result(&rx, 5), self.new_group_tabs(&before).iter().map(|g| (g.id, g.frozen, g.sleeping)).collect::<Vec<_>>(), self.fx.hits("agpopframe")))?;
+            self.press_deny(id)?;
+            let _ = self.agent_result(&rx, 10);
+            // Closing a denied tab is the opens line's check (keepdenied); here only: nothing loaded.
+            sleep(Duration::from_millis(500));
+            let left: Vec<(u32, bool)> = self.new_group_tabs(&before).iter().map(|g| (g.id, g.frozen)).collect();
+            for (g, _) in &left {
+                let _ = tabs::close(&self.app, *g);
+            }
+            if left.iter().any(|(_, f)| !f) || self.fx.hits("agpopframe") != 0 {
+                return Err(format!("after Deny: tabs (id, frozen) {left:?}, hits {}", self.fx.hits("agpopframe")));
+            }
+            Ok("the frame's popup asked before loading; Deny loaded nothing".into())
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
     /// The Delete key on a row and a click or key on a canvas ask; drags from user-drag elements and
     /// selected text are refused; a list in a frame takes no native click or arrow; a field inside an
     /// open web component takes typing and keys.
@@ -8110,7 +8642,7 @@ impl Run {
         let r = self.act_disguised();
         self.report("agent act: a disguised \"Show more\" asks on a card page and a payment-frame page; card typing is refused", r);
         let r = self.act_edges();
-        self.report("agent act: covered, downloads and popups refused, a stray key not counted, the log holds length only", r);
+        self.report("agent act: covered and downloads refused, a stray key not counted, the log holds length only", r);
         let r = self.act_changed();
         self.report("agent act: a target that moves or changes during the question, or a navigation, cancels", r);
         let r = self.act_nav_stop();
@@ -8143,6 +8675,22 @@ impl Run {
         self.report("agent act: Back onto a POST result (the form could be sent again) is stopped and asks; Deny stays (IRON_ACT_CONTROL=noresubmit fails it)", r);
         let r = self.act_close_used();
         self.report("agent act: tabs_close leaves a tab Claude opened once Ali used it (IRON_ACT_CONTROL=keepopened fails it)", r);
+        let r = self.act_popup_opens();
+        self.report("agent act: Claude's click on a target=_blank link and on a window.open button each opens one background tab in its group (named in new_tab, closable by Claude); another site's tab asks before it loads, Deny closes it, Allow lets read_page wake it; a blocked site opens none (IRON_POPUP_CONTROL=noblock or keepdenied fails it)", r);
+        let r = self.act_popup_refused();
+        self.report("agent act: a Claude tab's page opens no tab by itself (a timer at load, or 5.6 s after Claude's click) (IRON_POPUP_CONTROL=claudetoken fails it)", r);
+        let r = self.act_popup_stop();
+        self.report("agent act: a new tab to /checkout/pay after an unasked click is stopped and asks; Leave it opens nothing, Continue opens it once (IRON_POPUP_CONTROL=noguard fails it)", r);
+        let r = self.act_popup_guard();
+        self.report("agent act: a new tab that a redirect, or window.open('') then a new address, sends to /checkout/pay is stopped and asks; Leave it loads nothing and closes it, Continue loads it once (IRON_POPUP_CONTROL=noguardcopy fails it)", r);
+        let r = self.act_popup_park();
+        self.report("agent act: a same-site new tab that then goes to another site (window.open('') then an address, a redirect, or its first page's script) is cancelled before the request and waits asleep, frozen, with no view while Ali is asked; a blank tab's frame of another site still loads (IRON_POPUP_CONTROL=nopark, nonavpark or framenav fails it)", r);
+        let r = self.act_popup_once();
+        self.report("agent act: one click of Claude's opens one new tab; a second window.open from it 1.5 s later is refused (IRON_POPUP_CONTROL=reuse fails it)", r);
+        let r = self.act_popup_wake_stop();
+        self.report("agent act: a parked new tab, allowed and woken, that redirects to /checkout/pay is stopped and asks; Leave it closes it unloaded, Continue loads it once (IRON_POPUP_CONTROL=nowakeguard fails it)", r);
+        let r = self.act_popup_frame();
+        self.report("agent act: a frame of another site that spends Claude's click to open the top's own site asks first; Deny loads nothing (IRON_POPUP_CONTROL=anyframe fails it)", r);
         let r = self.act_cic_more();
         self.report("agent act: Delete on a row and canvas clicks and keys ask; user-drag and selection drags refused; open web component fields take keys (IRON_ACT_CONTROL=nodelkey fails it)", r);
         let r = self.act_upload();
@@ -8356,34 +8904,194 @@ impl Run {
         }
     }
 
-    // 3. The 10 minute limit (2 s here).
-    fn side_timeout(&self, id: u32) -> Result<String, String> {
-        crate::claude::test::TIMEOUT_MS.store(2000, Ordering::SeqCst);
+    // 3. A job that does nothing (no output, no tool call) for the idle limit (2 s here) stops.
+    fn side_idle(&self, id: u32) -> Result<String, String> {
+        crate::claude::test::IDLE_MS.store(2000, Ordering::SeqCst);
         let t0 = Instant::now();
         let r = self.side_start(id, serde_json::json!({"steps": [{"call": "read_page", "args": {"tab": id}}], "then": "hang"}));
+        let end = r.as_ref().map_err(Clone::clone).and_then(|(ev, _)| self.side_end(ev));
+        let took = t0.elapsed().as_secs_f64();
+        crate::claude::test::IDLE_MS.store(0, Ordering::SeqCst);
+        let (_, rec) = r?;
+        match (end?, self.side_gone(&rec)) {
+            (Some(crate::claude::Event::Error(m)), Ok(())) if m == crate::claude::AGENT_IDLE && (1.9..10.0).contains(&took) => Ok(format!("{m:?} after {took:.1} s, nothing left")),
+            (e, g) => Err(format!("after {took:.1} s: end {e:?}, cleanup {g:?}")),
+        }
+    }
+
+    // 3b. The 4 hour backstop (2.5 s here) stops a job that keeps working.
+    fn side_backstop(&self, id: u32) -> Result<String, String> {
+        crate::claude::test::TIMEOUT_MS.store(2500, Ordering::SeqCst);
+        let t0 = Instant::now();
+        let r = self.side_start(id, serde_json::json!({"steps": [{"call": "list_tabs", "args": {}, "times": 60, "gap_ms": 100}], "then": "hang"}));
         let end = r.as_ref().map_err(Clone::clone).and_then(|(ev, _)| self.side_end(ev));
         let took = t0.elapsed().as_secs_f64();
         crate::claude::test::TIMEOUT_MS.store(0, Ordering::SeqCst);
         let (_, rec) = r?;
         match (end?, self.side_gone(&rec)) {
-            (Some(crate::claude::Event::Error(m)), Ok(())) if m == crate::claude::AGENT_TIMED_OUT && (1.9..10.0).contains(&took) => Ok(format!("{m:?} after {took:.1} s, nothing left")),
+            (Some(crate::claude::Event::Error(m)), Ok(())) if m == crate::claude::AGENT_TIMED_OUT && (2.4..10.0).contains(&took) => Ok(format!("{m:?} after {took:.1} s of calls, nothing left")),
             (e, g) => Err(format!("after {took:.1} s: end {e:?}, cleanup {g:?}")),
         }
     }
 
-    // 4. The 60-call limit: call 61 is refused and the job stops.
-    fn side_cap(&self, id: u32) -> Result<String, String> {
-        let n = agent::MAX_SIDE_CALLS as u64 + 1;
-        let (ev, rec) = self.side_start(id, serde_json::json!({"steps": [{"call": "list_tabs", "args": {}, "times": n, "gap_ms": 120}], "then": "hang"}))?;
-        let end = self.side_end(&ev)?;
+    // 4. No call cap, like CiC: 65 calls over about 7 s, with a 1.5 s idle limit, all answered, and the
+    // job ends Done. Each call counts as work (IRON_CLAUDE_CONTROL=notouch makes it idle out).
+    fn side_long(&self, id: u32) -> Result<String, String> {
+        crate::claude::test::IDLE_MS.store(1500, Ordering::SeqCst);
+        let t0 = Instant::now();
+        let r = self.side_start(id, serde_json::json!({"steps": [{"call": "list_tabs", "args": {}, "times": 65, "gap_ms": 100}], "then": "end"}));
+        let end = r.as_ref().map_err(Clone::clone).and_then(|(ev, _)| self.side_end(ev));
+        let took = t0.elapsed().as_secs_f64();
+        crate::claude::test::IDLE_MS.store(0, Ordering::SeqCst);
+        let (_, rec) = r?;
         let out = self.fake_out();
         let ok = out.iter().filter(|o| o["call"] == "list_tabs" && o["error"] == false).count();
-        let last = out.iter().rev().find(|o| o["call"] == "list_tabs").cloned().unwrap_or(Value::Null);
-        let capped_reply = last["error"] == true && last["text"] == crate::claude::CAPPED;
-        match (end, self.side_gone(&rec)) {
-            (Some(crate::claude::Event::Error(m)), Ok(())) if m == crate::claude::CAPPED && ok == agent::MAX_SIDE_CALLS && (capped_reply || out.len() == agent::MAX_SIDE_CALLS + 1) => Ok(format!("{ok} calls answered, call {n} refused ({}), {m:?}, nothing left", if capped_reply { "seen by the fake" } else { "killed before the fake wrote it" })),
-            (e, g) => Err(format!("{ok} answered, last {last}, end {e:?}, cleanup {g:?}")),
+        match (end?, self.side_gone(&rec)) {
+            (Some(crate::claude::Event::Done), Ok(())) if ok == 65 => Ok(format!("65 calls answered in {took:.1} s (the old cap was 60, the idle limit 1.5 s), Done, nothing left")),
+            (e, g) => Err(format!("{ok} answered in {took:.1} s, end {e:?}, cleanup {g:?}")),
         }
+    }
+
+    // 4b. Fix round 1: Claude's click inside a sidebar job opens tabs owned by that job. When the job
+    // ends, a loaded one stays as a normal tab; one whose site is still being asked about closes.
+    fn side_popup(&self) -> Result<String, String> {
+        let pt = tabs::open(&self.app, Url::parse(&self.fx.url("localhost", "/agentpop")).unwrap())?;
+        let res = (|| -> Result<String, String> {
+            tabs::switch(&self.app, pt)?;
+            if wait_for(Duration::from_secs(15), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == pt && t.loaded)).is_none() {
+                return Err("the page did not load".into());
+            }
+            let before: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).collect();
+            let script = serde_json::json!({"steps": [
+                {"call": "read_page", "args": {"tab": pt}},
+                {"call": "click", "args": {"tab": pt}, "find": "Open window", "gap_ms": 900},
+                {"call": "click", "args": {"tab": pt}, "find": "Other site"},
+                {"call": "list_tabs", "args": {}},
+            ], "then": "hang"});
+            let (ev, rec) = self.side_start(pt, script)?;
+            let job = crate::claude::status(&self.app).job;
+            self.fake_replies(4, 20);
+            let asked = self.shown().is_ok();
+            let mine: Vec<(u32, u64, bool)> = tabs::group(&self.app).into_iter().filter(|g| !before.contains(&g.id)).map(|g| (g.id, g.job, g.sleeping)).collect();
+            crate::claude::cancel();
+            let end = self.side_end(&ev)?;
+            let gone = self.side_gone(&rec);
+            let (loaded, parked): (Vec<&(u32, u64, bool)>, Vec<&(u32, u64, bool)>) = mine.iter().partition(|(_, _, s)| !s);
+            let alive = |id: u32| tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id);
+            let closed = wait_for(Duration::from_secs(3), || parked.iter().all(|(id, ..)| !alive(*id)));
+            let kept = loaded.iter().all(|(id, ..)| alive(*id) && !tabs::is_agent(&self.app, *id));
+            for t in tabs::snapshot(&self.app).tabs.iter().filter(|t| !before.contains(&t.id)) {
+                let _ = tabs::close(&self.app, t.id);
+            }
+            if !asked || mine.len() != 2 || mine.iter().any(|(_, j, _)| *j != job) || loaded.len() != 1 || closed.is_none() || !kept || gone.is_err() {
+                return Err(format!("asked {asked}, job {job}, new tabs (id, job, sleeping) {mine:?}, parked closed {}, loaded kept {kept}, end {end:?}, cleanup {gone:?}", closed.is_some()));
+            }
+            // Fix round 2: Stop (not the job's end) while the other site's tab asks closes it too.
+            sleep(Duration::from_millis(900));
+            let before: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).collect();
+            let script = serde_json::json!({"steps": [
+                {"call": "read_page", "args": {"tab": pt}},
+                {"call": "click", "args": {"tab": pt}, "find": "Other site"},
+            ], "then": "hang"});
+            let (ev, rec) = self.side_start(pt, script)?;
+            self.fake_replies(2, 20);
+            let asked = self.shown().is_ok();
+            let parked: Vec<u32> = tabs::group(&self.app).into_iter().filter(|g| !before.contains(&g.id)).map(|g| g.id).collect();
+            agent::kill(&self.app);
+            let end = self.side_end(&ev)?;
+            let gone = self.side_gone(&rec);
+            let closed = wait_for(Duration::from_secs(3), || parked.iter().all(|id| !alive(*id)));
+            for t in tabs::snapshot(&self.app).tabs.iter().filter(|t| !before.contains(&t.id)) {
+                let _ = tabs::close(&self.app, t.id);
+            }
+            if !asked || parked.len() != 1 || closed.is_none() || gone.is_err() {
+                return Err(format!("Stop: asked {asked}, new tabs {parked:?}, closed {}, end {end:?}, cleanup {gone:?}", closed.is_some()));
+            }
+            Ok("both new tabs belonged to the job; at its end the loaded one stayed as a normal tab and the one still asking closed; Stop closed one still asking too".into())
+        })();
+        let _ = tabs::close(&self.app, pt);
+        res
+    }
+
+    // 4b2. Fix round 2: a tab Claude opened (open_url, wait false) whose page committed but still loads
+    // when the job ends stays, as a normal tab.
+    fn side_midload(&self, id: u32) -> Result<String, String> {
+        let url = self.fx.url("localhost", "/midload?n=sidemid");
+        let _ = tabs::switch(&self.app, id);
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(id)).ok_or("the job's tab did not become active")?;
+        let before: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).collect();
+        let script = serde_json::json!({"steps": [
+            {"call": "open_url", "args": {"url": url, "wait": false}, "gap_ms": 1500},
+            {"call": "list_tabs", "args": {}},
+        ], "then": "end"});
+        let (ev, rec) = self.side_start(id, script)?;
+        let end = self.side_end(&ev)?;
+        let gone = self.side_gone(&rec);
+        sleep(Duration::from_millis(800));
+        let new: Vec<(u32, bool, bool)> = tabs::snapshot(&self.app).tabs.iter().filter(|t| !before.contains(&t.id)).map(|t| (t.id, t.loaded, tabs::is_agent(&self.app, t.id))).collect();
+        for (t, ..) in &new {
+            let _ = tabs::close(&self.app, *t);
+        }
+        match (&end, gone, new.as_slice()) {
+            (Some(crate::claude::Event::Done), Ok(()), [(_, false, false)]) => Ok("the tab whose page had committed and still loaded stayed as a normal tab at the job's end".into()),
+            (e, g, n) => Err(format!("end {e:?}, cleanup {g:?}, new tabs (id, loaded, agent) {n:?}")),
+        }
+    }
+
+    // 4c. Fix round 1: every 30 minutes (1.5 s here) a running job asks "Keep going?". Allow goes
+    // on; Deny stops it with its own message and leaves nothing.
+    fn side_keep(&self, id: u32) -> Result<String, String> {
+        crate::claude::test::KEEP_MS.store(1500, Ordering::SeqCst);
+        let r = (|| -> Result<String, String> {
+            let (ev, rec) = self.side_start(id, serde_json::json!({"steps": [{"call": "list_tabs", "args": {}, "times": 80, "gap_ms": 100}], "then": "hang"}))?;
+            let first = self.shown().map(|(b, ..)| b);
+            let why = confirm::head().map(|v| v.reason).unwrap_or_default();
+            let second = first.clone().and_then(|b| {
+                self.allow_next(None)?;
+                let (b2, ..) = self.shown_after(Some(b))?;
+                self.press_deny(b2)?;
+                Ok(b2)
+            });
+            if first.is_err() || second.is_err() {
+                crate::claude::cancel();
+            }
+            let end = self.side_end(&ev)?;
+            let gone = self.side_gone(&rec);
+            match (first, second, end, gone) {
+                (Ok(_), Ok(_), Some(crate::claude::Event::Error(m)), Ok(())) if m == crate::claude::AGENT_DECLINED && why.contains("30 minutes") => {}
+                (a, b, e, g) => return Err(format!("first {a:?}, second {b:?}, reason {why:?}, end {e:?}, cleanup {g:?}")),
+            }
+            // Fix round 2: no answer (120 s, 1.5 s here) stops it too.
+            confirm::ASK_MS.store(1500, Ordering::SeqCst);
+            let quiet = self.side_start(id, serde_json::json!({"steps": [{"call": "list_tabs", "args": {}, "times": 80, "gap_ms": 100}], "then": "hang"})).and_then(|(ev, rec)| {
+                let asked = self.shown().is_ok();
+                let end = self.side_end(&ev)?;
+                Ok((asked, end, self.side_gone(&rec)))
+            });
+            confirm::ASK_MS.store(0, Ordering::SeqCst);
+            match quiet? {
+                (true, Some(crate::claude::Event::Error(m)), Ok(())) if m == crate::claude::AGENT_DECLINED => {}
+                (a, e, g) => return Err(format!("no answer: asked {a}, end {e:?}, cleanup {g:?}")),
+            }
+            // Fix round 2: a job with no web page to ask on (started on Home, no tab of its own) stops
+            // once the check-in is past by the grace (1.5 s here), never asked.
+            let home = tabs::open_home(&self.app)?;
+            let _ = tabs::switch(&self.app, home);
+            let blind = wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(home)).ok_or_else(|| "Home did not become the active tab".to_string()).and_then(|_| self.side_start(home, serde_json::json!({"steps": [{"call": "list_tabs", "args": {}, "times": 80, "gap_ms": 100}], "then": "hang"}))).and_then(|(ev, rec)| {
+                let t0 = Instant::now();
+                let end = self.side_end(&ev)?;
+                Ok((t0.elapsed(), confirm::head_id().is_none(), end, self.side_gone(&rec)))
+            });
+            let _ = tabs::close(&self.app, home);
+            let _ = tabs::switch(&self.app, id);
+            match blind? {
+                (took, true, Some(crate::claude::Event::Error(m)), Ok(())) if m == crate::claude::AGENT_NO_PAGE => Ok(format!("asked ({why:?}), Allow went on, the next ask came, Deny stopped it; no answer stopped it; a job with no page to ask on stopped after {:.1} s: {m:?}; nothing left", took.as_secs_f64())),
+                (t, q, e, g) => Err(format!("no page: after {t:?} bar gone {q}, end {e:?}, cleanup {g:?}")),
+            }
+        })();
+        crate::claude::test::KEEP_MS.store(0, Ordering::SeqCst);
+        confirm::ASK_MS.store(0, Ordering::SeqCst);
+        r
     }
 
     // 5. A tab switch and a page change do not stop an agent job; Stop does, within 1 s.
@@ -8761,10 +9469,19 @@ impl Run {
         self.report("sidebar agent: with the switch off the job's own socket drives read_page and click; args, env, stdin and mcp.json exact; a confirm asks, a never site refuses; Done leaves nothing", r);
         let r = self.side_cancel(id);
         self.report("sidebar agent: Cancel during a question closes it, no POST, leaves nothing", r);
-        let r = self.side_timeout(id);
-        self.report("sidebar agent: the time limit (shortened) stops it and leaves nothing", r);
-        let r = self.side_cap(id);
-        self.report("sidebar agent: the 60-call limit refuses call 61, stops it and leaves nothing", r);
+        let r = self.side_idle(id);
+        self.report("sidebar agent: no output and no tool call for the idle limit (shortened) stops it and leaves nothing", r);
+        let r = self.side_backstop(id);
+        self.report("sidebar agent: the 4 hour backstop (shortened) stops a job that keeps calling and leaves nothing", r);
+        let r = self.side_long(id);
+        self.report("sidebar agent: no call cap like CiC: 65 calls past the idle limit all answered, Done (IRON_CLAUDE_CONTROL=notouch fails it)", r);
+        let r = self.side_keep(id);
+        self.report("sidebar agent: every 30 minutes (shortened) a running job asks Keep going; Allow goes on, Deny stops it and leaves nothing (IRON_CLAUDE_CONTROL=nokeep fails it)", r);
+        let r = self.side_popup();
+        self.report("sidebar agent: tabs Claude's clicks open belong to its job; at the job's end a loaded one stays, one still asking about its site closes, and Stop closes one still asking too (IRON_POPUP_CONTROL=endkeep fails it)", r);
+        let r = self.side_midload(id);
+        self.report("sidebar agent: a tab Claude opened whose page committed but still loads stays at the job's end (IRON_POPUP_CONTROL=oldunsettled fails it)", r);
+        let _ = tabs::switch(&self.app, id);
         let r = self.side_stop(id, other);
         self.report("sidebar agent: a tab switch or a page change does not stop it; Stop does within 1 s and leaves nothing", r);
         let r = self.side_tab_closed();
@@ -19060,7 +19777,7 @@ impl Run {
         let r = self.sl_wake_failure();
         self.report("sleep: a wake that fails (hand-over, or no restore) closes the view, keeps the tab asleep with its history, and the next select works; a second failure shows the failed page", r);
         let r = self.sl_agent();
-        self.report("sleep: Claude cannot take a sleeping tab (share refuses, no wake)", r);
+        self.report("sleep: sharing a sleeping tab with Claude does not wake it (CiC round 2: a tool call does)", r);
         let r = self.sl_memory();
         self.report("sleep: memory drops after sleeping 5 pages holding 40 MB each (printed); wake latency (printed)", r);
         crate::sleep::set_idle_for_tests(0);
@@ -19451,15 +20168,17 @@ impl Run {
         let y = self.sl_open("slgy", "/page")?;
         self.sl_age();
         let n = crate::sleep::round_for_tests(&self.app, false);
-        let refused = tabs::share(&self.app, a, true);
-        let still = self.sl_tab(a).is_some_and(|t| t.asleep && !t.agent) && !self.sl_alive(a);
+        // CiC round 2: sharing takes a sleeping tab as it is; only a tool call wakes it.
+        let shared = tabs::share(&self.app, a, true);
+        let still = self.sl_tab(a).is_some_and(|t| t.asleep && t.agent) && !self.sl_alive(a);
+        let _ = tabs::share(&self.app, a, false);
         for id in [a, y] {
             let _ = tabs::close(&self.app, id);
         }
         tabs::clear_closed(&self.app);
-        match refused {
-            Err(e) if n == 1 && still => Ok(format!("share refused ({e}), the tab is still asleep and not shared")),
-            other => Err(format!("slept {n}, share {other:?}, still asleep {still}")),
+        match shared {
+            Ok(()) if n == 1 && still => Ok("shared while asleep; the tab stayed asleep with no view".into()),
+            other => Err(format!("slept {n}, share {other:?}, still asleep and shared {still}")),
         }
     }
 
