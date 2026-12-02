@@ -266,6 +266,29 @@ pub fn remove_where(app: &AppHandle, pick: impl Fn(&str) -> bool + Send + 'stati
     rx.recv_timeout(crate::borrow::COPY_TIMEOUT).map_err(|_| ())
 }
 
+/// Is a cookie with this `domain` one of site `key`'s (sitedata.rs `site_key`, the registrable domain)?
+fn in_site(domain: &str, key: &str) -> bool {
+    super::sitedata::site_key(domain.trim_start_matches('.')).is_some_and(|k| k == key)
+}
+
+/// How many cookies in the running profile's store belong to site `key` (site info panel). Values are never read.
+/// Off the main thread; at most 10 s.
+pub fn count_site(app: &AppHandle, key: String) -> Result<usize, ()> {
+    let (tx, rx) = channel::<usize>();
+    app.run_on_main_thread(move || {
+        let Some(cs) = MainThreadMarker::new().and_then(store) else { return };
+        let done = RcBlock::new(move |all: std::ptr::NonNull<objc2_foundation::NSArray<NSHTTPCookie>>| {
+            // SAFETY: WebKit passes a valid array for the duration of the call.
+            let n = unsafe { all.as_ref() }.iter().filter(|c| in_site(&c.domain().to_string(), &key)).count();
+            let _ = tx.send(n);
+        });
+        // SAFETY: main thread.
+        unsafe { cs.getAllCookies(&done) };
+    })
+    .map_err(|_| ())?;
+    rx.recv_timeout(Duration::from_secs(10)).map_err(|_| ())
+}
+
 /// Selftest: make a fresh non-persistent store for `set_checked` (`on`), or drop it.
 #[cfg(feature = "selftest")]
 pub fn test_store(app: &AppHandle, on: bool) {
@@ -693,4 +716,20 @@ pub fn delete_for_test(app: &AppHandle, want: &[(&str, &str)]) -> usize {
         }
     });
     rx.recv_timeout(Duration::from_secs(10)).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::in_site;
+
+    #[test]
+    fn a_cookie_counts_for_its_registrable_domain_only() {
+        for d in ["example.com", ".example.com", "www.example.com", ".sub.example.com", "EXAMPLE.com."] {
+            assert!(in_site(d, "example.com"), "{d}");
+        }
+        for d in ["example.org", "notexample.com", "example.com.evil.com", "", ".", "com"] {
+            assert!(!in_site(d, "example.com"), "{d}");
+        }
+        assert!(in_site("localhost", "localhost") && !in_site("a.localhost", "localhost"));
+    }
 }

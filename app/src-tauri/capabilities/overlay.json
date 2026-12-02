@@ -11,6 +11,8 @@
     "allow-site-perms",
     "allow-site-perm-set",
     "allow-site-perm-reset",
+    "allow-site-info",
+    "allow-site-data-clear",
     "allow-qr-code",
     "allow-qr-copy",
     "allow-qr-save",

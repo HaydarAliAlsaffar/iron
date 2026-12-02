@@ -1,8 +1,9 @@
 <script lang="ts">
   // The site info panel: what this site may use (camera, microphone), a Reset button, and the list of
-  // every site with a saved choice. Words and sites come from Rust and show as text only; the site key
+  // every site with a saved choice, the connection line and the site's cookies (Delete site data). Words and sites come from Rust and show as text only; the site key
   // sent back is the one Rust gave (Rust checks it again).
   import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
 
   let { tab }: { tab: number | null } = $props();
   type Entry = { site: string; perm: string; decision: string };
@@ -12,6 +13,11 @@
     ['microphone', 'Microphone'],
   ] as const;
   let info = $state<Info>({ site: null, all: [] });
+  type Site = { connection: string | null; issuer: string | null; site: string | null; cookies: number | null; token: string | null };
+  const NONE: Site = { connection: null, issuer: null, site: null, cookies: null, token: null };
+  let site = $state<Site>(NONE);
+  // The token of the page the question was asked about; Rust refuses it once the tab is on another page.
+  let asked = $state<string | null>(null);
   let showAll = $state(false);
   let error = $state('');
 
@@ -22,6 +28,43 @@
     } catch (e) {
       error = String(e);
     }
+  }
+  // Only the latest answer counts, and a call while one is running is dropped (it asks again when that one ends).
+  let seq = 0;
+  let busy = false;
+  let again = false;
+  async function loadSite() {
+    if (busy) {
+      again = true;
+      return;
+    }
+    busy = true;
+    const n = ++seq;
+    try {
+      const got = tab === null ? NONE : await invoke<Site>('site_info', { tab });
+      if (n === seq) {
+        site = got;
+        if (asked !== null && asked !== site.token) asked = null; // the page changed under the question
+      }
+    } catch (e) {
+      error = String(e);
+    }
+    busy = false;
+    if (again) {
+      again = false;
+      await loadSite();
+    }
+  }
+  async function wipe() {
+    const token = asked;
+    asked = null;
+    if (token === null) return;
+    try {
+      await invoke('site_data_clear', { tab, token });
+    } catch (e) {
+      error = String(e);
+    }
+    await loadSite();
   }
   async function run(cmd: string, args: Record<string, unknown>) {
     try {
@@ -39,13 +82,33 @@
 
   $effect(() => {
     tab;
+    asked = null;
     load();
+    loadSite();
+  });
+  // The tab's own changes (a page commits, a load ends) re-read the connection line; nothing polls.
+  $effect(() => {
+    const off = listen('site-changed', () => loadSite());
+    return () => void off.then((f) => f());
   });
 </script>
 
 <div class="pane">
   {#if error}<p class="err" role="alert">{error}</p>{/if}
   {#if !showAll}
+    {#if site.connection}
+      <p class="site">{site.connection}{site.issuer ? `. Certificate from ${site.issuer}.` : ''}</p>
+    {/if}
+    {#if site.site && site.cookies !== null}
+      <div class="perm">
+        <span>{site.cookies === 1 ? '1 cookie in use' : `${site.cookies} cookies in use`}</span>
+        {#if asked === null && site.token}<button class="del" onclick={() => (asked = site.token)}>Delete site data</button>{/if}
+      </div>
+      {#if asked !== null}
+        <p class="site">Delete cookies and site data for {site.site} and its subdomains? You will be signed out, and the zoom for this site is reset.</p>
+        <span class="acts"><button class="no" onclick={() => (asked = null)}>Cancel</button><button class="yes" onclick={wipe}>Delete</button></span>
+      {/if}
+    {/if}
     {#if info.site}
       <p class="site">{info.site}</p>
       {#each PERMS as [p, label] (p)}
@@ -89,7 +152,7 @@
   .perm { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .perm select { height: 24px; font-size: 12px; color: inherit; background: var(--field); border: 1px solid var(--hairline); border-radius: 4px; }
   .acts { display: flex; justify-content: flex-end; gap: 4px; }
-  .acts button, .rm { height: 24px; padding: 0 10px; color: var(--accent); }
+  .acts button, .rm, .del { height: 24px; padding: 0 10px; color: var(--accent); }
   .acts button:disabled { opacity: 0.4; }
   .err { margin: 0; color: var(--danger, #c0392b); }
   .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; overflow-y: auto; max-height: 260px; }

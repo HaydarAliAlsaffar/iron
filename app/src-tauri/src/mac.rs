@@ -31,6 +31,7 @@ pub mod shot;
 pub mod sitedata;
 pub mod stores;
 pub mod syncfs;
+pub mod trust;
 // Standard window behaviour: title-bar double-click and the saved frame (Phase 8 window item).
 pub mod window;
 

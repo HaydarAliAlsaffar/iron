@@ -33,6 +33,31 @@ pub fn site_key(host: &str) -> Option<String> {
     Some(psl::domain_str(&h).unwrap_or(&h).to_string())
 }
 
+/// Hosts whose subdomains belong to different customers although the list files only deeper names (so the parent
+/// itself looks like a normal site). shortcut: one known case (the list files s3.amazonaws.com and the like), extend when another is found.
+const SHARED_PARENTS: [&str; 1] = ["amazonaws.com"];
+
+/// May all of site `key`'s data go in one removal? False when WebKit's record for it could cover
+/// independent tenants: the key is itself a public or private suffix (`co.uk`, `github.io`), a wildcard
+/// rule makes every child a suffix, or it is a known shared parent. WebKit's own list (CFNetwork) can
+/// differ from this crate's, and a record is named by WebKit's list, so when unsure nothing goes.
+/// IPs and names no list knows (`localhost`) are single owners.
+pub fn deletable(key: &str) -> bool {
+    if key.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let s = psl::suffix(key.as_bytes());
+    if s.is_some_and(|s| s.is_known() && s.as_bytes() == key.as_bytes()) {
+        return false;
+    }
+    // A wildcard rule (`*.key`) makes "x.key" a suffix of its own.
+    let probe = format!("x.{key}");
+    if psl::suffix(probe.as_bytes()).is_some_and(|s| s.is_known() && s.as_bytes() == probe.as_bytes()) {
+        return false;
+    }
+    !SHARED_PARENTS.contains(&key)
+}
+
 /// Does a record named `record` go for site `key`? Only an exact match (after `plain`). (selftest:
 /// IRON_CLEARSITE_CONTROL=all matches everything.)
 fn matches(record: &str, key: &str) -> bool {
@@ -51,6 +76,9 @@ pub static NO_ASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// nothing). `still` is asked on the main thread right before the removal starts: false (the tab moved
 /// on) or a timeout cancels it. Err says which. Off the main thread.
 fn clear_key(app: &AppHandle, key: String, still: impl Fn() -> bool + Send + 'static) -> Result<usize, &'static str> {
+    if !deletable(&key) {
+        return Err("a shared site name, nothing removed");
+    }
     let (tx, rx) = channel::<Result<usize, &'static str>>();
     let keep_tx = tx.clone(); // so a block WebKit drops unanswered reads as a timeout, not a closed channel
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -148,6 +176,53 @@ pub fn clear_since(app: &AppHandle, since_ms: i64, cookies: bool, cache: bool) -
     r
 }
 
+/// The tab's (host, pages committed), for a web page; a changed pair means it moved on.
+fn tab_stamp(app: &AppHandle, id: u32) -> Option<(String, u32)> {
+    let t = crate::tabs::snapshot(app).tabs.into_iter().find(|t| t.id == id)?;
+    let u = tauri::Url::parse(&t.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    Some((u.host_str()?.to_ascii_lowercase(), t.commits))
+}
+
+
+/// What the panel's confirmation is bound to: the tab, its page count, host and site key.
+fn token(id: u32, stamp: &(String, u32), key: &str) -> String {
+    format!("{id}:{}:{}:{key}", stamp.1, stamp.0)
+}
+
+/// The site key of tab `id`'s page (what the panel counts and deletes by) and its token, both from ONE read of the
+/// tab, so they always describe the same page. The token is None for a shared site name (nothing may be deleted).
+/// None: not a web page.
+pub fn site_and_token(app: &AppHandle, id: u32) -> Option<(String, Option<String>)> {
+    let stamp = tab_stamp(app, id)?;
+    let key = site_key(&stamp.0)?;
+    let t = deletable(&key).then(|| token(id, &stamp, &key));
+    Some((key, t))
+}
+
+/// The token for tab `id`'s page now (None as in `site_and_token`).
+pub fn token_of(app: &AppHandle, id: u32) -> Option<String> {
+    site_and_token(app, id)?.1
+}
+
+/// The site info panel's Delete site data (the panel asked Ali already): the same removal as the menu item,
+/// for tab `id`'s site only, then reload that tab. `asked` is the token the panel showed; if the tab is on
+/// another page by now, nothing is removed. Ok(records removed). Off the main thread.
+pub fn clear_tab(app: &AppHandle, id: u32, asked: &str) -> Result<usize, String> {
+    let stamp = tab_stamp(app, id).ok_or("This page has no site data.")?;
+    let key = site_key(&stamp.0).ok_or("This page has no site data.")?;
+    if token(id, &stamp, &key) != asked {
+        return Err("The page changed. Open the panel again.".into());
+    }
+    let (app2, stamp2) = (app.clone(), stamp.clone());
+    let n = clear_key(app, key.clone(), move || tab_stamp(&app2, id).as_ref() == Some(&stamp2)).map_err(|e| format!("Could not delete site data: {e}"))?;
+    crate::sitezoom::forget(app, &key);
+    if tab_stamp(app, id).as_ref() == Some(&stamp) {
+        let _ = crate::tabs::reload(app, id);
+    }
+    crate::crumbs::note("sitedata", "site data deleted from the panel");
+    Ok(n)
+}
+
 /// The menu item: ask, clear, reload. Off the main thread. Every outcome leaves a fixed-text crumb.
 pub fn ask_and_clear(app: &AppHandle) {
     use crate::crumbs::note;
@@ -163,6 +238,13 @@ pub fn ask_and_clear(app: &AppHandle) {
     let ask = !NO_ASK.load(Ordering::SeqCst);
     #[cfg(not(feature = "selftest"))]
     let ask = true;
+    if !deletable(&key) {
+        note("sitedata", "shared site name, nothing cleared");
+        if ask {
+            let _ = super::cookies::alert(app, "Clear Data for This Site", "This site's data is shared with other sites and can't be cleared here.", &[]);
+        }
+        return;
+    }
     if ask {
         let text = format!("Clear cookies and site data for {key} and its subdomains? You will be signed out of these sites.");
         match super::cookies::alert(app, "Clear Data for This Site", &text, &["Clear"]) {
@@ -238,6 +320,16 @@ mod tests {
             assert!(!matches(no, &ip), "{no}");
         }
         assert!(!matches("a.localhost", &site_key("localhost").unwrap()));
+    }
+
+    #[test]
+    fn shared_names_are_never_deletable() {
+        for no in ["co.uk", "com", "github.io", "blogspot.com", "appspot.com", "amazonaws.com", "s3.amazonaws.com"] {
+            assert!(!super::deletable(no), "{no}");
+        }
+        for yes in ["example.com", "example.co.uk", "utsa.edu", "127.0.0.1", "::1", "localhost", "a.localhost", "user.github.io"] {
+            assert!(super::deletable(yes), "{yes}");
+        }
     }
 
     #[test]

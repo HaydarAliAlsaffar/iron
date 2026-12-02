@@ -861,6 +861,8 @@ const ATTACK_JS: &str = r#"
     ["site_perms", { tab: victim }],
     ["site_perm_set", { site: "https://example.com", perm: "camera", decision: "allow" }],
     ["site_perm_reset", { site: "https://example.com" }],
+    ["site_info", { tab: victim }],
+    ["site_data_clear", { tab: victim, token: "x" }],
     ["qr_code", { tab: victim }],
     ["qr_copy", { tab: victim }],
     ["qr_save", { tab: victim }],
@@ -1212,6 +1214,8 @@ const ATTACKED: &[&str] = &[
     "site_perms",
     "site_perm_set",
     "site_perm_reset",
+    "site_info",
+    "site_data_clear",
     "qr_code",
     "qr_copy",
     "qr_save",
@@ -12681,6 +12685,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_SITEPERMS").is_some() {
             run.siteperms_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the site info panel lines (IRON_ONLY_SITEINFO=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_SITEINFO").is_some() {
+            run.siteinfo_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24336,6 +24349,10 @@ mod mute_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_siteperms.rs"]
 mod siteperms_group;
+// ---- Site info panel: connection line, cookie count, Delete site data (IRON_ONLY_SITEINFO), in selftest_siteinfo.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_siteinfo.rs"]
+mod siteinfo_group;
 // ---- Downloads and Ask Where to Save Each File (IRON_ONLY_DOWNLOADS), in selftest_dl.rs ----
 #[path = "selftest_dl.rs"]
 mod dl;

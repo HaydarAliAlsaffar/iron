@@ -136,6 +136,15 @@ fn ensure(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// The tab the open site info panel is about (tabs.rs tells it when that tab commits or finishes loading).
+pub fn siteinfo_tab() -> Option<u32> {
+    let s = st();
+    if !(s.want && s.kind == Some(Kind::Siteinfo)) {
+        return None;
+    }
+    s.spec.as_ref()?.get("tab")?.as_u64().and_then(|t| u32::try_from(t).ok())
+}
+
 /// Open or update the popover. It moves into the window once the page has laid out and sent its
 /// height (`size`), so it never shows at the wrong size.
 pub fn show(app: &AppHandle, spec: Spec) -> Result<u64, String> {

@@ -9,7 +9,7 @@ use crate::ipc_guard;
 #[derive(Serialize)]
 pub struct SitePerms {
     /// The tab's https site, or None (a page that cannot hold choices).
-    site: Option<String>,
+    pub site: Option<String>,
     /// Every stored choice (the panel shows this site's, the list shows all).
     all: Vec<crate::permissions::Entry>,
 }
@@ -37,6 +37,99 @@ pub async fn site_perm_reset(webview: Webview, site: String) -> Result<(), Strin
     crate::permissions::reset(webview.app_handle(), &site)?;
     crate::menu::sync_site_perms(webview.app_handle());
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct SiteInfo {
+    /// "Connection is secure" and the like. None for a page that is not http or https.
+    pub connection: Option<&'static str>,
+    /// Who issued the certificate, if WebKit's trust gives it.
+    pub issuer: Option<String>,
+    /// The site the cookies are counted and deleted by (its registrable domain).
+    pub site: Option<String>,
+    pub cookies: Option<usize>,
+    /// Binds Delete site data to this page: the command refuses it once the tab is on another page. None: nothing may be deleted here.
+    pub token: Option<String>,
+}
+
+/// The connection line for the COMMITTED page `scheme`. `sec` is WebKit's (hasOnlySecureContent, a server trust exists);
+/// None when the view could not say. "Secure" needs both: a load that has not been validated yet has no trust.
+fn connection_line(scheme: &str, sec: Option<(bool, bool)>) -> Option<&'static str> {
+    match (scheme, sec) {
+        ("http", _) => Some("Not secure"),
+        ("https", Some((true, true))) => Some("Connection is secure"),
+        ("https", Some((false, true))) => Some("Some parts of this page are not secure"),
+        ("https", Some((_, false))) => Some("Checking connection"),
+        _ => None,
+    }
+}
+
+/// Selftest: runs right after the cookie count, so a test can move the tab during the wait.
+#[cfg(feature = "selftest")]
+pub static AFTER_COUNT: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
+
+/// What the panel shows about the tab's connection and its site's cookies. Read when the panel opens and when its tab commits or finishes loading.
+#[tauri::command]
+pub async fn site_info(webview: Webview, tab: u32) -> Result<SiteInfo, String> {
+    ipc_guard::guard_ui(&webview)?;
+    Ok(info_for(webview.app_handle(), tab))
+}
+
+pub fn info_for(app: &AppHandle, tab: u32) -> SiteInfo {
+    // The committed address (the tab list's), not the view's, which can already be the next load.
+    let scheme = crate::tabs::snapshot(app).tabs.into_iter().find(|t| t.id == tab).and_then(|t| Url::parse(&t.url).ok()).map(|u| u.scheme().to_string()).unwrap_or_default();
+    let sec = crate::tabs::security_of(app, tab);
+    // The site and its token come from one read of the tab. The cookie wait below can overlap a navigation,
+    // so the token is kept only if a second read, after the wait, is the same page.
+    #[cfg(target_os = "macos")]
+    let first = crate::mac::sitedata::site_and_token(app, tab);
+    #[cfg(not(target_os = "macos"))]
+    let first: Option<(String, Option<String>)> = None;
+    let site = first.as_ref().map(|f| f.0.clone());
+    #[cfg(target_os = "macos")]
+    let cookies = site.clone().and_then(|k| crate::mac::cookies::count_site(app, k).ok());
+    #[cfg(not(target_os = "macos"))]
+    let cookies = None;
+    #[cfg(feature = "selftest")]
+    if let Some(hook) = AFTER_COUNT.lock().ok().and_then(|h| h.clone()) {
+        hook();
+    }
+    let issuer = if scheme == "https" { sec.as_ref().and_then(|s| s.2.clone()) } else { None };
+    #[cfg(target_os = "macos")]
+    let token = first.and_then(|f| f.1).filter(|t| crate::mac::sitedata::token_of(app, tab).as_ref() == Some(t));
+    #[cfg(not(target_os = "macos"))]
+    let token = None;
+    SiteInfo { connection: connection_line(&scheme, sec.map(|s| (s.0, s.1))), issuer, site, cookies, token }
+}
+
+/// Delete this tab's site's cookies and website data (nothing of any other site), then reload the tab.
+/// Returns how many records went.
+#[tauri::command]
+pub async fn site_data_clear(webview: Webview, tab: u32, token: String) -> Result<usize, String> {
+    ipc_guard::guard_ui(&webview)?;
+    #[cfg(target_os = "macos")]
+    return crate::mac::sitedata::clear_tab(webview.app_handle(), tab, &token);
+    #[cfg(not(target_os = "macos"))]
+    Err(format!("Not on this system yet ({tab}, {}).", token.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_line;
+
+    #[test]
+    fn the_connection_line() {
+        assert_eq!(connection_line("https", Some((true, true))), Some("Connection is secure"));
+        assert_eq!(connection_line("https", Some((false, true))), Some("Some parts of this page are not secure"));
+        assert_eq!(connection_line("https", Some((true, false))), Some("Checking connection"), "no trust yet: never secure");
+        assert_eq!(connection_line("https", Some((false, false))), Some("Checking connection"));
+        assert_eq!(connection_line("https", None), None);
+        assert_eq!(connection_line("http", Some((true, true))), Some("Not secure"));
+        assert_eq!(connection_line("http", None), Some("Not secure"));
+        for s in ["file", "tauri", "about", "javascript", ""] {
+            assert_eq!(connection_line(s, Some((true, true))), None, "{s}");
+        }
+    }
 }
 
 /// The PNG of the code for the tab's address. Only web pages.

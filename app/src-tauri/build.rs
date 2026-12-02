@@ -90,6 +90,8 @@ const COMMANDS: &[&str] = &[
     "site_perms",
     "site_perm_set",
     "site_perm_reset",
+    "site_info",
+    "site_data_clear",
     "qr_code",
     "qr_copy",
     "qr_save",

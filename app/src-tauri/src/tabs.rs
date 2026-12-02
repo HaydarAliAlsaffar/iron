@@ -551,6 +551,18 @@ fn push(app: &AppHandle) {
         // A Claude answer belongs to the tab you are looking at: any other active tab stops it.
         crate::claude::active_is(snap.active);
         let _ = app.emit_to(CHROME, "tabs-changed", snap);
+        // The open site info panel re-reads its connection line, only when ITS tab commits or finishes loading
+        // (no timer; nothing is sent when it is closed).
+        static SENT: Mutex<Option<(u32, u32, bool)>> = Mutex::new(None);
+        let now = crate::overlay::siteinfo_tab().and_then(|t| with(&app, |i| i.tabs.iter().find(|x| x.id == t).map(|x| (t, x.commits, x.loaded))));
+        if now.is_some() && SENT.lock().map(|mut s| std::mem::replace(&mut *s, now) != now).unwrap_or(false) {
+            let _ = app.emit_to(crate::ipc_guard::OVERLAY, "site-changed", ());
+        }
+        if now.is_none() {
+            if let Ok(mut s) = SENT.lock() {
+                *s = None;
+            }
+        }
     });
 }
 
@@ -563,6 +575,19 @@ pub fn changed(app: &AppHandle) {
 /// the stored committed address does not. Not under any lock of ours: the webview answers from the main thread.
 pub fn url_of(app: &AppHandle, id: u32) -> Option<String> {
     webview(app, id).ok()?.url().ok().map(|u| u.to_string())
+}
+
+/// (every part of the page secure, a server trust exists, who issued its certificate) for the site info panel. None: no view (asleep) or no answer.
+#[cfg(target_os = "macos")]
+pub fn security_of(app: &AppHandle, id: u32) -> Option<(bool, bool, Option<String>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    webview(app, id).ok()?.with_webview(move |pw| { let _ = tx.send(crate::mac::trust::read(pw.inner())); }).ok()?;
+    rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn security_of(_: &AppHandle, _: u32) -> Option<(bool, bool, Option<String>)> {
+    None
 }
 
 fn update(app: &AppHandle, label: &str, f: impl FnOnce(&mut Tab)) {
