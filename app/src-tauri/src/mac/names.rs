@@ -4,8 +4,8 @@
 //!    page and every key press, from the monitor itself (no work there: a few numbers are stored).
 //! 2. Right after the monitor has handed the release on to WebKit (the main queue, never inside
 //!    the monitor), memory-only checks: the tab Ali is looking at, not Claude's, hidden or a job's
-//!    (tabs::fill_spot, the fill's own rules), an https page, a helper that is already paired, and
-//!    the press and the release both on this tab's view. Anything else: nothing runs.
+//!    (tabs::fill_spot, the fill's own rules), an https page, and the press and the release both on
+//!    this tab's view. Anything else: nothing runs. No paired helper: step 10, not step 3.
 //! 3. field.js's `lookup` in Iron's private world (rules 1 to 7), then the native cross-check (rule
 //!    8): the page's own clientX/Y of the press and the release equal the monitor's window points
 //!    (1.5 px), both points are inside the field's box in window points, and no key came in.
@@ -32,6 +32,18 @@
 //!    if its hello said canFillOneTimeCodes), never cached. No entries: no menu, so macOS's own
 //!    texted-code suggestion is left alone. Items read "Verification code for <name>"; a pick goes
 //!    to fill::start_code. No code value is ever in this module.
+//! 10. "Unlock Passwords" (02/12/26, Ali: "show me the accounts like Brave"; before it a click with
+//!    no paired helper did nothing at all, and the helper is off most of the time). With no paired
+//!    helper, a click on a page that has field.js (it loaded while a helper was paired) goes through
+//!    steps 2, 3 and 5 as usual (lookup, pin, native check, field.js's strict final check with a 3
+//!    minute pin life), and the menu has one item, "Unlock Passwords". No code field (its names need
+//!    a paired helper). Its pick goes to fill::start_unlock with the click's tab, origin, page and
+//!    pin: that fill checks them, starts and pairs the helper (the code bar), checks the page and
+//!    the pin again, asks the names (the picker if several), then the pinned fill as for a name
+//!    pick, so the password can only land in the field Ali clicked. A click never starts a helper.
+//! 11. The light rule: whether the page has field.js is noted at each commit (`committed`, from the
+//!    tab's controller, mac/blocker.rs). A page with none gets nothing at all on a click (no eval, so
+//!    no private world is made), paired or not. It gets the menu after its next load.
 //! field.js is only in page loads that start while a helper is paired (`on`, mac/blocker.rs).
 use crate::passwords::{self, Names};
 use objc2::rc::Retained;
@@ -48,9 +60,19 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
 const FIELD_JS: &str = include_str!("field.js");
+/// Step 10's one item.
+const UNLOCK: &str = "Unlock Passwords";
 /// field.js's https guard. The selftest's fixture is http://127.0.0.1 (passwords::TEST_HTTP), so
 /// its pages get the script with this test turned off.
 const HTTPS_ONLY: &str = r#"location.protocol !== "https:""#;
+/// field.js's lone-field rule and newsletter-word test, for the selftest's negative controls.
+#[cfg(any(test, feature = "selftest"))]
+const HINT_RULE: &str = "(old ? hint(e) : userish(e))";
+#[cfg(any(test, feature = "selftest"))]
+const NOT_RULE: &str = "if (NOT.test(near)) return false;";
+/// field.js's single-use press record, for the selftest's negative control "gesturereplay".
+#[cfg(any(test, feature = "selftest"))]
+const CONSUME_RULE: &str = r#"if (r.why !== "wait-mouseup") S.down = S.up = null;"#;
 /// The lookup waits for the page's mouseup at most this many times, 2 ms apart (spike 15).
 const RETRIES: u32 = 25;
 /// A menu later than this after the click is not shown (the names took too long).
@@ -64,6 +86,9 @@ const CACHE_MAX: usize = 8;
 const MAX_GAP: f64 = 40.0;
 /// The page's click point and the monitor's point may differ this much (CSS px, spike 15 rule 8).
 const POINT_SLACK: f64 = 1.5;
+/// field.js's press may be at most this much older than the native press (ms; DOM time stamps are
+/// coarsened to 1 ms). An older one is a stale record, not this click (fix round 2).
+const AGE_SLACK: f64 = 25.0;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 /// Every key press the monitor saw (Claude's own are never counted: the monitor drops them first).
@@ -82,6 +107,8 @@ struct Click {
     up: Option<(NSPoint, Instant)>,
     /// KEYS at the press.
     keys: u64,
+    /// The press's own NSEvent timestamp (seconds of system uptime).
+    ts: f64,
 }
 
 thread_local! {
@@ -94,12 +121,16 @@ thread_local! {
     static TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
     /// Pins field.js reported dead after their menu check (tab label, pin id), newest last.
     static DEAD: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    /// Step 11: the tabs whose committed page has field.js (noted at each commit). Unknown: none.
+    static SCRIPTED: RefCell<std::collections::HashMap<String, bool>> = RefCell::new(std::collections::HashMap::new());
 }
 
 /// A menu item's tag: the menu's number times 16, plus the name's index (LOCK: Lock Passwords).
 const LOCK: isize = 15;
 /// The tag of "Create Strong Password in Passwords" (step 3).
 const STRONG: isize = 14;
+/// The tag of "Unlock Passwords" (step 10).
+const KEY: isize = 13;
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and Target has no ivars.
@@ -116,7 +147,12 @@ define_class!(
         #[unsafe(method(pick:))]
         fn pick(&self, item: &NSMenuItem) {
             let (seq, k) = (item.tag() >> 4, item.tag() & 15);
-            let what = if k == LOCK { "lock".to_string() } else if k == STRONG { "strong".to_string() } else { k.to_string() };
+            let what = match k {
+                LOCK => "lock".to_string(),
+                STRONG => "strong".to_string(),
+                KEY => "key".to_string(),
+                _ => k.to_string(),
+            };
             if let Some(app) = APP.get() {
                 picked(app, &format!("pwn:{seq}:{what}"));
             }
@@ -157,6 +193,8 @@ struct Bound {
     np: bool,
     /// A verification code field (step 4).
     code: bool,
+    /// No paired helper (step 10): the menu's one item is "Unlock Passwords".
+    unlock: bool,
     /// The field's box and the visual viewport, CSS px.
     rect: [f64; 4],
     geo: Geo,
@@ -184,6 +222,8 @@ struct Popup {
     strong: bool,
     /// The names are verification codes' (step 4): a pick fills a code.
     code: bool,
+    /// The "Unlock Passwords" menu (step 10): its pick starts fill::start_unlock.
+    unlock: bool,
     names: Names,
 }
 
@@ -235,7 +275,21 @@ pub fn script(mtm: MainThreadMarker) -> Option<Retained<WKUserScript>> {
     SCRIPT.with(|s| {
         let mut s = s.borrow_mut();
         if s.as_ref().is_none_or(|(h, _)| *h != http) {
-            let src = if http { FIELD_JS.replacen(HTTPS_ONLY, "false", 1) } else { FIELD_JS.to_string() };
+            #[allow(unused_mut)]
+            let mut src = if http { FIELD_JS.replacen(HTTPS_ONLY, "false", 1) } else { FIELD_JS.to_string() };
+            // Negative controls (selftest only): the old step 1b hint rule, and no newsletter words.
+            #[cfg(feature = "selftest")]
+            {
+                if crate::agent_tools::dev_control("hintonly") {
+                    src = src.replacen(HINT_RULE, "hint(e)", 1);
+                }
+                if crate::agent_tools::dev_control("nonotwords") {
+                    src = src.replacen(NOT_RULE, "", 1);
+                }
+                if crate::agent_tools::dev_control("gesturereplay") {
+                    src = src.replacen(CONSUME_RULE, "", 1);
+                }
+            }
             let world = super::channel::world(mtm);
             // SAFETY: main thread; plain object creation. true = main frame only.
             let made = unsafe { WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(WKUserScript::alloc(mtm), &NSString::from_str(&src), WKUserScriptInjectionTime::AtDocumentStart, true, &world) };
@@ -250,7 +304,7 @@ pub fn script(mtm: MainThreadMarker) -> Option<Retained<WKUserScript>> {
 /// A left press on a page view (mac.rs knows it was not on Iron's own UI).
 pub fn pressed(e: &NSEvent) {
     let seq = PRESS.fetch_add(1, Ordering::SeqCst) + 1;
-    let c = Click { seq, win: e.windowNumber(), down: e.locationInWindow(), up: None, keys: KEYS.load(Ordering::SeqCst) };
+    let c = Click { seq, win: e.windowNumber(), down: e.locationInWindow(), up: None, keys: KEYS.load(Ordering::SeqCst), ts: e.timestamp() };
     CLICK.with(|k| *k.borrow_mut() = Some(c));
 }
 
@@ -337,7 +391,8 @@ fn gate(seq: u64) -> Result<(Gate, Retained<WKWebView>, Click), &'static str> {
         }
     };
     let origin = passwords::origin(&spot.url).map_err(|_| "not-https")?.as_str().to_string();
-    let helper = crate::mac::apw::paired_id().ok_or("not-paired")?;
+    // 0: no paired helper (ids start at 1): the menu can only offer "Unlock Passwords" (step 10).
+    let helper = crate::mac::apw::paired_id().unwrap_or(0);
     let label = format!("tab-{id}");
     let (view, nav) = super::channel::view_of(&label).ok_or("no-view")?;
     let (up, _) = c.up.ok_or("stale-click")?;
@@ -362,6 +417,10 @@ fn bind(seq: u64, attempt: u32) {
         Ok(x) => x,
         Err(why) => return refuse(why),
     };
+    // Step 11: a page that committed with no field.js gets no eval at all (no private world).
+    if !SCRIPTED.with(|m| m.borrow().get(&g.label).copied().unwrap_or(false)) {
+        return refuse("no-field-script");
+    }
     #[cfg(feature = "selftest")]
     test::LOOKUPS.fetch_add(1, Ordering::SeqCst);
     let js = "window.__ironField && typeof __ironField.lookup === 'function' ? __ironField.lookup() : '{\"ok\":false,\"why\":\"no-script\"}'";
@@ -374,6 +433,11 @@ fn bind(seq: u64, attempt: u32) {
         if j["why"] == "wait-mouseup" && attempt < RETRIES {
             return later(2, move || bind(seq, attempt + 1));
         }
+        // The release never reached the page (fix round 3): end that press record, so a later
+        // release (say after a press into an iframe the top frame never saw) cannot complete it.
+        if let Some(n) = j["n"].as_u64().filter(|_| j["why"] == "wait-mouseup" && !noexpire_control()) {
+            super::channel::eval(&v2, &format!("window.__ironField && __ironField.expire({n}), ''"), super::channel::MAX_MSG, |_| {});
+        }
         if j["ok"] != true {
             return refuse(j["why"].as_str().unwrap_or("lookup-refused"));
         }
@@ -383,11 +447,32 @@ fn bind(seq: u64, attempt: u32) {
                 if let Some((_, t)) = c.up {
                     test::time(t.elapsed());
                 }
+                if g.helper == 0 {
+                    return unlock(g.clone(), b);
+                }
                 names(g.clone(), b);
             }
             Err(why) => refuse(why),
         }
     });
+}
+
+/// Step 10: no paired helper, so no names: the pinned field gets the one-item "Unlock Passwords"
+/// menu (a code field gets nothing). The pin goes back if the menu is refused.
+fn unlock(g: Gate, mut b: Bound) {
+    let not = |g: &Gate, b: &Bound, why: &str| {
+        release(&g.label, &b.id, true);
+        refuse(why);
+    };
+    if b.code {
+        return not(&g, &b, "locked-code-field");
+    }
+    #[cfg(feature = "selftest")]
+    if crate::agent_tools::dev_control("nolockmenu") {
+        return not(&g, &b, "control-nolockmenu");
+    }
+    b.unlock = true;
+    present(g, b, Names(Vec::new(), false));
 }
 
 /// The view's size and the visual viewport, for the conversions below.
@@ -465,9 +550,15 @@ fn geo_of(view: &WKWebView, v: &Value) -> Geo {
 fn native_check(view: &WKWebView, c: &Click, j: &Value) -> Result<Bound, &'static str> {
     let id = j["id"].as_str().filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("bad-id")?;
     let r = &j["rect"];
-    let b = Bound { id: id.to_string(), lone: j["kind"] == "lone", np: j["np"] == true, code: j["kind"] == "code", rect: [num(r, "x"), num(r, "y"), num(r, "w"), num(r, "h")], geo: geo_of(view, &j["v"]) };
+    let b = Bound { id: id.to_string(), lone: j["kind"] == "lone", np: j["np"] == true, code: j["kind"] == "code", unlock: false, rect: [num(r, "x"), num(r, "y"), num(r, "w"), num(r, "h")], geo: geo_of(view, &j["v"]) };
     if !b.rect.iter().all(|v| v.is_finite()) {
         return Err("bad-rect");
+    }
+    // The page's press is this native press, not an older one field.js still held (fix round 2).
+    let age = j["age"].as_f64().filter(|a| a.is_finite() && *a >= 0.0).ok_or("no-press-age")?;
+    let native_age = (objc2_foundation::NSProcessInfo::processInfo().systemUptime() - c.ts) * 1000.0;
+    if age > native_age + AGE_SLACK && !replay_control() {
+        return Err("stale-press");
     }
     let (s, gap) = scale(&b.geo).ok_or("odd-layout")?;
     let (up, _) = c.up.ok_or("stale-click")?;
@@ -522,6 +613,11 @@ fn names(g: Gate, b: Bound) {
         let copy = Names(n.list().to_vec(), n.apple_asks());
         {
             let mut c = lock(&CACHE);
+            // A Lock (or a new helper) since the reply: its stop may have cleared the cache before
+            // this lock was taken, so these names must not go in after it (present checks again).
+            if crate::mac::apw::paired_id() != Some(helper) {
+                return refuse("changed-during-names");
+            }
             c.retain(|e| e.tab != g.spot.id);
             if c.len() >= CACHE_MAX {
                 c.remove(0);
@@ -572,10 +668,35 @@ fn still(g: &Gate) -> Result<(), &'static str> {
     if !crate::tabs::fill_same(app, &g.spot, crate::claude::job_tab()) || super::channel::nav_of(&g.label) != Some(g.nav) {
         return Err("tab-changed");
     }
-    if crate::mac::apw::paired_id() != Some(g.helper) {
+    // 0 (step 10, no helper): still none paired.
+    if crate::mac::apw::paired_id().unwrap_or(0) != g.helper {
         return Err("helper-changed");
     }
     Ok(())
+}
+
+/// Selftest negative control "noexpire": a press whose release never came stays in field.js.
+fn noexpire_control() -> bool {
+    #[cfg(feature = "selftest")]
+    return crate::agent_tools::dev_control("noexpire");
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
+/// Selftest negative control "gesturereplay": no press age check (field.js also keeps its record).
+fn replay_control() -> bool {
+    #[cfg(feature = "selftest")]
+    return crate::agent_tools::dev_control("gesturereplay");
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
+/// Selftest negative control "nonamegate": a field with no saved names still gets a menu.
+fn names_gate_off() -> bool {
+    #[cfg(feature = "selftest")]
+    return crate::agent_tools::dev_control("nonamegate");
+    #[cfg(not(feature = "selftest"))]
+    false
 }
 
 /// Step 3: does this menu get "Create Strong Password in Passwords"? A new-password field, and the
@@ -592,7 +713,7 @@ fn present(g: Gate, b: Bound, mut n: Names) {
         let x = n.0.remove(i);
         n.0.insert(0, x);
     }
-    if n.list().is_empty() && !strong_ok(&g, &b) {
+    if n.list().is_empty() && !strong_ok(&g, &b) && !b.unlock && !names_gate_off() {
         return refuse("no-names");
     }
     #[cfg(feature = "selftest")]
@@ -606,7 +727,7 @@ fn present(g: Gate, b: Bound, mut n: Names) {
         return refuse(why);
     }
     let Some((view, _)) = super::channel::view_of(&g.label) else { return refuse("no-view") };
-    let js = format!("window.__ironField ? __ironField.final({}) : ''", serde_json::to_string(&b.id).unwrap_or_default());
+    let js = format!("window.__ironField ? __ironField.final({}, {}) : ''", serde_json::to_string(&b.id).unwrap_or_default(), b.unlock);
     // `eval` takes a closure it may call more than once; the menu shows at most once.
     let once = RefCell::new(Some((g, b, n)));
     super::channel::eval(&view, &js, super::channel::MAX_MSG, move |r| {
@@ -706,20 +827,20 @@ fn show(g: Gate, b: Bound, n: Names) {
     }
     let seq = MENU_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let strong = strong_ok(&g, &b);
-    if n.list().is_empty() && !strong {
+    if n.list().is_empty() && !strong && !b.unlock && !names_gate_off() {
         return not("no-names");
     }
-    let menu = build(mtm, seq, &n, strong, b.code);
+    let menu = build(mtm, seq, &n, strong, b.code, b.unlock);
     let items = n.list().len().min(MENU_NAMES);
     let (pin, tab, label) = (b.id.clone(), g.spot.id, g.label.clone());
     #[cfg(feature = "selftest")]
     let top = n.list().first().cloned().unwrap_or_default();
-    *lock(&POPUP) = Some(Popup { seq, gate: g, pin, lone: b.lone, strong, code: b.code, names: n });
+    *lock(&POPUP) = Some(Popup { seq, gate: g, pin, lone: b.lone, strong, code: b.code, unlock: b.unlock, names: n });
     OPEN.with(|o| *o.borrow_mut() = Some((seq, menu.clone())));
     #[cfg(feature = "selftest")]
     if test::RECORD.load(Ordering::SeqCst) {
         // The window point of the field's bottom-left, y from the top (as Tauri's popup took it).
-        test::SHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(test::Shown { seq, tab, names: items, x: w.origin.x, y: h - w.origin.y, strong, code: b.code, top });
+        test::SHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(test::Shown { seq, tab, names: items, x: w.origin.x, y: h - w.origin.y, strong, code: b.code, top, key: if b.unlock { UNLOCK } else { "" }.to_string() });
         if test::TRACK.swap(false, Ordering::SeqCst) {
             test::track(seq);
         }
@@ -751,8 +872,9 @@ fn title(name: &str, code: bool) -> String {
     }
 }
 
-/// The menu: up to 10 names (cleaned as the picker cleans them), then Lock Passwords.
-fn build(mtm: MainThreadMarker, seq: u64, n: &Names, strong: bool, code: bool) -> Retained<NSMenu> {
+/// The menu: up to 10 names (cleaned as the picker cleans them), then Lock Passwords. `unlock`
+/// (step 10): "Unlock Passwords" only.
+fn build(mtm: MainThreadMarker, seq: u64, n: &Names, strong: bool, code: bool, unlock: bool) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Iron"));
     menu.setAutoenablesItems(false);
     let t = target(mtm);
@@ -769,6 +891,10 @@ fn build(mtm: MainThreadMarker, seq: u64, n: &Names, strong: bool, code: bool) -
         }
         menu.addItem(&i);
     };
+    if unlock {
+        item(UNLOCK, Some(KEY));
+        return menu;
+    }
     for (i, name) in n.list().iter().take(MENU_NAMES).enumerate() {
         item(&title(name, code), Some(i as isize));
     }
@@ -797,7 +923,7 @@ pub fn dead(label: &str, id: &str) {
     let seq = {
         let mut p = lock(&POPUP);
         match p.as_ref() {
-            Some(o) if o.gate.label == label && o.pin == id => p.take().map(|o| o.seq),
+            Some(o) if o.gate.label == label && o.pin == id && !(o.unlock && stale_control()) => p.take().map(|o| o.seq),
             _ => None,
         }
     };
@@ -812,6 +938,8 @@ enum Pick {
     Name(usize),
     Lock,
     Strong,
+    /// "Unlock Passwords" (step 10).
+    Key,
 }
 
 /// What a "pwn:<seq>:<what>" id asks, if it is well formed and for menu `latest`.
@@ -823,6 +951,7 @@ fn choice(id: &str, latest: u64) -> Option<Pick> {
     match what {
         "lock" => return Some(Pick::Lock),
         "strong" => return Some(Pick::Strong),
+        "key" => return Some(Pick::Key),
         _ => {}
     }
     let i: usize = what.parse().ok().filter(|_| what.bytes().all(|b| b.is_ascii_digit()))?;
@@ -833,9 +962,17 @@ fn choice(id: &str, latest: u64) -> Option<Pick> {
 /// Only the latest menu counts, once.
 pub fn picked(app: &AppHandle, id: &str) {
     let Some(p) = lock(&POPUP).take() else { return };
-    let pinned = |user: String| crate::mac::fill::Pinned { tab: p.gate.spot.id, origin: p.gate.origin.clone(), nav: p.gate.nav, commits: p.gate.spot.commits, helper: p.gate.helper, pin: p.pin.clone(), user_only: p.lone, user };
+    // Selftest negative control "nopin": the fill gets no pin, so it must fill nothing.
+    #[cfg(feature = "selftest")]
+    let pin = if crate::agent_tools::dev_control("nopin") { String::new() } else { p.pin.clone() };
+    #[cfg(not(feature = "selftest"))]
+    let pin = p.pin.clone();
+    let pinned = |user: String| crate::mac::fill::Pinned { tab: p.gate.spot.id, origin: p.gate.origin.clone(), nav: p.gate.nav, commits: p.gate.spot.commits, helper: p.gate.helper, pin: pin.clone(), user_only: p.lone, user };
     match choice(id, p.seq) {
-        Some(Pick::Lock) => {
+        // Step 10: pair, then the pinned fill for the click's tab, origin, page and pin.
+        Some(Pick::Key) if p.unlock && unlock_old() => crate::mac::fill::start(app, Some(p.gate.spot.id), Some(p.gate.origin.clone())),
+        Some(Pick::Key) if p.unlock => crate::mac::fill::start_unlock(app, pinned(String::new())),
+        Some(Pick::Lock) if !p.unlock => {
             release(&p.gate.label, &p.pin, false);
             drop(std::thread::spawn(crate::mac::apw::lock));
         }
@@ -845,6 +982,25 @@ pub fn picked(app: &AppHandle, id: &str) {
         Some(Pick::Strong) if p.strong => crate::mac::fill::start_strong(app, pinned(String::new())),
         _ => {}
     }
+}
+
+/// Selftest negative controls "unlockunpinned" and "unlockstale": the "Unlock Passwords" pick goes to
+/// round 0's unpinned key button fill (it records the page at the pick and writes into the focused
+/// field), so the attack lines must fail.
+fn unlock_old() -> bool {
+    #[cfg(feature = "selftest")]
+    return crate::agent_tools::dev_control("unlockunpinned") || stale_control();
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
+/// Selftest negative control "unlockstale": also keep the open "Unlock Passwords" menu through a
+/// commit and a dead pin.
+fn stale_control() -> bool {
+    #[cfg(feature = "selftest")]
+    return crate::agent_tools::dev_control("unlockstale");
+    #[cfg(not(feature = "selftest"))]
+    false
 }
 
 /// For the fill (mac/fill.rs), main thread: does pin `id` still hold on page `nav` of the tab (the
@@ -878,7 +1034,7 @@ fn forget_tab(id: u32) {
     lock(&CACHE).retain(|e| e.tab != id);
     let gone = {
         let mut p = lock(&POPUP);
-        if p.as_ref().is_some_and(|p| p.gate.spot.id == id) { p.take() } else { None }
+        if p.as_ref().is_some_and(|p| p.gate.spot.id == id && !(p.unlock && stale_control())) { p.take() } else { None }
     };
     if let Some(p) = gone {
         cancel(p.seq);
@@ -889,8 +1045,11 @@ fn tab_of(label: &str) -> Option<u32> {
     label.strip_prefix("tab-")?.parse().ok()
 }
 
-/// A page committed in the tab (channel.rs): its names are another page's now.
+/// A page committed in the tab (channel.rs, main thread): its names are another page's now, and
+/// whether it has field.js is noted (step 11).
 pub fn committed(label: &str) {
+    let has = super::blocker::has_field(label);
+    SCRIPTED.with(|m| m.borrow_mut().insert(label.to_string(), has));
     if let Some(id) = tab_of(label) {
         forget_tab(id);
     }
@@ -898,7 +1057,10 @@ pub fn committed(label: &str) {
 
 /// The tab closed (channel.rs).
 pub fn forget(label: &str) {
-    committed(label);
+    SCRIPTED.with(|m| m.borrow_mut().remove(label));
+    if let Some(id) = tab_of(label) {
+        forget_tab(id);
+    }
 }
 
 /// After any tab change (tabs.rs, off the main thread): drop the names of every tab that is no
@@ -1008,6 +1170,8 @@ S.g=[g(D,"activeElement"),D.elementFromPoint,g(N,"isConnected"),g(I,"form"),g(I,
         pub code: bool,
         /// The first name in the menu.
         pub top: String,
+        /// "Unlock Passwords" for the step 10 menu, else empty.
+        pub key: String,
     }
 
     pub(super) fn why(w: &str) {
@@ -1054,6 +1218,25 @@ S.g=[g(D,"activeElement"),D.elementFromPoint,g(N,"isConnected"),g(I,"form"),g(I,
         let Some((e, view)) = event(label, ty, x, y, claude) else { return false };
         let passed = crate::mac::test_monitor(&e);
         if passed {
+            if down {
+                view.mouseDown(&e);
+            } else {
+                view.mouseUp(&e);
+            }
+        }
+        true
+    }
+
+    /// Main thread: a left press or release to Iron's monitor and, if `view_too`, to the tab's view
+    /// (`monitor` false: the view only). For a release the page never sees (fix round 3).
+    pub fn mouse_to(label: &str, down: bool, x: f64, y: f64, monitor: bool, view_too: bool) -> bool {
+        use objc2_app_kit::NSEventType;
+        let ty = if down { NSEventType::LeftMouseDown } else { NSEventType::LeftMouseUp };
+        let Some((e, view)) = event(label, ty, x, y, false) else { return false };
+        if monitor && !crate::mac::test_monitor(&e) {
+            return false;
+        }
+        if view_too {
             if down {
                 view.mouseDown(&e);
             } else {
@@ -1149,9 +1332,11 @@ mod tests {
         assert_eq!(choice("pwn:7:9", 7), Some(Pick::Name(9)));
         assert_eq!(choice("pwn:7:lock", 7), Some(Pick::Lock));
         assert_eq!(choice("pwn:7:strong", 7), Some(Pick::Strong));
+        assert_eq!(choice("pwn:7:key", 7), Some(Pick::Key));
+        assert_eq!(choice("pwn:6:key", 7), None, "an older menu");
         assert_eq!(choice("pwn:6:strong", 7), None, "an older menu");
         assert_eq!(choice("pwn:6:0", 7), None, "an older menu");
-        for bad in ["pwn:7:10", "pwn:7:-1", "pwn:7:+1", "pwn:7:", "pwn:7", "pwn:x:0", "pwn::0", "pwn:more", "pwn:7:0:1", "pw:7:fill", "pwn:7:lock2", "pwn:7:Strong", "pwn:7:strong2", ""] {
+        for bad in ["pwn:7:10", "pwn:7:-1", "pwn:7:+1", "pwn:7:", "pwn:7", "pwn:x:0", "pwn::0", "pwn:more", "pwn:7:0:1", "pw:7:fill", "pwn:7:lock2", "pwn:7:Strong", "pwn:7:strong2", "pwn:7:Key", "pwn:7:key1", ""] {
             assert_eq!(choice(bad, 7), None, "{bad}");
         }
     }
@@ -1159,6 +1344,25 @@ mod tests {
     #[test]
     fn https_guard_is_there_once() {
         assert_eq!(FIELD_JS.matches(HTTPS_ONLY).count(), 1);
+        // The selftest's negative controls each replace one exact place.
+        assert_eq!(FIELD_JS.matches(HINT_RULE).count(), 1);
+        assert_eq!(FIELD_JS.matches(NOT_RULE).count(), 1);
+        assert_eq!(FIELD_JS.matches(CONSUME_RULE).count(), 1);
+    }
+
+    /// The `userish` block (lines between the markers, indentation aside).
+    fn userish_of(src: &str) -> Vec<&str> {
+        let a = src.find("// userish:begin").expect("begin marker");
+        let b = src.find("// userish:end").expect("end marker");
+        assert_eq!(src.matches("// userish:begin").count(), 1);
+        src[a..b].lines().map(str::trim).collect()
+    }
+
+    #[test]
+    fn userish_is_the_same_in_every_script() {
+        let field = userish_of(FIELD_JS);
+        assert!(field.len() > 10, "{field:?}");
+        assert_eq!(field, userish_of(include_str!("fill.js")), "fill.js");
     }
 
     #[test]

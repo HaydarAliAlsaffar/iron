@@ -26,6 +26,10 @@
 //! (step 1b, `user_only`) gets the username only: no Touch ID, no password request, the same
 //! checks and seal otherwise.
 //!
+//! "Unlock Passwords" in the field menu (names.rs step 10, no paired helper) starts `start_unlock`
+//! with the click's page and pin: the page and the pin are checked before the helper starts and
+//! pairs (the code bar) and again after, then the names (the picker if several) and the pinned fill.
+//!
 //! Any change: "The page changed. Nothing was filled." Iron's copies are overwritten after.
 //! That one Touch ID is Ali's consent for this one fill (never both: Iron's only doubled Apple's).
 //! It does not protect the saved passwords: a program running as Ali could ask the paired helper
@@ -118,6 +122,66 @@ pub fn start(app: &AppHandle, tab: Option<u32>, origin: Option<String>) {
 pub fn start_pinned(app: &AppHandle, p: Pinned) {
     let (tab, origin) = (p.tab, p.origin.clone());
     start_with(app, Some(tab), Some(origin), Some(p));
+}
+
+/// Step 10 (names.rs): a pick of "Unlock Passwords". `p` is the click's tab, origin, page and pin
+/// (no helper, no user yet). Same one-fill-at-a-time rule.
+pub fn start_unlock(app: &AppHandle, p: Pinned) {
+    if FILLING.swap(true, Ordering::SeqCst) {
+        return note(app, UNDER_WAY);
+    }
+    note(app, "");
+    let a = app.clone();
+    let spawned = std::thread::Builder::new().name("pw-unlock".into()).spawn(move || {
+        let _busy = Busy;
+        match run_unlock(&a, &p) {
+            Ok(_) => note(&a, ""),
+            Err(e) => {
+                // A cancelled bar, no login or a cancelled picker: the pin and its watch end now.
+                crate::mac::names::release(&format!("tab-{}", p.tab), &p.pin, false);
+                note(&a, e);
+            }
+        }
+    });
+    if spawned.is_err() {
+        FILLING.store(false, Ordering::SeqCst);
+        note(app, FAILED);
+    }
+}
+
+/// `start_unlock`'s work, blocking. The click's page (tab, origin, navigation and commit count) and
+/// its pin must still hold before the helper is asked, and again once it is paired (the code bar
+/// may be up for minutes). Then the usernames from that helper (the picker if several, checked
+/// again after) and `run_with` with the pin, which checks all of it once more, asks Touch ID and
+/// writes only into the pinned fields.
+pub fn run_unlock(app: &AppHandle, p: &Pinned) -> Result<&'static str, &'static str> {
+    if objc2::MainThreadMarker::new().is_some() {
+        return Err(FAILED);
+    }
+    let fits = |rec: &Rec| rec.origin.as_str() == p.origin && p.tab == rec.spot.id && p.nav == rec.nav && p.commits == rec.spot.commits;
+    let rec = record(app, Some(p.tab))?;
+    if !fits(&rec) {
+        return Err(CHANGED);
+    }
+    pin_holds(app, &rec, p)?;
+    same(app, &rec)?;
+    // Starts and pairs the helper if needed (the code bar). Never the page's word: Iron's own origin.
+    let names = crate::mac::apw::usernames(&rec.spot.url)?;
+    let helper = crate::mac::apw::paired_id().ok_or(crate::mac::apw::STOPPED)?;
+    let now = record(app, Some(p.tab))?;
+    if !fits(&now) {
+        return Err(CHANGED);
+    }
+    same(app, &rec)?;
+    pin_holds(app, &rec, p)?;
+    let i = match names.list().len() {
+        0 => return Err(crate::mac::apw::NO_LOGIN),
+        1 => 0,
+        _ => pick(app, &rec, names.list())?,
+    };
+    let q = Pinned { tab: p.tab, origin: p.origin.clone(), nav: p.nav, commits: p.commits, helper, pin: p.pin.clone(), user_only: p.user_only, user: names.list()[i].clone() };
+    drop(names);
+    run_with(app, Some(p.tab), Some(&p.origin), Some(&q))
 }
 
 /// Phase 6 step 3: a pick of "Create Strong Password in Passwords" (mac/names.rs). Same one-fill-at-a-time
@@ -213,6 +277,7 @@ pub fn run_code(app: &AppHandle, p: &Pinned) -> Result<&'static str, &'static st
     if names.apple_asks() && asked.elapsed() < APPLE_SHEET_MIN {
         crate::crumbs::note("passwords", "code: Apple's code came too fast for its sheet, Iron asks Touch ID");
         iron_asks_with(app, &rec, Some(&p.origin), crate::mac::auth::touch_id_code)?;
+        still_paired(p.helper)?;
     }
     same(app, &rec)?;
     // parse_code checked it already; fill.js checks it again right before the write.
@@ -282,14 +347,23 @@ pub fn run_with(app: &AppHandle, tab: Option<u32>, origin: Option<&str>, pin: Op
     same(app, &rec)?;
     // The key button: what the page shows decides the fill, before any helper request or Touch ID
     // (29/11/26: a username-first page used to ask Touch ID, fetch the password, then fail).
-    let page = match pin {
+    // It also pins the field it would fill (fix round 2): the write goes only into that element.
+    let probed = match pin {
         None => Some(probe(app, &rec)?),
         Some(_) => None,
     };
+    let page = probed.as_ref().map(|(k, _)| *k);
+    let key = probed.as_ref().map(|(_, id)| id.as_str());
     let names = match pin {
         // The same paired helper that gave the menu its names: never a new start or pairing.
         Some(p) => crate::mac::apw::names_paired(&rec.spot.url, Some(p.helper), true)?.0,
         None => crate::mac::apw::usernames(&rec.spot.url)?,
+    };
+    // The helper the names came from: the password comes from it only (a Lock or a new helper
+    // since, as during a Touch ID sheet, gets nothing).
+    let helper = match pin {
+        Some(p) => p.helper,
+        None => crate::mac::apw::paired_id().ok_or(crate::mac::apw::STOPPED)?,
     };
     same(app, &rec)?;
     let i = match (pin, names.list().len()) {
@@ -310,7 +384,7 @@ pub fn run_with(app: &AppHandle, tab: Option<u32>, origin: Option<&str>, pin: Op
         same(app, &rec)?;
         let name = &names.list()[i];
         crate::mac::save::filled(rec.spot.id, rec.origin.as_str(), name, "");
-        let r = fill_now(app, &rec, Wiped(script(&rec.origin, name, None, None)));
+        let r = fill_now(app, &rec, Wiped(key_script(&rec.origin, name, None, key.unwrap_or(""))));
         tabs::sealed_now(app);
         if r == Ok("filled:u") {
             crate::mac::save::remember(rec.spot.id, rec.origin.as_str(), name);
@@ -338,22 +412,22 @@ pub fn run_with(app: &AppHandle, tab: Option<u32>, origin: Option<&str>, pin: Op
         // any password request, so a fill never goes without Ali's consent.
         crate::crumbs::note("passwords", "fill: Iron asks Touch ID (Apple will not)");
         iron_asks(app, &rec, origin)?;
+        still_paired(helper)?;
     }
     #[cfg(feature = "selftest")]
     test::hold(2);
     same(app, &rec)?;
     let user = &names.list()[i];
     let asked = Instant::now();
-    let secret = match pin {
-        Some(p) => crate::mac::apw::password_paired(&rec.spot.url, user, p.helper)?,
-        None => crate::mac::apw::password(&rec.spot.url, user)?,
-    };
+    let secret = crate::mac::apw::password_paired(&rec.spot.url, user, helper)?;
     if names.apple_asks() {
         if asked.elapsed() < APPLE_SHEET_MIN {
             // Too fast for a person to answer Apple's sheet, so it likely never showed. Fail closed:
             // Iron asks before anything is filled; a no drops `secret`, which wipes itself.
             crate::crumbs::note("passwords", "fill: Apple's password came too fast for its sheet, Iron asks Touch ID");
             iron_asks(app, &rec, origin)?;
+            // A Lock during that sheet: `secret` is dropped (it wipes itself), nothing is filled.
+            still_paired(helper)?;
         } else {
             crate::crumbs::note("passwords", "fill: Apple's password came after its sheet had time to show");
         }
@@ -361,7 +435,10 @@ pub fn run_with(app: &AppHandle, tab: Option<u32>, origin: Option<&str>, pin: Op
     #[cfg(feature = "selftest")]
     test::hold(3);
     same(app, &rec)?;
-    let js = Wiped(script(&rec.origin, user, Some(secret.expose()), pin.map(|p| p.pin.as_str())));
+    let js = Wiped(match pin {
+        Some(p) => script(&rec.origin, user, Some(secret.expose()), Some(&p.pin)),
+        None => key_script(&rec.origin, user, Some(secret.expose()), key.unwrap_or("")),
+    });
     // Phase 6 step 2: a submit of exactly what Iron fills asks nothing (mac/save.rs keeps a salted
     // hash only). Kept before the fill: the page may submit the moment the value lands.
     crate::mac::save::filled(rec.spot.id, rec.origin.as_str(), user, secret.expose());
@@ -372,6 +449,15 @@ pub fn run_with(app: &AppHandle, tab: Option<u32>, origin: Option<&str>, pin: Op
     tabs::sealed_now(app);
     drop(names);
     r
+}
+
+/// The helper the fill started with is still the paired one (none or another: Passwords stopped).
+fn still_paired(helper: u64) -> Result<(), &'static str> {
+    if crate::mac::apw::paired_id() == Some(helper) {
+        Ok(())
+    } else {
+        Err(crate::mac::apw::STOPPED)
+    }
 }
 
 /// Iron's own Touch ID, with the bare host. No or unavailable: their sentence, and the fill stops.
@@ -495,9 +581,35 @@ fn code_script(origin: &passwords::Origin, code: &str, pin: &str) -> String {
     s
 }
 
+/// fill.js for the key button's write (fix round 2): `(origin, user, pass, null, false, key)`, `key`
+/// being the probe's pin id (16 hex digits, else the script refuses: "moved").
+fn key_script(origin: &passwords::Origin, user: &str, pass: Option<&str>, key: &str) -> String {
+    let mut s = script(origin, user, pass, None);
+    let key = if key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()) { key } else { "" };
+    if s.ends_with(')') {
+        s.pop();
+        s.push_str(",false,\"");
+        s.push_str(key);
+        s.push_str("\")");
+    }
+    // Selftest negative control "nokeypin": the write takes whatever field it would pick now.
+    #[cfg(feature = "selftest")]
+    if crate::agent_tools::dev_control("nokeypin") {
+        let mut old = std::mem::take(&mut s);
+        s = old.replacen(KEY_RULE, "", 1);
+        passwords::wipe_string(&mut old);
+    }
+    s
+}
+
+/// fill.js's key pin check, for the selftest's negative control "nokeypin".
+#[cfg(any(test, feature = "selftest"))]
+const KEY_RULE: &str = "if (!k || pw !== k.pw) return \"moved\";";
+
 /// The key button, before any helper request: what the page shows (fill.js with no values, so
-/// nothing is written and the tab is not sealed). Main thread, the recorded page only.
-fn probe(app: &AppHandle, rec: &Rec) -> Result<&'static str, &'static str> {
+/// nothing is written and the tab is not sealed), and the pin of the field it would fill (fix round
+/// 2). Main thread, the recorded page only.
+fn probe(app: &AppHandle, rec: &Rec) -> Result<(&'static str, String), &'static str> {
     let js = script(&rec.origin, "", None, None);
     let (tx, rx) = mpsc::channel::<Result<String, String>>();
     let (label, nav) = (format!("tab-{}", rec.spot.id), rec.nav);
@@ -507,10 +619,14 @@ fn probe(app: &AppHandle, rec: &Rec) -> Result<&'static str, &'static str> {
         }
     })?;
     match turn.wait(&rx).as_ref().map(|r| r.as_ref().map(String::as_str).map_err(String::as_str)) {
-        Ok(Ok("pw")) => Ok("pw"),
-        Ok(Ok("pwu")) => Ok("pwu"),
-        Ok(Ok("user")) => Ok("user"),
+        Ok(Ok(a)) if let Some((kind, id)) = a.split_once(':') && id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => match kind {
+            "pw" => Ok(("pw", id.to_string())),
+            "pwu" => Ok(("pwu", id.to_string())),
+            "user" => Ok(("user", id.to_string())),
+            _ => Err(FAILED),
+        },
         Ok(Ok("nofield")) => Err(NO_FIELD),
+        Ok(Ok("many")) => Err(MANY),
         Ok(Ok("origin")) | Ok(Err("changed")) => Err(CHANGED),
         _ => Err(FAILED),
     }
@@ -758,6 +874,10 @@ mod tests {
         // A lone username field: no password at all (null).
         assert!(script(&o, "a", None, Some("0123abcd")).ends_with(r#"("https://example.com","a",null,"0123abcd")"#));
         // A verification code: no username, the code, the pin, and CODE true.
+        assert!(key_script(&o, "a", Some("pw"), "0123456789abcdef").ends_with(r#"("https://example.com","a","pw",null,false,"0123456789abcdef")"#));
+        // A key that is not 16 hex digits goes in empty (fill.js then refuses).
+        assert!(key_script(&o, "a", Some("pw"), "x\"),alert(1)//").ends_with(r#",false,"")"#));
+        assert_eq!(FILL_JS.matches(KEY_RULE).count(), 1);
         let c = code_script(&o, "123456", "0123abcd");
         assert!(c.starts_with(FILL_JS) && c.ends_with(r#"("https://example.com",null,"123456","0123abcd",true)"#));
     }

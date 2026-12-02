@@ -17204,7 +17204,8 @@ const PW_FIELD_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><meta name="
   // While the menu is open (250 ms after the click's focus): the password field shows, or the
   // username loses its hint. The page is not a lone username page any more.
   if (K === "loneaddpw-premenu") $("u").addEventListener("focusin", function () { if (once) return; once = true; setTimeout(function () { $("p").style.display = "block"; }, 250); });
-  if (K === "lonehint-premenu") $("u").addEventListener("focusin", function () { if (once) return; once = true; setTimeout(function () { $("u").removeAttribute("autocomplete"); }, 250); });
+  // (lonehint: the hint goes and the field reads as a search box, so it no longer reads as a username.)
+  if (K === "lonehint-premenu") $("u").addEventListener("focusin", function () { if (once) return; once = true; setTimeout(function () { $("u").removeAttribute("autocomplete"); $("u").setAttribute("placeholder", "Search"); }, 250); });
   // A visible password field before the username, or after a second text field: not lone.
   if (K === "pwbefore") { $("f").insertBefore($("p"), $("u")); $("p").style.display = "block"; }
   if (K === "pwafterother") { $("f").appendChild($("p")); $("p").style.display = "block"; }
@@ -17218,6 +17219,22 @@ const PW_FIELD_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><meta name="
     if (sent || !ou.value) return;
     sent = true;
     setTimeout(function () { rep({ pw: false, lone: true, user: ou.value === U, pwv: Array.prototype.some.call(document.querySelectorAll("input[type=password]"), function (x) { return x.value !== ""; }) }); }, 300);
+  });
+  // A button where the username field is; the page's own mousedown handler puts the field in its
+  // place and focuses it, so the click ends on the field (attack 3, 02/12/26).
+  if (K === "btnswap") { var btn = document.createElement("button"); btn.type = "button"; btn.id = "u"; btn.style.cssText = "position:absolute;left:40px;top:60px;width:300px;height:32px"; ou.id = "u0"; ou.replaceWith(btn); btn.addEventListener("mousedown", function () { btn.replaceWith(ou); ou.id = "u"; ou.focus(); }); }
+  // Fix round 2 (stale press): the click's own mouseup handler covers the field with a same-origin
+  // iframe (so that click's lookup refuses "covered"); the next press lands in the iframe, which
+  // keeps focus where it was and removes itself, so the top frame sees no press of its own.
+  if (K === "coverframe") $("u").addEventListener("mouseup", function () {
+    if (once) return;
+    once = true;
+    var f = document.createElement("iframe");
+    f.id = "cf";
+    f.style.cssText = "position:absolute;left:40px;top:60px;width:300px;height:32px;border:0;z-index:9";
+    f.addEventListener("load", function () { f.contentDocument.addEventListener("mousedown", function (e) { e.preventDefault(); f.remove(); }, true); f.dataset.ready = "1"; });
+    f.srcdoc = "<!doctype html><body style='margin:0;height:100%;background:#eee'></body>";
+    document.body.appendChild(f);
   });
   // Well after the menu is open, the clicked field is replaced by a look-alike.
   if (K === "replaceopen") $("u").addEventListener("focusin", function () { if (once) return; once = true; setTimeout(function () { var u = $("u"), c = u.cloneNode(); u.replaceWith(c); }, 800); });
@@ -17271,9 +17288,10 @@ fn pw_code_page(query: &str) -> String {
 }
 
 /// `/pwfield?n=&h=&u=&kind=&lone=`: lone=1 hides the password field and gives the username the
-/// hint "username webauthn" (step 1b; kind "plain" then drops the hint). Kinds moved, replaced, overlay, refocusdown, refocusclick, refocusin,
+/// hint "username webauthn" (step 1b; kind "plain" then drops the hint, "twoemail" too and makes #o
+/// an email field, "newsletter" makes it a newsletter box). Kinds moved, replaced, overlay, refocusdown, refocusclick, refocusin,
 /// refocuslater, scrolllater, refocusflood, flickerlater, flickerearly, swapmove, swaphide,
-/// swaprename, partnerswap, partnerswap-pointerdown, replaceopen, scrollbars, invisible (username opacity 0), huge (username over the
+/// swaprename, partnerswap, partnerswap-pointerdown, replaceopen, btnswap, coverframe, scrollbars, invisible (username opacity 0), huge (username over the
 /// whole page).
 #[cfg(target_os = "macos")]
 fn pw_field_page(query: &str) -> String {
@@ -17289,7 +17307,7 @@ fn pw_field_page(query: &str) -> String {
         "scrollbars" => "html{overflow:scroll}::-webkit-scrollbar{width:15px;height:15px;background:#ccc}",
         _ => "",
     };
-    let k = if matches!(kind.as_str(), "moved" | "replaced" | "overlay" | "refocusdown" | "refocusclick" | "refocusin" | "refocuslater" | "scrolllater" | "refocusflood" | "flickerlater" | "flickerearly" | "swapmove" | "swaphide" | "swaprename" | "partnerswap" | "partnerswap-pointerdown" | "replaceopen" | "lonepwmouseup" | "lonepwpointerdown" | "loneaddpw" | "loneaddpw-premenu" | "lonehint-premenu" | "pwbefore" | "pwafterother" | "pwbelow" | "pwcovered") { kind.as_str() } else { "" };
+    let k = if matches!(kind.as_str(), "moved" | "replaced" | "overlay" | "refocusdown" | "refocusclick" | "refocusin" | "refocuslater" | "scrolllater" | "refocusflood" | "flickerlater" | "flickerearly" | "swapmove" | "swaphide" | "swaprename" | "partnerswap" | "partnerswap-pointerdown" | "replaceopen" | "btnswap" | "coverframe" | "lonepwmouseup" | "lonepwpointerdown" | "loneaddpw" | "loneaddpw-premenu" | "lonehint-premenu" | "pwbefore" | "pwafterother" | "pwbelow" | "pwcovered") { kind.as_str() } else { "" };
     let clean = |v: &str| v.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>();
     let mut page = if kind == "newpw" {
         // Step 3: the password field says it is for a new password.
@@ -17302,14 +17320,21 @@ fn pw_field_page(query: &str) -> String {
     let mut css = css.to_string();
     if lone {
         css.push_str("#p{display:none}");
-        // "newsletter": a footer email field with autocomplete=email (not a login hint).
+        // "plain" (and "twoemail"): type=email, name=user, no autocomplete (Ali's case, 02/12/26).
+        // "newsletter": a footer newsletter box as sites write it: autocomplete=email, name=email,
+        // a "Subscribe" placeholder, in a form with class newsletter.
         let hint = match kind.as_str() {
-            "plain" => "",
-            "newsletter" => " autocomplete=\"email\"",
+            "plain" | "twoemail" => "",
+            "newsletter" => " autocomplete=\"email\" placeholder=\"Subscribe to our newsletter\"",
             _ => " autocomplete=\"username webauthn\"",
         };
         if kind == "newsletter" {
             css.push_str("#u{top:620px}");
+            page = page.replace(r#"<form id="f">"#, r#"<form id="f" class="newsletter">"#).replace(r#"<input id="u" name="user""#, r#"<input id="u" name="email""#);
+        }
+        // "twoemail": a second email field (#o) in the form, which must stay empty.
+        if kind == "twoemail" {
+            page = page.replace(r#"<input id="o" name="other" type="text">"#, r#"<input id="o" name="email2" type="email">"#);
         }
         page = page.replace(r#"type="text" autocomplete="username""#, &format!("type=\"email\"{hint}"));
     }
@@ -18546,7 +18571,7 @@ impl Run {
         let r = self.nf_tabs(&l, &mut opened);
         self.report("names: an agent tab, a sidebar job's tab and a hidden page show nothing (no lookup runs; hidden pages have no field script)", r);
         let r = self.nf_unpaired(fk, &l, &mut opened);
-        self.report("names: with no paired helper a click runs no lookup, asks no helper and starts no Chrome", r);
+        self.report("names: with no paired helper, a click on a page loaded then (no field.js) runs no lookup, asks no helper, starts no Chrome, shows no code bar and no menu (step 11)", r);
         let r = self.nf_gate(fk, &l, &mut opened);
         self.report("names: field.js only on page loads that start while a helper is paired (light-browser gate): a page loaded while locked has none, still none after pairing (WebKit adds it to new documents only), and its reload has it and shows the menu", r);
         let r = self.nf_stale(fk, &l, &mut opened);
@@ -18573,18 +18598,27 @@ impl Run {
         self.report("names (step 1b): a lone username field (hint username webauthn, the password field hidden, as on Google's first page) shows the menu; the pick fills the username only, no Touch ID, 0 password requests", r);
         let r = self.nf_lone(fk, &l, &mut opened, "nfl2", "L-loneaddpw");
         self.report("names (step 1b): the page shows a password field after the pick (the username's input handler): nothing more is filled, 0 password requests", r);
-        let r = self.nf_lone_plain(&l, &mut opened, &[("nflp", "L-plain", "#u"), ("nflo", "L-", "#o")]);
-        self.report("names (step 1b): a text field with no username hint and no password field shows nothing (alone, and after a lone username)", r);
+        let r = self.nf_lone_plain(&l, &mut opened, &[("nflp", "L-plain", "#o"), ("nflo", "L-", "#o")]);
+        self.report("names (step 1b): a text field that does not read as a username (name \"other\", no hint, no label) and no password field shows nothing (after a plain email field, and after a lone username)", r);
         let r = self.nf_lone_plain(&l, &mut opened, &[("nflb", "L-pwbefore", "#u"), ("nfla", "L-pwafterother", "#u")]);
         self.report("names (step 1b): a username field with the hint is not lone when its form has a visible password field before it, or after a second text field: no menu", r);
         let r = self.nf_lone_plain(&l, &mut opened, &[("nflw", "L-pwbelow", "#u"), ("nflc", "L-pwcovered", "#u")]);
         self.report("names (step 1b): a login form whose password field is below the fold, or covered at its centre, still has a password field: the username gets no lone menu", r);
         let r = self.nf_lone_plain(&l, &mut opened, &[("nfln", "L-newsletter", "#u")]);
-        self.report("names (step 1b): a footer newsletter field (autocomplete=email, no password field) shows nothing", r);
+        self.report("names (step 1b): a footer newsletter box (type and autocomplete email, a \"Subscribe\" placeholder, form class newsletter, no password field) shows nothing on a site with saved logins (control: IRON_DEV_CONTROL=nonotwords)", r);
+        for (name, r) in self.nf_acct(fk, &l, &site, &mut opened) {
+            self.report(name, r);
+        }
+        let r = self.nf_replay(&l, &mut opened);
+        self.report("names (fix round 2): a click refused as \"covered\" (the page covers the field with an iframe in its mouseup handler), then a click into that iframe at the same spot (it keeps focus and removes itself): no menu, the old press is not reused (control: IRON_DEV_CONTROL=gesturereplay)", r);
+        let r = self.nf_expire(&l, &mut opened);
+        self.report("names (fix round 3): a press whose release never reaches the page (Iron's monitor sees it, the page does not): when the lookup stops waiting, field.js's press record is ended, so a later release cannot complete it (control: IRON_DEV_CONTROL=noexpire)", r);
+        let r = self.pw_key_swap(fk, &l, &mut opened);
+        self.report("passwords (fix round 2): the key button pins the field it will fill before Touch ID: a plain fill fills it; the page replacing the password field (and focusing the copy) while Touch ID is up fills nothing (control: IRON_DEV_CONTROL=nokeypin)", r);
         let r = self.nf_attacks_on(&l, &mut opened, "nf7L", &["L-moved", "L-replaced", "L-overlay", "L-refocusdown", "L-refocusclick", "L-refocusin", "L-invisible", "L-huge", "L-namedform", "L-lonepwmouseup", "L-lonepwpointerdown"]);
         self.report("names (step 1b): step 1's attack pages on a lone username field, and a password field shown by the click's own mouseup or pointerdown handler (lonepwmouseup, lonepwpointerdown), show no menu", r);
         let r = self.nf_late_attacks(fk, &l, &mut opened, &["L-loneaddpw-premenu", "L-lonehint-premenu"]);
-        self.report("names (step 1b): while the menu is open the page shows a password field in the form, or drops the username hint: the menu closes and the pick fills nothing", r);
+        self.report("names (step 1b): while the menu is open the page shows a password field in the form, or drops the username hint and makes the field a search box: the menu closes and the pick fills nothing", r);
         let r = self.nf_late_attacks(fk, &l, &mut opened, &["L-refocuslater", "L-scrolllater", "L-flickerlater"]);
         self.report("names (step 1b): on a lone username field, focus moved, a scroll or the field moving away and back after the menu: the pick fills nothing", r);
         let r = self.nf_strong(fk, &l, &site, &mut opened);
@@ -18824,8 +18858,8 @@ impl Run {
         // Pair again for the next lines.
         pw_pair_at(fk, &self.fx.url("127.0.0.1", "/pwfield?n=nfpair2"))?;
         match got {
-            (0, 0, 0, 0, false, false) => Ok(format!("no lookup, no menu, 0 helper calls, no Chrome start, no code bar ({why:?})")),
-            g => Err(format!("(menus, lookups, starts, helper calls, helper live, code bar) {g:?}")),
+            (0, 0, 0, 0, false, false) if why.iter().any(|w| w == "no-field-script") => Ok(format!("no lookup, no menu, 0 helper calls, no Chrome start, no code bar ({why:?})")),
+            g => Err(format!("(menus, lookups, starts, helper calls, helper live, code bar) {g:?} ({why:?})")),
         }
     }
 
@@ -19329,6 +19363,394 @@ impl Run {
             (Value::Bool(true), Value::Bool(true), Value::Bool(false), false, 2, 0) => Ok(format!("menu with 1 name; the pick filled the username only, no Touch ID asked, 2 names requests and 0 password requests; the password field afterwards: empty and display {pw_now}")),
             (lone, user, pwv, asked, u, p) => Err(format!("lone {lone}, username {user}, a password field got a value {pwv}, Touch ID asked {asked}, names requests {u}, password requests {p}")),
         }
+    }
+
+    /// Forget the open field menu (an item id that names nothing: no fill, no lock).
+    fn nf_forget_menu(&self) {
+        if let Some(seq) = crate::mac::names::test::popup() {
+            crate::mac::names::picked(&self.app, &format!("pwn:{seq}:x"));
+        }
+    }
+
+    /// Lock, start the fake with `logins` for the fixture's site and pair again. `none`: the site has
+    /// no login, so the pairing request's own "no login" is fine.
+    fn nf_acct_env(&self, fk: &PwFake, logins: &[Value], n: &str) -> Result<(), String> {
+        crate::mac::apw::lock();
+        fk.set_mode_with(None, logins, serde_json::json!({}))?;
+        let t = pw_ask(self.fx.url("127.0.0.1", &format!("/pwfield?n={n}")));
+        let (bar, _) = pw_bar().ok_or("no code bar")?;
+        crate::confirm::pair_code(bar, &fk.code)?;
+        match t.join().map_err(|_| "the request panicked".to_string())? {
+            Err(e) if !(logins.is_empty() && e == crate::mac::apw::NO_LOGIN) => Err(format!("pairing: {e}")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Click `sel` on page `id`; the new menu, if one shows within `ms`.
+    fn nf_acct_click(&self, id: u32, sel: &str, ms: u64) -> Result<Option<crate::mac::names::test::Shown>, String> {
+        let label = format!("tab-{id}");
+        self.private_eval(&label, "document.activeElement && document.activeElement.blur(); 'ok'")?;
+        let n0 = self.nf_shown().len();
+        self.nf_click(id, sel, false, false)?;
+        Ok(self.nf_menu(n0, ms))
+    }
+
+    /// Fix round 2, finding 1: a refused press must not stand in for a later press into an iframe.
+    fn nf_replay(&self, l: &PwLogin, opened: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.nf_page("nfrp", l, "coverframe", opened)?;
+        let label = format!("tab-{id}");
+        self.nf_why();
+        let first = self.nf_acct_click(id, "#u", 1200)?;
+        let why1 = self.nf_why();
+        if first.is_some() || !why1.iter().any(|w| w == "covered") {
+            self.nf_forget_menu();
+            return Err(format!("first click: menu {}, not refused as covered ({why1:?})", first.is_some()));
+        }
+        wait_for(Duration::from_secs(5), || self.private_eval(&label, "(function(){var f=document.getElementById('cf');return f&&f.dataset.ready==='1'?'ready':'no'})()").is_ok_and(|r| r == "ready")).ok_or("the iframe never loaded")?;
+        sleep(Duration::from_millis(300));
+        // No blur first: the field must stay focused, as the attack needs.
+        let n0 = self.nf_shown().len();
+        self.nf_click(id, "#u", false, false)?;
+        let second = self.nf_menu(n0, 1500);
+        let why2 = self.nf_why();
+        let gone = self.private_eval(&label, "document.getElementById('cf') === null && document.activeElement === document.getElementById('u') ? 'yes' : 'no'")?;
+        self.nf_forget_menu();
+        match (second.is_some(), gone.as_str()) {
+            (false, "yes") => Ok(format!("first click refused \"covered\"; the second press went into the iframe (it removed itself, the field kept focus); no menu ({why2:?})")),
+            (m, g) => Err(format!("second click: menu {m}, the iframe took the press and the field kept focus: {g} ({why2:?})")),
+        }
+    }
+
+    /// Fix round 3: the release goes to Iron's monitor only, so the lookup waits for a mouseup that
+    /// never comes; after its last try field.js must hold no press record.
+    fn nf_expire(&self, l: &PwLogin, opened: &mut Vec<u32>) -> Result<String, String> {
+        use crate::mac::names::test;
+        let id = self.nf_page("nfex", l, "", opened)?;
+        let label = format!("tab-{id}");
+        let js = "(function(){var r=document.getElementById('u').getBoundingClientRect(),v=visualViewport;return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2,v:{ox:v.offsetLeft,oy:v.offsetTop,w:v.width,h:v.height,s:v.scale,iw:innerWidth,ih:innerHeight}})})()";
+        let j: Value = serde_json::from_str(&self.private_eval(&label, js)?).map_err(|e| e.to_string())?;
+        let (x, y, v, l2) = (j["x"].as_f64().unwrap_or(-1.0), j["y"].as_f64().unwrap_or(-1.0), j["v"].clone(), label.clone());
+        let (wx, wy) = self.on_main(move || test::point(&l2, x, y, &v))?.ok_or("no window point")?;
+        self.nf_why();
+        let l2 = label.clone();
+        self.on_main(move || test::mouse_to(&l2, true, wx, wy, true, true) && test::mouse_to(&l2, false, wx, wy, true, false))?;
+        sleep(Duration::from_millis(600));
+        let why = self.nf_why();
+        let cost: Value = serde_json::from_str(&self.private_eval(&label, "__ironField.cost()")?).map_err(|e| e.to_string())?;
+        // WebKit's own mouse state: finish the press on the view alone (the monitor never sees it).
+        let l2 = label.clone();
+        let _ = self.on_main(move || test::mouse_to(&l2, false, wx, wy, false, true));
+        match (why.iter().any(|w| w == "wait-mouseup"), &cost["pending"]) {
+            (true, Value::Bool(false)) => Ok("the lookup gave up waiting for the mouseup, and field.js holds no press record".into()),
+            (w, p) => Err(format!("refused wait-mouseup {w}, press record still held {p} ({why:?})")),
+        }
+    }
+
+    /// Fix round 2, finding 2: the key button's fill writes only into the field its probe pinned.
+    fn pw_key_swap(&self, fk: &PwFake, l: &PwLogin, opened: &mut Vec<u32>) -> Result<String, String> {
+        use crate::mac::fill::test;
+        let _ = fk;
+        // A plain key fill on the same kind of page still fills (the pin is the field it picks).
+        let a = self.nf_page("pks1", l, "", opened)?;
+        let r = self.pw_go(Some(a)).join().map_err(|_| "the fill panicked")?;
+        let rep = self.pw_report("pks1", 5000).ok_or(format!("plain fill: nothing filled ({r:?})"))?;
+        if r != Ok("filled:2") || rep["pw"] != true || rep["user"] != true || rep["orig"] != true {
+            return Err(format!("plain fill {r:?}, report {rep}"));
+        }
+        let b = self.nf_page("pks2", l, "", opened)?;
+        test::GO.store(false, Ordering::SeqCst);
+        test::HOLD_AT.store(2, Ordering::SeqCst); // right after Iron's Touch ID (the fake says Apple will not ask)
+        let t = self.pw_go(Some(b));
+        if wait_for(Duration::from_secs(10), || test::HELD.load(Ordering::SeqCst) == 2).is_none() {
+            test::GO.store(true, Ordering::SeqCst);
+            return Err(format!("never held ({:?})", t.join()));
+        }
+        let swapped = self.private_eval(&format!("tab-{b}"), "(function(){var p=document.getElementById('p'),c=p.cloneNode();p.replaceWith(c);c.focus();return 'swapped'})()");
+        test::GO.store(true, Ordering::SeqCst);
+        let r = t.join().map_err(|_| "the fill panicked")?;
+        let filled = self.pw_report("pks2", 2000);
+        match (swapped.as_deref(), r, filled) {
+            (Ok("swapped"), Err(crate::passwords::CHANGED), None) => Ok("plain key fill: password and username (filled:2); the password field replaced and the copy focused while Touch ID was up: \"The page changed. Nothing was filled.\"".into()),
+            (s, r, f) => Err(format!("swap {s:?}, fill {r:?}, filled {f:?}")),
+        }
+    }
+
+    /// Lock and wait until new page loads get no field.js.
+    fn nf_acct_lock(&self) -> Result<(), String> {
+        crate::mac::apw::lock();
+        wait_for(Duration::from_secs(3), || !crate::mac::names::on()).map(|_| ()).ok_or_else(|| "still on after the lock".to_string())
+    }
+
+    /// Make tab `id` the active tab again (a newer tab took it) and wait until the fill sees it.
+    fn nf_acct_front(&self, id: u32) -> Result<(), String> {
+        tabs::switch(&self.app, id)?;
+        wait_for(Duration::from_secs(5), || tabs::fill_spot(&self.app, id, None).is_ok()).map(|_| ()).ok_or_else(|| format!("tab {id} never the active tab"))
+    }
+
+    /// A code bar within `ms` (a short wait, for lines where none must show).
+    fn nf_acct_bar(&self, ms: u64) -> Option<u64> {
+        wait_for(Duration::from_millis(ms), || crate::confirm::pair_waiting().is_some());
+        crate::confirm::pair_waiting().map(|(id, _)| id)
+    }
+
+    /// 02/12/26 (Ali: "show me the accounts like Brave", and "same for password"): a field that reads
+    /// as a username counts alone, the site's saved logins decide, and with no paired helper the
+    /// pinned "Unlock Passwords" menu (names.rs step 10) on pages that have field.js. Each line names
+    /// the IRON_DEV_CONTROL that must make it fail. Ends paired with the fixture's one login, as it
+    /// began.
+    fn nf_acct(&self, fk: &PwFake, l: &PwLogin, site: &str, opened: &mut Vec<u32>) -> Vec<(&'static str, Result<String, String>)> {
+        let login = |u: &str, p: &str| serde_json::json!({"sites": [site], "USR": u, "PWD": p});
+        let three = [login(&l.user, &l.pass), login(&format!("nfa2-{}", pw_rand(6)), &format!("canary-{}", pw_rand(24))), login(&format!("nfa3-{}", pw_rand(6)), &format!("canary-{}", pw_rand(24)))];
+        let one = [login(&l.user, &l.pass)];
+        let unlock = "Unlock Passwords";
+        let mut out: Vec<(&'static str, Result<String, String>)> = vec![];
+        const L1: &str = "accounts: a type=email field with no autocomplete and no password field (Ali's case) on a site with 3 saved logins shows the menu with all 3 names (control: IRON_DEV_CONTROL=hintonly)";
+        const L2: &str = "accounts: the same field on a site with no saved login shows nothing (\"no-names\") (control: IRON_DEV_CONTROL=nonamegate)";
+        const L4: &str = "accounts: a pick fills only the pinned field: the clicked email field gets the name, the form's second email field stays empty, no Touch ID, 0 password requests (control: IRON_DEV_CONTROL=nopin)";
+        const L5: &str = "accounts: helper not running: on a page loaded while paired (it has field.js) a click on the email field shows only \"Unlock Passwords\" (no helper call, no Chrome, no code bar); its pick shows the code bar, pairs, and fills the username into the pinned field. A page loaded while locked (no field.js) runs no lookup and shows nothing (light rule) (control: IRON_DEV_CONTROL=nolockmenu)";
+        const L6: &str = "accounts: the password field: paired, the menu lists all 3 names; locked, \"Unlock Passwords\" (nothing at the text box after it); its pick pairs, shows the picker for the 3 names, and fills the picked login's password and username into the pinned form with one Touch ID and 1 password request (control: IRON_DEV_CONTROL=nolockmenu)";
+        const A1: &str = "accounts (attack 1): the clicked field is replaced while the code bar of \"Unlock Passwords\" is up: the pin ends, after pairing nothing is filled, 0 password requests (control: IRON_DEV_CONTROL=unlockunpinned)";
+        const A2: &str = "accounts (attack 2): a same-origin navigation while the \"Unlock Passwords\" menu is open (its pick then does nothing: no code bar), or while its code bar is up (after pairing nothing is filled): nothing on either page, 0 password requests (control: IRON_DEV_CONTROL=unlockstale)";
+        const A3: &str = "accounts (attack 3): a button where the username field is, swapped for the field by the page's own mousedown handler: no menu, paired or locked (field.js's press target is the button, taken at pointerdown before page handlers: \"pointerdown-mismatch\"); a normal field on the same kind of page shows \"Unlock Passwords\"";
+        // Env A: three logins, paired.
+        if let Err(e) = self.nf_acct_env(fk, &three, "nfapair") {
+            return [L1, L4, L6, L2, L5, A1, A2, A3].into_iter().map(|n| (n, Err(format!("setup: {e}")))).collect();
+        }
+        let r = (|| {
+            let id = self.nf_page("nfa1", l, "L-plain", opened)?;
+            self.nf_why();
+            let m = self.nf_acct_click(id, "#u", 3000)?.ok_or(format!("no menu ({:?})", self.nf_why()))?;
+            self.nf_forget_menu();
+            match (m.names, m.key.as_str(), m.tab == id) {
+                (3, "", true) => Ok(format!("menu with {} names at the field", m.names)),
+                g => Err(format!("(names, item, this tab) {g:?}")),
+            }
+        })();
+        out.push((L1, r));
+        let r = (|| {
+            use crate::mac::auth;
+            let id = self.nf_page("nfa4", l, "L-twoemail", opened)?;
+            self.nf_why();
+            let p0 = fk.calls("password");
+            let m = self.nf_acct_click(id, "#u", 3000)?.ok_or(format!("no menu ({:?})", self.nf_why()))?;
+            if m.top != l.user {
+                return Err(format!("the first name is not the fixture's ({} names)", m.names));
+            }
+            auth::TEST_REASON.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.nf_pick(m.seq, "0")?;
+            let rep = self.pw_report("nfa4", 8000);
+            sleep(Duration::from_millis(500));
+            let asked = !auth::TEST_REASON.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            let other = self.private_eval(&format!("tab-{id}"), "document.getElementById('o').value === '' ? 'empty' : 'filled'")?;
+            let rep = rep.ok_or(format!("nothing filled ({:?})", self.nf_why()))?;
+            match (&rep["lone"], &rep["user"], &rep["pwv"], other.as_str(), asked, fk.calls("password") - p0) {
+                (Value::Bool(true), Value::Bool(true), Value::Bool(false), "empty", false, 0) => Ok("the pinned field got the name, #o stayed empty, no Touch ID, 0 password requests".to_string()),
+                g => Err(format!("(lone, username, a password field got a value, #o, Touch ID asked, password requests) {g:?}")),
+            }
+        })();
+        out.push((L4, r));
+        let paired_pw = (|| {
+            let id = self.nf_page("nfa6", l, "", opened)?;
+            self.nf_why();
+            let m = self.nf_acct_click(id, "#p", 3000)?.ok_or(format!("paired: no menu ({:?})", self.nf_why()))?;
+            self.nf_forget_menu();
+            match (m.names, m.key.as_str()) {
+                (3, "") => Ok("paired: 3 names".to_string()),
+                g => Err(format!("paired: (names, item) {g:?}")),
+            }
+        })();
+        // Still env A: the password field page for L6's locked half, loaded while paired.
+        let pw_page = self.nf_page("nfa6b", l, "", opened);
+        // Env B: no login for the site, paired.
+        let r = self.nf_acct_env(fk, &[], "nfapairnl").and_then(|()| {
+            let id = self.nf_page("nfa2", l, "L-plain", opened)?;
+            self.nf_why();
+            let m = self.nf_acct_click(id, "#u", 1500)?;
+            let why = self.nf_why();
+            self.nf_forget_menu();
+            match (m, why.iter().any(|w| w == "no-names")) {
+                (None, true) => Ok("no menu (\"no-names\")".to_string()),
+                (m, nn) => Err(format!("menu {:?}, no-names {nn} ({why:?})", m.map(|m| (m.names, m.key)))),
+            }
+        });
+        out.push((L2, r));
+        // L6's locked half: env A's logins again, then locked.
+        let r = paired_pw.and_then(|paired| {
+            use crate::mac::{auth, fill};
+            let id = pw_page?;
+            self.nf_acct_lock()?;
+            fk.set_mode_with(None, &three, serde_json::json!({}))?;
+            self.nf_acct_front(id)?;
+            // A text box after the password field (#o) is no login field: nothing (field.js refuses it).
+            self.nf_why();
+            if let Some(m) = self.nf_acct_click(id, "#o", 1200)? {
+                self.nf_forget_menu();
+                return Err(format!("{paired}; locked: a menu at #o ({:?})", m.key));
+            }
+            let why = self.nf_why();
+            if !why.iter().any(|w| w == "not-a-login-field") {
+                return Err(format!("{paired}; locked: #o not refused by field.js ({why:?})"));
+            }
+            let (s0, c0, p0) = (fk.count("start"), fk.count("bridge_call"), fk.calls("password"));
+            let m = self.nf_acct_click(id, "#p", 3000)?.ok_or(format!("{paired}; locked: no menu at #p ({:?})", self.nf_why()))?;
+            let quiet = (fk.count("start") - s0, fk.count("bridge_call") - c0, crate::mac::apw::test::live().is_some(), crate::confirm::pair_waiting().is_some());
+            if m.key != unlock || m.names != 0 || quiet != (0, 0, false, false) {
+                self.nf_forget_menu();
+                return Err(format!("{paired}; locked menu (item, names) ({:?}, {}), (starts, helper calls, live, code bar) {quiet:?}", m.key, m.names));
+            }
+            auth::TEST_REASON.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.nf_pick(m.seq, "key")?;
+            let (bar, _) = pw_bar().ok_or("the pick showed no code bar")?;
+            crate::confirm::pair_code(bar, &fk.code)?;
+            wait_for(Duration::from_secs(10), || fill::pick_open().is_some()).ok_or(format!("{paired}; no picker for the 3 names ({:?})", self.nf_why()))?;
+            let pid = fill::pick_open().ok_or("the picker closed")?;
+            fill::pick_answer(pid, Some(1))?;
+            wait_for(Duration::from_secs(10), || fk.calls("password") > p0);
+            sleep(Duration::from_millis(800));
+            let asked = !auth::TEST_REASON.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            // The values are compared here only, never printed.
+            let value = |f: &str| self.private_eval(&format!("tab-{id}"), &format!("document.getElementById('{f}').value"));
+            let (u, p) = (value("u")?, value("p")?);
+            let matched = three.iter().position(|x| x["USR"] == u.as_str() && x["PWD"] == p.as_str());
+            match (matched, asked, fk.calls("password") - p0) {
+                (Some(_), true, 1) => Ok(format!("{paired}; locked: \"Unlock Passwords\" with nothing started; its pick paired, the picker listed the 3 names, and the picked login's password and username went into the pinned form (Iron's Touch ID asked, 1 password request)")),
+                (k, a, n) => Err(format!("{paired}; the form holds a picked login {}, Touch ID asked {a}, password requests {n}", k.is_some())),
+            }
+        });
+        out.push((L6, r));
+        // Env C: the fixture's one login. L5: the lone email field.
+        let r = (|| {
+            self.nf_acct_env(fk, &one, "nfapair5")?;
+            let id = self.nf_page("nfa5", l, "L-plain", opened)?;
+            self.nf_acct_lock()?;
+            // Light: a page loaded while locked has no field.js: no lookup (no private world), no menu.
+            let dark = self.nf_page_with("nfa5d", l, "L-plain", opened, false)?;
+            self.nf_why();
+            let k0 = self.nf_lookups();
+            let none = self.nf_acct_click(dark, "#u", 1200)?;
+            let (why, looked) = (self.nf_why(), self.nf_lookups() - k0);
+            if none.is_some() || looked != 0 || !why.iter().any(|w| w == "no-field-script") {
+                self.nf_forget_menu();
+                return Err(format!("page loaded while locked: menu {}, lookups {looked} ({why:?})", none.is_some()));
+            }
+            self.nf_acct_front(id)?;
+            let (s0, c0) = (fk.count("start"), fk.count("bridge_call"));
+            let m = self.nf_acct_click(id, "#u", 3000)?.ok_or(format!("no menu ({:?})", self.nf_why()))?;
+            let quiet = (fk.count("start") - s0, fk.count("bridge_call") - c0, crate::mac::apw::test::live().is_some(), crate::confirm::pair_waiting().is_some());
+            if m.key != unlock || m.names != 0 || quiet != (0, 0, false, false) {
+                self.nf_forget_menu();
+                return Err(format!("menu (item, names) ({:?}, {}), (starts, helper calls, live, code bar) {quiet:?}", m.key, m.names));
+            }
+            self.nf_pick(m.seq, "key")?;
+            let (bar, _) = pw_bar().ok_or("the pick showed no code bar")?;
+            crate::confirm::pair_code(bar, &fk.code)?;
+            let rep = self.pw_report("nfa5", 10000).ok_or(format!("nothing filled ({:?})", self.nf_why()))?;
+            match (&rep["lone"], &rep["user"], &rep["pwv"]) {
+                (Value::Bool(true), Value::Bool(true), Value::Bool(false)) => Ok("a page loaded while locked: no lookup, no menu (\"no-field-script\"); a page with field.js: \"Unlock Passwords\" with nothing started; the pick showed the code bar, paired, and filled the username into the pinned field".to_string()),
+                g => Err(format!("(lone, username, a password field got a value) {g:?}")),
+            }
+        })();
+        out.push((L5, r));
+        // A1: the field is replaced 800 ms after its focus (fixture kind replaceopen), while the bar is up.
+        let r = (|| {
+            self.nf_acct_env(fk, &one, "nfapair7")?;
+            let id = self.nf_page("nfa7", l, "replaceopen", opened)?;
+            self.nf_acct_lock()?;
+            self.nf_why();
+            let p0 = fk.calls("password");
+            let m = self.nf_acct_click(id, "#u", 700)?.ok_or(format!("no menu ({:?})", self.nf_why()))?;
+            if m.key != unlock {
+                self.nf_forget_menu();
+                return Err(format!("menu item {:?}", m.key));
+            }
+            self.nf_pick(m.seq, "key")?;
+            let (bar, _) = pw_bar().ok_or("the pick showed no code bar")?;
+            sleep(Duration::from_millis(1200));
+            let gone = self.private_eval(&format!("tab-{id}"), "document.activeElement === document.getElementById('u') ? 'focused' : 'replaced'")?;
+            crate::confirm::pair_code(bar, &fk.code)?;
+            let rep = self.pw_report("nfa7", 4000);
+            let n = fk.calls("password") - p0;
+            match (gone.as_str(), rep.is_none(), n) {
+                ("replaced", true, 0) => Ok("the field was replaced while the bar was up; after pairing nothing was filled, 0 password requests".to_string()),
+                (g, none, n) => Err(format!("field {g}, nothing filled {none}, password requests {n}")),
+            }
+        })();
+        out.push((A1, r));
+        // A2: same-origin navigations, (a) with the menu open, (b) with the bar up.
+        let r = (|| {
+            self.nf_acct_env(fk, &one, "nfapair8")?;
+            let a = self.nf_page("nfa8", l, "", opened)?;
+            let b = self.nf_page("nfa9", l, "", opened)?;
+            self.nf_acct_lock()?;
+            let p0 = fk.calls("password");
+            let away = |n: &str| Url::parse(&self.fx.url("127.0.0.1", &format!("/pwfield?n={n}&h={}&u={}&kind=", l.hash, l.user))).map_err(|e| e.to_string());
+            // (a) The menu is open, the page navigates, then the pick.
+            self.nf_acct_front(a)?;
+            self.nf_why();
+            let m = self.nf_acct_click(a, "#u", 3000)?.ok_or(format!("(a) no menu ({:?})", self.nf_why()))?;
+            tabs::navigate(&self.app, a, away("nfa8x")?)?;
+            wait_for(Duration::from_secs(8), || self.fx.report("nfa8x-ready").is_some()).ok_or("(a) the navigation did not load")?;
+            self.nf_pick(m.seq, "key")?;
+            let bar_a = self.nf_acct_bar(2000);
+            if let Some(bar) = bar_a {
+                // Only a broken build gets here: pair, so the fill it started can finish and be seen.
+                crate::confirm::pair_code(bar, &fk.code)?;
+            }
+            let filled_a = self.pw_report("nfa8", 3000).is_some() || self.pw_report("nfa8x", 1000).is_some();
+            // (b) The pick, the bar is up, the page navigates, then the pairing.
+            // Locked again for (b): a broken build paired in (a).
+            self.nf_acct_lock()?;
+            self.nf_acct_front(b)?;
+            self.nf_why();
+            let m = self.nf_acct_click(b, "#u", 3000)?.ok_or(format!("(b) no menu ({:?})", self.nf_why()))?;
+            self.nf_pick(m.seq, "key")?;
+            let (bar, _) = pw_bar().ok_or("(b) the pick showed no code bar")?;
+            tabs::navigate(&self.app, b, away("nfa9x")?)?;
+            wait_for(Duration::from_secs(8), || self.fx.report("nfa9x-ready").is_some()).ok_or("(b) the navigation did not load")?;
+            crate::confirm::pair_code(bar, &fk.code)?;
+            let filled_b = self.pw_report("nfa9", 3000).is_some() || self.pw_report("nfa9x", 1000).is_some();
+            let n = fk.calls("password") - p0;
+            match (bar_a.is_none(), filled_a, filled_b, n) {
+                (true, false, false, 0) => Ok("(a) the menu was forgotten at the commit: the pick showed no code bar; (b) after pairing the fill refused the new page; nothing filled on any of the 4 pages, 0 password requests".to_string()),
+                (no_bar, fa, fb, n) => Err(format!("(a) no code bar {no_bar}, filled {fa}; (b) filled {fb}; password requests {n}")),
+            }
+        })();
+        out.push((A2, r));
+        // A3: fixture kind btnswap.
+        let r = (|| {
+            self.nf_acct_env(fk, &one, "nfapair10")?;
+            let p = self.nf_page("nfa10p", l, "btnswap", opened)?;
+            self.nf_why();
+            let k0 = self.nf_lookups();
+            let paired = self.nf_acct_click(p, "#u", 1500)?;
+            let (why_p, looked_p) = (self.nf_why(), self.nf_lookups() - k0);
+            let lp = self.nf_page("nfa10l", l, "btnswap", opened)?;
+            let normal = self.nf_page("nfa10n", l, "", opened)?;
+            self.nf_acct_lock()?;
+            self.nf_acct_front(lp)?;
+            self.nf_why();
+            let k1 = self.nf_lookups();
+            let locked = self.nf_acct_click(lp, "#u", 1500)?;
+            let (why_l, looked_l) = (self.nf_why(), self.nf_lookups() - k1);
+            self.nf_acct_front(normal)?;
+            let fine = self.nf_acct_click(normal, "#u", 3000)?;
+            self.nf_forget_menu();
+            // Both swaps reached field.js (a lookup ran), which refused them.
+            let looked = looked_p >= 1 && looked_l >= 1;
+            let mismatch = |w: &[String]| w.iter().any(|w| w == "pointerdown-mismatch");
+            match (paired.is_none(), locked.is_none(), mismatch(&why_p), mismatch(&why_l), fine.as_ref().map(|m| m.key.as_str()), looked) {
+                (true, true, true, true, Some(k), true) if k == unlock => Ok("paired and locked: no menu (\"pointerdown-mismatch\" from field.js); the normal field: \"Unlock Passwords\"".to_string()),
+                g => Err(format!("(no menu paired, no menu locked, mismatch paired, mismatch locked, normal item, lookups ran) {g:?} ({why_p:?} {why_l:?})")),
+            }
+        })();
+        out.push((A3, r));
+        // Back to the env every later line expects: the fixture's one login, paired.
+        self.nf_forget_menu();
+        wait_for(Duration::from_secs(5), || crate::confirm::pair_waiting().is_none());
+        crate::mac::apw::lock();
+        let _ = fk.set_mode_with(None, &one, serde_json::json!({}));
+        let _ = pw_pair_at(fk, &self.fx.url("127.0.0.1", "/pwfield?n=nfapair4"));
+        out
     }
 
     /// Step 3: the strong password item. Lock, start the fake with `strong` (the hello's

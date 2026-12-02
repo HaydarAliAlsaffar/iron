@@ -19,16 +19,33 @@
 // answers what the page shows, before any helper request or Touch ID: "pw" (a visible password
 // field and no visible username field before it), "pwu" (one before it, or several password
 // fields), "user" (no visible password field but one username field: the focused one, else the
-// only one; type=email or a username, webauthn or email autocomplete), "nofield". With USER set,
+// only one; one that reads as a username, field.js's `userish`), "nofield". With USER set,
 // that username goes into that field alone ("filled:u"); a password field shown by then: "moved".
 // CODE true (Phase 6 step 4): PASS is a verification code for the pinned code field (field.js kind
 // "code"). Only 4 to 10 ASCII digits go in, only into that field, only if its pin holds right now
 // ("filled:c"), and never more digits than its maxlength; anything else is "moved". Never Enter, never a submit.
+// KEY (fix round 2, the key button and Edit > Fill Password): the probe pins the field it would fill
+// (the focused or only password field and the username before it, or the username field) in this
+// world (window.__ironKey, one slot) and answers "<kind>:<id>". The write takes KEY and fills only
+// if the field it would pick now is that same element ("moved" if it is gone, replaced or another
+// field took focus); a username that changed is left out ("filled:1"). The slot is used up either way.
 // Every field that gets a password or a code goes into window.__ironFilled (this world only, so the
 // page cannot see or change it). agent.js hides those fields from Claude whatever type they have later.
-(function (ORIGIN, USER, PASS, PIN, CODE) {
+(function (ORIGIN, USER, PASS, PIN, CODE, KEY) {
   if (window.top !== window || location.origin !== ORIGIN) return "origin";
   if (!window.__ironFilled) Object.defineProperty(window, "__ironFilled", { value: new WeakSet() });
+  if (!window.__ironKey) Object.defineProperty(window, "__ironKey", { value: { k: null } });
+  var slot = window.__ironKey;
+  var pinKey = function (kind, pwEl, userEl) {
+    var id = Array.prototype.map.call(crypto.getRandomValues(new Uint8Array(8)), function (b) { return (b < 16 ? "0" : "") + b.toString(16); }).join("");
+    slot.k = { id: id, pw: pwEl ? new WeakRef(pwEl) : null, user: userEl ? new WeakRef(userEl) : null };
+    return kind + ":" + id;
+  };
+  var takeKey = function () {
+    var k = slot.k;
+    slot.k = null;
+    return k && typeof KEY === "string" && k.id === KEY ? { pw: k.pw ? k.pw.deref() : null, user: k.user ? k.user.deref() : null } : null;
+  };
   var secret = function (el) { WeakSet.prototype.add.call(window.__ironFilled, el); };
   var get = function (proto, name) { return Object.getOwnPropertyDescriptor(proto, name).get; };
   var qsa = Document.prototype.querySelectorAll;
@@ -78,16 +95,45 @@
     if (pws.length) {
       if (USER !== null) return "moved";
       var p0 = now && pws.indexOf(now) >= 0 ? now : pws.length === 1 ? pws[0] : null;
-      return p0 && !userBefore(p0) ? "pw" : "pwu";
+      if (!p0) return "many";
+      var ub = userBefore(p0);
+      return pinKey(ub ? "pwu" : "pw", p0, ub);
     }
+    // The field menu's username test (field.js `userish`; 02/12/26), so the key button finds the same
+    // username-only fields the field menu does.
+    // userish:begin
+    var userish = (function () {
+      var I = HTMLInputElement.prototype, A = Element.prototype.getAttribute, g = function (p, n) { return Object.getOwnPropertyDescriptor(p, n).get; };
+      var typ = g(I, "type"), frm = g(I, "form"), lbs = g(I, "labels"), txt = g(Node.prototype, "textContent"), len = g(NodeList.prototype, "length"), item = NodeList.prototype.item;
+      var W = /user|login|log[-_ ]?in|sign[-_ ]?in|e-?mail|account|phone|mobile|identifier/i;
+      var NOT = /(^|[^a-z])(newsletter|subscribe(?!r)|subscription|search|coupon|promo|voucher|gift|referral|invite|recipient|friend)/i;
+      var at = function (e, k) { return String(A.call(e, k) || "").slice(0, 200); };
+      return function (e) {
+        if (!(e instanceof HTMLInputElement) || !/^(text|email|tel)$/.test(typ.call(e))) return false;
+        var ac = at(e, "autocomplete");
+        if (/(^|\s)(username|webauthn)(\s|$)/i.test(ac)) return true;
+        var said = [at(e, "name"), at(e, "id"), at(e, "placeholder"), at(e, "aria-label")].join(" ");
+        var ls = lbs.call(e), n = ls ? Math.min(len.call(ls), 3) : 0;
+        for (var i = 0; i < n; i++) said += " " + String(txt.call(item.call(ls, i)) || "").slice(0, 200);
+        var f = frm.call(e);
+        var near = said + " " + at(e, "class") + (f ? " " + [at(f, "id"), at(f, "name"), at(f, "class"), at(f, "action").split("?")[0]].join(" ") : "");
+        if (NOT.test(near)) return false;
+        return /(^|\s)email(\s|$)/i.test(ac) || typ.call(e) === "email" || W.test(said);
+      };
+    })();
+    // userish:end
+    // The old test (29/11/26) stays a floor: type=email or a username, webauthn or email autocomplete
+    // always counts, whatever words are near it; `userish` only adds fields.
     var attrOf = Element.prototype.getAttribute;
     var users = Array.prototype.filter.call(qsa.call(document, "input"), function (e) {
       var t = typeOf.call(e);
-      return /^(text|email|tel)$/.test(t) && shown(e) && (t === "email" || /(^|\s)(username|webauthn|email)(\s|$)/i.test(String(attrOf.call(e, "autocomplete") || "")));
+      return /^(text|email|tel)$/.test(t) && shown(e) && (t === "email" || /(^|\s)(username|webauthn|email)(\s|$)/i.test(String(attrOf.call(e, "autocomplete") || "")) || userish(e));
     });
     var u0 = now && users.indexOf(now) >= 0 ? now : users.length === 1 ? users[0] : null;
     if (!u0) return "nofield";
-    if (USER === null) return "user";
+    if (USER === null) return pinKey("user", null, u0);
+    var ku = takeKey();
+    if (!ku || u0 !== ku.user) return "moved";
     put(u0, USER);
     return "filled:u";
   }
@@ -114,6 +160,8 @@
     var a = active.call(document);
     pw = a && isInput(a) && typeOf.call(a) === "password" && shown(a) ? a : all.length === 1 ? all[0] : null;
     if (!pw) return all.length ? "many" : "nofield";
+    var k = takeKey();
+    if (!k || pw !== k.pw) return "moved";
   }
   if (PIN === null && USER !== null) {
     var form = formOf.call(pw);
@@ -125,6 +173,7 @@
         break;
       }
     }
+    if (!k || user !== k.user) user = null;
   }
   // The native setter, then the events a person's typing sends, so the page's own code sees it.
   function put(el, v) {

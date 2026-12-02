@@ -9,20 +9,22 @@
 // trusted mouse press lands on an input, inside that press's first listener, or when Rust asks.
 // On a press of a login-type field it picks that field's partner. It answers only when Rust asks,
 // after a real click seen by Iron's event monitor:
-// - lookup(): the field this click focused, if it is a visible password field, the username field
-//   right before one, or a lone username field (step 1b: an autocomplete token username, email or
-//   webauthn, and no visible password field in its form), with its box; pins it under a random id.
+// - lookup(): (single use: it ends the press record) the field this click focused, if it is a visible password field, the username field
+//   right before one, or a lone username field (step 1b, widened 02/12/26: a field that reads as a
+//   username, `userish`, and no rendered password field in its form), with its box; pins it under a
+//   random id. Whether a menu shows is then up to the helper's saved logins for the site.
 //   Step 4: or a verification code field (autocomplete one-time-code, or the heuristic in `otp`).
 // - Step 2 (save, mac/save.rs): at a real Enter in a login-type field, or a real press on a submit
 //   control, the typed username and password are posted once ("save"), before any page handler,
 //   with where they came from: a value no trusted input left there is not Ali's (fix round 1).
-// - final(id): the pin still holds (strict), nothing was typed, and this load may show a menu for
-//   this field (once per field, 3 per load); marks it shown.
+// - final(id, long): the pin still holds (strict), nothing was typed, and this load may show a menu
+//   for this field (once per field, 3 per load); marks it shown. long: the "Unlock Passwords" menu.
 // - target(id): for fill.js, the pinned fields if the pin still holds ({code} for a code pin). holds(id): the same check,
 //   answered as "ok" or "no" (the fill asks it before Touch ID and the helper). done(id): the fill
 //   used the pin; it never holds again.
 // Every fact that ends a click or a pin is a flag that, once set, stays set (no bounded logs). While
-// a pin lives (from the click to the fill, at most 5 s before its menu and 60 s after), a watch
+// a pin lives (from the click to the fill, at most 5 s before its menu and 60 s after, 180 s for
+// "Unlock Passwords"), a watch
 // re-checks it on every DOM change, scroll, resize and painted frame; one failed check ends the pin
 // for good. With no live pin nothing watches.
 // Every DOM read goes through this world's own prototypes: a page element named "activeElement"
@@ -97,8 +99,37 @@
       return f ? Array.prototype.slice.call(elemsOf.call(f)) : Array.prototype.filter.call(qsa.call(document, "input"), function (x) { return !formOf.call(x); });
     };
     // A login autocomplete token (step 1b), read as an attribute (the IDL value drops tokens). Not
-    // "email": newsletter, checkout and contact fields use it.
+    // "email": newsletter, checkout and contact fields use it. Step 2's save of a lone username and
+    // step 4's code test still use this strict one.
     var hint = function (e) { return /(^|\s)(username|webauthn)(\s|$)/i.test(String(attrOf.call(e, "autocomplete") || "")); };
+    // The field menu's lone field (02/12/26, Ali: "show me the accounts like Brave"): a text, email or
+    // tel field that reads as a username. The helper's saved logins for the site then decide (no
+    // names, no menu), so a newsletter box on a site with no login shows nothing. Reads as a
+    // username: autocomplete username or webauthn; or, unless the field or its form reads as a
+    // newsletter, search, promo or invite box: autocomplete email, type email, or user, login,
+    // sign-in, email, account, phone or identifier in its name, id, placeholder, aria-label or label.
+    // The same block is in fill.js (names.rs's test checks they match).
+    // userish:begin
+    var userish = (function () {
+      var I = HTMLInputElement.prototype, A = Element.prototype.getAttribute, g = function (p, n) { return Object.getOwnPropertyDescriptor(p, n).get; };
+      var typ = g(I, "type"), frm = g(I, "form"), lbs = g(I, "labels"), txt = g(Node.prototype, "textContent"), len = g(NodeList.prototype, "length"), item = NodeList.prototype.item;
+      var W = /user|login|log[-_ ]?in|sign[-_ ]?in|e-?mail|account|phone|mobile|identifier/i;
+      var NOT = /(^|[^a-z])(newsletter|subscribe(?!r)|subscription|search|coupon|promo|voucher|gift|referral|invite|recipient|friend)/i;
+      var at = function (e, k) { return String(A.call(e, k) || "").slice(0, 200); };
+      return function (e) {
+        if (!(e instanceof HTMLInputElement) || !/^(text|email|tel)$/.test(typ.call(e))) return false;
+        var ac = at(e, "autocomplete");
+        if (/(^|\s)(username|webauthn)(\s|$)/i.test(ac)) return true;
+        var said = [at(e, "name"), at(e, "id"), at(e, "placeholder"), at(e, "aria-label")].join(" ");
+        var ls = lbs.call(e), n = ls ? Math.min(len.call(ls), 3) : 0;
+        for (var i = 0; i < n; i++) said += " " + String(txt.call(item.call(ls, i)) || "").slice(0, 200);
+        var f = frm.call(e);
+        var near = said + " " + at(e, "class") + (f ? " " + [at(f, "id"), at(f, "name"), at(f, "class"), at(f, "action").split("?")[0]].join(" ") : "");
+        if (NOT.test(near)) return false;
+        return /(^|\s)email(\s|$)/i.test(ac) || typ.call(e) === "email" || W.test(said);
+      };
+    })();
+    // userish:end
     // Step 3: a password field whose autocomplete has new-password (Rust offers Apple's strong password there).
     // Also a sign-up page that marks its field current-password (ElevenLabs, 30/11/26): sign-up words in
     // the page path, the form action or the field's name, id or test id, or two password fields in one
@@ -124,7 +155,7 @@
       var ml = Number(attrOf.call(e, "maxlength")), w = String(nameOf.call(e)) + " " + String(idOf.call(e));
       if (!(String(attrOf.call(e, "inputmode") || "").toLowerCase() === "numeric" && ml >= 4 && ml <= 8 && /otp|code/i.test(w))) return false;
       if (/zip|post|promo|coupon|country|area|phone|pin|cvc|cvv|card|security|gift|voucher|referral|dial/i.test(w)) return false;
-      return !(isUser(e) && partner(e) !== undefined);
+      return !(isUser(e) && partner(e, true) !== undefined);
     };
     // Loose: rendered at all (not display:none or visibility:hidden, here or above). Position,
     // cover, size, opacity and disabled do not matter. Unknown counts as rendered. This decides
@@ -133,10 +164,11 @@
     // The clicked field's partner: a password field gets the visible username field right before it
     // (or null); a username field gets the next visible password field, and only if no other visible
     // username field comes between (so it is the one fill.js would pair). Step 1b: a username field
-    // with no such password gets null (alone) if it has the hint and its form has no rendered
-    // password field at all (below the fold, covered or faint still counts); a pick then fills it
-    // alone. undefined: does not count.
-    var partner = function (e) {
+    // with no such password gets null (alone) if it reads as a username (`userish`) and its form has
+    // no rendered password field at all (below the fold, covered or faint still counts); a pick then
+    // fills it alone. undefined: does not count. `old`: the step 1b hint only (step 4's code test, so
+    // a code field whose label says "phone" stays a code field).
+    var partner = function (e, old) {
       var l = siblings(e), i = l.indexOf(e), j;
       if (i < 0) return undefined;
       if (isPw(e)) {
@@ -148,7 +180,7 @@
         if (isPw(l[j]) && !vis(l[j])) return l[j];
       }
       for (j = 0; j < l.length; j++) if (isPw(l[j]) && rendered(l[j])) return undefined;
-      return hint(e) ? null : undefined;
+      return (old ? hint(e) : userish(e)) ? null : undefined;
     };
     var info = function (e) { return { form: formOf.call(e), tag: tagOf.call(e), type: typeOf.call(e), name: nameOf.call(e), id: idOf.call(e), r: R(e) }; };
     var sameInfo = function (e, i) { return connOf.call(e) && formOf.call(e) === i.form && tagOf.call(e) === i.tag && typeOf.call(e) === i.type && nameOf.call(e) === i.name && idOf.call(e) === i.id && sameR(R(e), i.r, 0.5); };
@@ -161,7 +193,7 @@
       var d = S.down, u = S.up;
       if (!d) return no("no-trusted-mousedown");
       if (d.bad) return no(d.bad);
-      if (!u || u.n < d.n) return no("wait-mouseup");
+      if (!u || u.n < d.n) return { ok: false, why: "wait-mouseup", n: d.n };
       if (u.t !== d.t) return no("up-target-differs");
       var a = active();
       if (!isPw(a) && !isUser(a) && !otp(a)) return no("active-not-field");
@@ -195,7 +227,7 @@
         fa: false, fx: false, k: false, dead: "", until: performance.now() + 5000,
       });
       watch(5000);
-      return { ok: true, id: id, kind: d.code ? "code" : isPw(a) ? "password" : p ? "username" : "lone", np: newpw(a), rect: now, v: v, down: { x: d.x, y: d.y }, up: { x: u.x, y: u.y } };
+      return { ok: true, id: id, kind: d.code ? "code" : isPw(a) ? "password" : p ? "username" : "lone", np: newpw(a), rect: now, v: v, down: { x: d.x, y: d.y }, up: { x: u.x, y: u.y }, age: performance.now() - d.ts };
     };
     // Spike 15 rule 9, the pin check. shape: the field, its form, attributes, box and partner are
     // what was pinned. Strict (before the menu): also no focus event and no key since the pin. Loose
@@ -276,7 +308,9 @@
       visualViewport.removeEventListener("scroll", sweep, CAP);
       visualViewport.removeEventListener("resize", sweep, CAP);
     };
-    var final = function (id) {
+    // long: the "Unlock Passwords" menu (no paired helper): its pick starts and pairs the helper (the
+    // code bar, up to 2 minutes) before the fill, so its pin lives 3 minutes, not 1.
+    var final = function (id, long) {
       var c = check(id, true);
       if (!c.ok) return c;
       if (S.shown.has(c.e)) return no("field-already-shown");
@@ -284,9 +318,10 @@
       S.shown.add(c.e);
       S.menus++;
       var p = S.pins.get(id);
-      p.until = performance.now() + 60000; // the menu, the pick and Touch ID
+      var life = long ? 180000 : 60000; // the menu, the pick, Touch ID (and the code bar)
+      p.until = performance.now() + life;
       p.shown = true;
-      watch(60000);
+      watch(life);
       return { ok: true };
     };
     var target = function (id) {
@@ -378,7 +413,7 @@
       if (now.f !== pd.f || now.part !== pd.part || now.code !== pd.code || (pd.part && !F.sameInfo(pd.part, pd.pi))) bad = "partner-changed-at-press";
     }
     // fo: focus events on the pressed element, fx: on any other, k: a key (all since this press).
-    S.down = { n: ++S.seq, t: t, x: ev.clientX, y: ev.clientY, r: F.R(t), v: F.V(), a: F.active(), fo: 0, fx: false, k: false, bad: bad, f: pd ? pd.f : null, part: pd ? pd.part : undefined, pi: pd ? pd.pi : null, code: pd ? pd.code : false };
+    S.down = { n: ++S.seq, ts: ev.timeStamp, t: t, x: ev.clientX, y: ev.clientY, r: F.R(t), v: F.V(), a: F.active(), fo: 0, fx: false, k: false, bad: bad, f: pd ? pd.f : null, part: pd ? pd.part : undefined, pi: pd ? pd.pi : null, code: pd ? pd.code : false };
     S.pms += performance.now() - t0;
   }, CAP);
   addEventListener("mouseup", function (ev) {
@@ -423,8 +458,15 @@
   addEventListener("pagehide", function () { S.pins.forEach(function (p) { F.die(p, "pagehide"); }); }, CAP);
 
   var api = Object.freeze({
-    lookup: function () { return JSON.stringify(boot().lookup()); },
-    final: function (id) { return JSON.stringify(boot().final(String(id))); },
+    // A press record answers one lookup only, refused or not (fix round 2: a refused press must not
+    // stand in for a later click that never reached this frame, such as one into an iframe). Rust
+    // also checks its age against the native press (`age`).
+    lookup: function () {
+      var r = boot().lookup();
+      if (r.why !== "wait-mouseup") S.down = S.up = null;
+      return JSON.stringify(r);
+    },
+    final: function (id, long) { return JSON.stringify(boot().final(String(id), long === true)); },
     target: function (id) { return boot().target(id); },
     holds: function (id) { return boot().check(String(id), false).ok ? "ok" : "no"; },
     pw: function () { return boot().pwShown() ? "1" : "0"; },
@@ -438,7 +480,9 @@
     },
     // The watch's cost so far and whether it runs (selftest; numbers only).
     // made: the rest of the script was made on this page.
-    cost: function () { return JSON.stringify({ runs: S.runs, ms: S.ms, watching: !!S.watch, press: S.pms, made: !!F }); },
+    cost: function () { return JSON.stringify({ runs: S.runs, ms: S.ms, watching: !!S.watch, press: S.pms, made: !!F, pending: !!S.down }); },
+    // Rust stopped waiting for press n's release (fix round 3): a later release must not complete it.
+    expire: function (n) { if (S.down && S.down.n === n) S.down = S.up = null; },
   });
   Object.defineProperty(window, "__ironField", { value: api });
 })();

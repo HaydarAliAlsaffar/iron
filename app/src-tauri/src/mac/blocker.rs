@@ -468,8 +468,8 @@ pub fn field_changed() {
     });
 }
 
-/// Does this tab's next load get the login field script? (selftest)
-#[cfg(feature = "selftest")]
+/// Does this tab's next load get the login field script? Asked at each commit (names.rs `committed`):
+/// the committed page has field.js if its controller held it then. Main thread.
 pub fn has_field(label: &str) -> bool {
     // SAFETY: main thread (TABS is main-thread only); a plain read of the controller's scripts.
     TABS.with(|m| m.borrow().get(label).is_some_and(|t| t.field.as_ref().is_some_and(|f| unsafe { t.ucc.userScripts().iter().any(|s| Retained::as_ptr(&s) == Retained::as_ptr(f)) })))
