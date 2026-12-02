@@ -13407,6 +13407,41 @@ impl Run {
         }
     }
 
+    /// The address bar: focus shows the whole address selected, and typing a host start from
+    /// history fills the rest inline, selected. IRON_URLBAR_CONTROL=1 is the negative control: it
+    /// collapses the selection and types a space, so both checks must fail.
+    fn urlbar_fill(&self) -> Result<String, String> {
+        let control = std::env::var_os("IRON_URLBAR_CONTROL").is_some();
+        let prefix = self.fx.url("127.0.0.1", "/page?n=urlbar-");
+        let full = self.fx.url("127.0.0.1", "/page?n=urlbar-a&x=1#frag");
+        let a = tabs::open(&self.app, Url::parse(&full).unwrap())?;
+        wait(|| tabs::active_id(&self.app) == Some(a));
+        sleep(Duration::from_millis(800));
+        let ui = |step: &str, cond: &str| -> Result<String, String> {
+            self.chrome_yes(&prefix, step, cond)?;
+            Ok(self.take_marks(&prefix).join(","))
+        };
+        let inp = "document.querySelector('input[aria-label=\"Address\"]')";
+        let collapse = if control { format!("{inp}.setSelectionRange(0, 0);") } else { String::new() };
+        self.chrome_eval(&format!("{inp}.blur(); {inp}.focus();"))?;
+        sleep(Duration::from_millis(300));
+        self.chrome_eval(&collapse)?;
+        sleep(Duration::from_millis(100));
+        let all = ui("all", &format!("{inp}.value === '{full}' && {inp}.selectionStart === 0 && {inp}.selectionEnd === {inp}.value.length"))?;
+        let typed = if control { "127.0 " } else { "127.0" };
+        self.chrome_eval(&format!("(() => {{ const i = {inp}; i.value = '{typed}'; i.setSelectionRange(i.value.length, i.value.length); i.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()"))?;
+        sleep(Duration::from_millis(800));
+        let host = format!("127.0.0.1:{}", self.fx.port);
+        let fill = ui("fill", &format!("{inp}.value === '{host}' && {inp}.selectionStart === {} && {inp}.selectionEnd === {}", typed.len(), host.len()))?;
+        self.chrome_eval(&format!("{inp}.blur()"))?;
+        let _ = tabs::close(&self.app, a);
+        if all == "all-yes" && fill == "fill-yes" {
+            Ok("focus shows the full address (path, query, fragment) selected; \"127.0\" fills the host from history, selected".into())
+        } else {
+            Err(format!("full address selected {all}, inline fill {fill}"))
+        }
+    }
+
     /// The chrome cannot reload, navigate or close a hidden page by its id. A visible tab's reload
     /// through the same command shows the call itself works.
     fn boundary_chrome(&self) -> Result<String, String> {
@@ -13542,6 +13577,8 @@ impl Run {
         self.report("hidden pages boundary: a teardown after the navigate checks loads nothing", r);
         let r = self.zoom_pill();
         self.report("zoom: the address bar pill shows the active tab's zoom and a click resets it", r);
+        let r = self.urlbar_fill();
+        self.report("address bar: focus selects the full address, typing fills a history host inline", r);
         let r = self.boundary_chrome();
         self.report("hidden pages boundary: chrome commands with a hidden page's id are refused", r);
         let r = self.boundary_onnav();

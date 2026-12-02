@@ -16,6 +16,7 @@
     "allow-reload",
     "allow-reset-zoom",
     "allow-suggest",
+    "allow-autofill",
     "allow-list-history",
     "allow-delete-history",
     "allow-clear-history",

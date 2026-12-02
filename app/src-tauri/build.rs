@@ -13,6 +13,7 @@ const COMMANDS: &[&str] = &[
     "reload",
     "reset_zoom",
     "suggest",
+    "autofill",
     "list_history",
     "delete_history",
     "clear_history",

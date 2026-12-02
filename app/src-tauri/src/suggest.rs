@@ -101,6 +101,44 @@ fn db_candidates(c: &Connection, query: &str) -> rusqlite::Result<Vec<Candidate>
     Ok(out)
 }
 
+/// The address bar's inline fill: the whole text the bar should show for `typed` (what was typed
+/// plus the fill), or None. History only. Hosts by default (scheme and "www." dropped, summed
+/// visits pick the winner); a typed "/" matches whole addresses (no query or fragment).
+/// No fill for a space (a search), a scheme, or nothing more to add.
+pub fn fill_pick(typed: &str, history: &[Candidate]) -> Option<String> {
+    if typed.is_empty() || typed.contains(char::is_whitespace) || typed.contains("://") {
+        return None;
+    }
+    let lower = typed.to_lowercase();
+    let t = lower.strip_prefix("www.").unwrap_or(&lower);
+    let with_path = t.contains('/');
+    let mut seen: Vec<(String, i64, i64)> = vec![];
+    for c in history.iter().filter(|c| c.kind == Kind::History) {
+        let b = c.url.trim();
+        let b = b.strip_prefix("https://").or_else(|| b.strip_prefix("http://")).unwrap_or(b);
+        let b = b.strip_prefix("www.").unwrap_or(b);
+        let b = b.split(['?', '#']).next().unwrap_or("");
+        let b = if with_path { b.trim_end_matches('/') } else { b.split('/').next().unwrap_or("") };
+        let bl = b.to_lowercase();
+        if bl.len() != b.len() || b.len() <= t.len() || !bl.starts_with(t) {
+            continue;
+        }
+        match seen.iter_mut().find(|(h, _, _)| h == b) {
+            Some(e) => (e.1, e.2) = (e.1 + c.visits, e.2.max(c.last_ms)),
+            None => seen.push((b.to_string(), c.visits, c.last_ms)),
+        }
+    }
+    let best = seen.into_iter().max_by_key(|(_, v, l)| (*v, *l))?;
+    // The typed text keeps its own case; the fill is what follows it.
+    Some(format!("{typed}{}", &best.0[t.len()..]))
+}
+
+pub fn autofill(app: &AppHandle, typed: &str) -> Result<Option<String>, String> {
+    use tauri::Manager;
+    let rows = app.state::<crate::db::Db>().run(|c| db_candidates(c, typed)).unwrap_or_default();
+    Ok(fill_pick(typed, &rows))
+}
+
 /// Suggestions for what the user has typed. Runs on a worker thread (the command is async).
 pub fn run(app: &AppHandle, query: &str) -> Result<Vec<Suggestion>, String> {
     use tauri::Manager;
@@ -156,6 +194,29 @@ mod tests {
         assert_eq!(urls, want);
         let many: Vec<Candidate> = (0..30).map(|n| cand(Kind::History, &format!("https://ex.test/{n}"), "", n, n)).collect();
         assert_eq!(rank("ex", many).len(), MAX_RESULTS);
+    }
+
+    #[test]
+    fn fill_rules() {
+        let h = |u: &str, v: i64| cand(Kind::History, u, "", v, v);
+        let rows = vec![
+            h("https://www.youtube.com/watch?v=1", 5),
+            h("https://youtube.com/feed", 4),
+            h("https://yahoo.com/", 6),
+            h("https://example.com/Docs/Page?x=1#f", 2),
+            cand(Kind::Bookmark, "https://ubook.test/", "", 99, 99),
+        ];
+        assert_eq!(fill_pick("y", &rows).as_deref(), Some("youtube.com"), "hosts summed: 9 beats 6");
+        assert_eq!(fill_pick("Y", &rows).as_deref(), Some("Youtube.com"), "typed case kept");
+        assert_eq!(fill_pick("www.you", &rows).as_deref(), Some("www.youtube.com"));
+        assert_eq!(fill_pick("youtube.com", &rows), None, "nothing left to add");
+        assert_eq!(fill_pick("u", &rows), None, "history only, not bookmarks");
+        assert_eq!(fill_pick("tube", &rows), None, "prefix only");
+        assert_eq!(fill_pick("you tube", &rows), None, "space means search");
+        assert_eq!(fill_pick("https://y", &rows), None);
+        assert_eq!(fill_pick("", &rows), None);
+        assert_eq!(fill_pick("exam", &rows).as_deref(), Some("example.com"), "no path without a slash");
+        assert_eq!(fill_pick("example.com/D", &rows).as_deref(), Some("example.com/Docs/Page"), "slash: path, no query");
     }
 
     #[test]

@@ -4,7 +4,7 @@
   // Page titles and URLs are untrusted, so they are only ever shown as text.
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { fade, fly, scale, slide } from 'svelte/transition';
   import { quintOut } from 'svelte/easing'; // = cubic-bezier(0.22, 1, 0.36, 1), the smooth-out token
   import HistoryView from './HistoryView.svelte';
@@ -140,6 +140,7 @@
   let shownTab: number | null = null;
   let shownUrl = '';
   let focused = $state(false);
+  let justFocused = false; // the mouse press that is giving the bar focus
   let submitted = false;
   let input: HTMLInputElement | undefined;
   $effect(() => {
@@ -189,7 +190,20 @@
     open(addr);
   }
 
-  async function typed() {
+  // Inline fill: the host (or address, after a "/") from history shows after the caret, selected.
+  // Not after a delete, while composing IME text, or when the caret is not at the end. The text is
+  // history data: it only goes into the input's value, never into HTML.
+  async function fill(query: string, mine: number) {
+    try {
+      const f = await invoke<string | null>('autofill', { typed: query });
+      if (!f || mine !== suggestSeq || addr !== query || !input || input.selectionStart !== query.length) return;
+      addr = f;
+      await tick();
+      input.setSelectionRange(query.length, f.length);
+    } catch {}
+  }
+
+  async function typed(e: Event) {
     editing = true;
     const query = addr.trim();
     const mine = ++suggestSeq;
@@ -197,6 +211,8 @@
       suggestions = [];
       return;
     }
+    const ie = e as InputEvent;
+    if (addr === query && !ie.isComposing && !ie.inputType?.startsWith('delete')) fill(query, mine);
     try {
       const r = await invoke<Suggestion[]>('suggest', { query });
       if (mine === suggestSeq) {
@@ -494,6 +510,12 @@
             focused = true;
             e.currentTarget.select();
           }}
+          onmouseup={(e) => {
+            // The click that gave focus must not drop the selection (WebKit puts the caret there).
+            if (justFocused) e.preventDefault();
+            justFocused = false;
+          }}
+          onmousedown={() => (justFocused = !focused)}
           onblur={() => {
             focused = false;
             suggestions = [];

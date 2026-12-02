@@ -191,6 +191,13 @@ fn check_query(query: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn autofill(webview: Webview, typed: String) -> Result<Option<String>, String> {
+    ipc_guard::guard(&webview)?;
+    check_query(&typed)?;
+    suggest::autofill(webview.app_handle(), &typed)
+}
+
+#[tauri::command]
 async fn suggest(webview: Webview, query: String) -> Result<Vec<suggest::Suggestion>, String> {
     ipc_guard::guard(&webview)?;
     check_query(&query)?;
@@ -738,7 +745,7 @@ fn main() {
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, navigate, go_back, go_forward, reload, reset_zoom,
-            suggest, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
+            suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close,
