@@ -75,7 +75,7 @@ pub const NO_OTP: &str = "Passwords gave no verification code. Nothing was fille
 // ---- the pipe ----
 
 #[derive(Debug, PartialEq)]
-enum CallErr {
+pub(super) enum CallErr {
     /// The pipe is closed (Chrome gone, a bad message, or a stop).
     Closed,
     Timeout,
@@ -89,7 +89,7 @@ type Waiter = mpsc::Sender<Result<Value, i64>>;
 
 /// A DevTools client over a pipe pair. Requests are numbered; a reader thread hands each reply to
 /// its caller. A bad message closes the pipe (fail closed), and so does one over 1 MB.
-struct Cdp {
+pub(super) struct Cdp {
     w: Mutex<Option<File>>,
     pending: Mutex<HashMap<u64, Waiter>>,
     next: AtomicU64,
@@ -159,7 +159,7 @@ impl Cdp {
 
     /// Close our end of Chrome's fd 3. Chrome reads EOF and exits (spike 13 r). If a write is stuck
     /// holding the lock, the caller's kill ends it.
-    fn close(&self) {
+    pub(super) fn close(&self) {
         self.dead.store(true, Ordering::SeqCst);
         if let Ok(mut g) = self.w.try_lock() {
             g.take();
@@ -170,7 +170,7 @@ impl Cdp {
         self.dead.load(Ordering::SeqCst)
     }
 
-    fn call(&self, method: &str, mut params: Value, session: Option<&str>, timeout: Duration) -> Result<Value, CallErr> {
+    pub(super) fn call(&self, method: &str, mut params: Value, session: Option<&str>, timeout: Duration) -> Result<Value, CallErr> {
         if self.is_dead() {
             passwords::wipe_value(&mut params);
             return Err(CallErr::Closed);
@@ -218,7 +218,7 @@ fn wipe_spare(v: &mut Vec<u8>) {
 
 /// Google's signature on Chrome (team EQHXZ8M8AV, id com.google.Chrome), checked by
 /// Security.framework before each start. Fails closed on any error.
-fn signed_by_google(exe: &Path) -> bool {
+pub(super) fn signed_by_google(exe: &Path) -> bool {
     use std::ffi::c_void;
     use std::os::unix::ffi::OsStrExt;
     type Ref = *const c_void;
@@ -317,16 +317,40 @@ fn spawn(exe: &Path, profile: &Path) -> std::io::Result<(Proc, Arc<Cdp>)> {
     Ok((Proc(pid), Cdp::start(File::from(OwnedFd::from(r_out)), File::from(OwnedFd::from(w_in)))))
 }
 
+/// Start Chrome with `args` (after the path) and our pipe on its fds 3 and 4: the same spawn as
+/// `spawn` (pipe, empty environment plus HOME and LANG, own process group, responsibility
+/// disclaimed), for a caller with its own command line (mac/passkey.rs). `spawn` itself is left as
+/// it was, so the password helper's path does not change.
+pub(super) fn spawn_with(exe: &Path, args: &[String]) -> std::io::Result<(Proc, Arc<Cdp>)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let _spawning = crate::spawn_lock();
+    let (r_in, w_in) = std::io::pipe()?;
+    let (r_out, w_out) = std::io::pipe()?;
+    let (a, b) = (high(r_in.into())?, high(w_out.into())?);
+    let home = std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("no HOME"))?;
+    let cs = |s: &[u8]| CString::new(s).map_err(|_| std::io::Error::other("a NUL in Chrome's command line"));
+    let path = cs(exe.as_os_str().as_bytes())?;
+    let mut argv = vec![path.clone()];
+    for x in args {
+        argv.push(cs(x.as_bytes())?);
+    }
+    let env = [cs(&[b"HOME=", home.as_bytes()].concat())?, cs(b"LANG=en_US.UTF-8")?];
+    let pid = posix_spawn(&path, &argv, &env, a.as_raw_fd(), b.as_raw_fd())?;
+    drop((a, b));
+    Ok((Proc(pid), Cdp::start(File::from(OwnedFd::from(r_out)), File::from(OwnedFd::from(w_in)))))
+}
+
 /// Chrome, our child, by pid (posix_spawn gives no std Child).
-struct Proc(libc::pid_t);
+pub(super) struct Proc(libc::pid_t);
 
 impl Proc {
-    fn id(&self) -> u32 {
+    pub(super) fn id(&self) -> u32 {
         self.0 as u32
     }
 
     /// Reap it (blocks until it exits).
-    fn wait(&mut self) -> std::io::Result<()> {
+    pub(super) fn wait(&mut self) -> std::io::Result<()> {
         loop {
             let mut st = 0;
             // SAFETY: waitpid on our own child, `st` is a valid place for its status.
@@ -412,7 +436,7 @@ fn posix_spawn(path: &std::ffi::CStr, argv: &[std::ffi::CString], env: &[std::ff
 }
 
 /// Has `pid` (our child) exited? Does not reap it, so its process group id stays ours.
-fn exited(pid: i32) -> bool {
+pub(super) fn exited(pid: i32) -> bool {
     // SAFETY: waitid with WNOWAIT only reads the child's state into `info`.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
@@ -504,6 +528,7 @@ pub fn usernames(url: &str) -> Result<Names, &'static str> {
 }
 
 /// The one password saved for `username` on exactly this page's origin. Blocks, like `usernames`.
+#[cfg(feature = "selftest")]
 pub fn password(url: &str, username: &str) -> Result<Secret, &'static str> {
     let epoch = EPOCH.load(Ordering::SeqCst); // first, as in `usernames`
     let o = passwords::origin(url)?;
@@ -1296,7 +1321,7 @@ fn take(id: Option<u64>) -> Option<Live> {
     crate::mac::names::clear_cache();
     crate::mac::save::clear();
     let mut g = guard(&LIVE);
-    match (g.as_ref(), id) {
+    let taken = match (g.as_ref(), id) {
         (Some(l), Some(i)) if l.id != i => None,
         (None, Some(_)) => None,
         _ => {
@@ -1305,7 +1330,12 @@ fn take(id: Option<u64>) -> Option<Live> {
             }
             g.take()
         }
-    }
+    };
+    drop(g);
+    // Again after LIVE is empty: a names thread that pushed between the first clear and the take
+    // checked paired_id before LIVE changed, so its entry is dropped here.
+    crate::mac::names::clear_cache();
+    taken
 }
 
 /// Only under LIFE.
@@ -1383,7 +1413,7 @@ fn recover(exe: &Path, data: &Path) -> usize {
 }
 
 /// The real path of the program a process runs (from the kernel, not from its argv).
-fn path_of(pid: i32) -> Option<PathBuf> {
+pub(super) fn path_of(pid: i32) -> Option<PathBuf> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer is valid for its size; the call writes at most that many bytes.
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -1394,7 +1424,7 @@ fn path_of(pid: i32) -> Option<PathBuf> {
     String::from_utf8(buf).ok().map(PathBuf::from)
 }
 
-fn all_pids() -> Vec<i32> {
+pub(super) fn all_pids() -> Vec<i32> {
     let mut v = vec![0i32; 8192];
     // SAFETY: the buffer is valid for its size in bytes; the call returns how many pids it wrote.
     let n = unsafe { libc::proc_listallpids(v.as_mut_ptr().cast(), (v.len() * 4) as libc::c_int) };
@@ -1403,7 +1433,7 @@ fn all_pids() -> Vec<i32> {
 }
 
 /// uid and start time, among others.
-fn bsd_of(pid: i32) -> Option<libc::proc_bsdinfo> {
+pub(super) fn bsd_of(pid: i32) -> Option<libc::proc_bsdinfo> {
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -1413,7 +1443,7 @@ fn bsd_of(pid: i32) -> Option<libc::proc_bsdinfo> {
 
 /// A process's argv from KERN_PROCARGS2 (macOS only gives it for our own uid): argc, the exec path,
 /// NUL padding, then argc NUL-terminated strings.
-fn argv_of(pid: i32) -> Option<Vec<String>> {
+pub(super) fn argv_of(pid: i32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
     // SAFETY: the first call only asks for the size; the second writes at most `size` bytes.

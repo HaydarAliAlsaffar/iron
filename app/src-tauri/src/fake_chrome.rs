@@ -15,6 +15,9 @@
 //! bridge_call line has SHA-256 prefixes of the username and password, never them. `<name>.rec` gets one JSON line per
 //! event: how it was started (pid, process group, environment names, fds) and each call, never a
 //! password or a code. It exits at EOF on fd 3, like Chrome (spike 13 r).
+//! Sign In with Passkey (mac/passkey.rs) adds: "cookies": [..] (the `Storage.getCookies` answer, as
+//! Chrome's DevTools gives it), "mark": true (write a file in the profile folder at start, so a
+//! deleted folder is not an empty one), "die_ms": n (exit on its own after n ms, as when Ali quits Chrome).
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -59,6 +62,19 @@ pub fn run_if_named() -> bool {
             "manifest_mode": manifest.as_deref().map(mode_of),
         }),
     );
+    if mode["mark"] == true {
+        if let Some(p) = &profile {
+            let _ = std::fs::write(p.join("fake-chrome-was-here"), b"x");
+        }
+    }
+    if let Some(ms) = mode["die_ms"].as_u64() {
+        let rec = rec.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            note(&rec, json!({"ev": "died"}));
+            std::process::exit(0);
+        });
+    }
     if !open(3) || !open(4) {
         return true;
     }
@@ -166,6 +182,7 @@ impl Fake {
         match method {
             "Browser.getVersion" => (ok(json!({"product": "IronFakeChrome/1"})), false),
             "Browser.close" => (ok(json!({})), true),
+            "Storage.getCookies" => (ok(json!({"cookies": self.mode["cookies"].as_array().cloned().unwrap_or_default()})), false),
             "Extensions.loadUnpacked" => {
                 let path = Path::new(p["path"].as_str().unwrap_or(""));
                 note(&self.rec, json!({"ev": "load", "manifest": path.join("manifest.json").is_file(), "background": path.join("background.js").is_file()}));

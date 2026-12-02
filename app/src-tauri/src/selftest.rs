@@ -231,6 +231,15 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             (302, String::new())
         }
         ("GET", "/page") => (200, format!("<!doctype html><title>{}</title>ok", param(query, "n").unwrap_or_default())),
+        // Sign In with Passkey's real Chrome line: this page's cookie must reach Iron, the one its image sets on localhost must not.
+        ("GET", "/pkset") => {
+            extra = "Set-Cookie: iron_selftest_pk=1; Path=/; Max-Age=600\r\n".into();
+            (200, format!("<!doctype html><title>pk</title><img src=\"{}\">", fx.url("localhost", "/pkother")))
+        }
+        ("GET", "/pkother") => {
+            extra = "Set-Cookie: iron_selftest_pkother=1; Path=/; Max-Age=600\r\n".into();
+            (200, String::new())
+        }
         // A page the browser may keep for an hour: a plain reload may use it, a hard reload must ask again.
         ("GET", "/cachey") => {
             cache = "max-age=3600";
@@ -12590,6 +12599,15 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only the Sign In with Passkey lines (IRON_ONLY_PASSKEY=1; IRON_REAL_CHROME=1 adds a real headless Chrome line).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_PASSKEY").is_some() {
+            run.passkey_lines();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the Import from Brave test (IRON_ONLY_BRAVE=1).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_BRAVE").is_some() {
@@ -12785,6 +12803,7 @@ pub fn spawn(app: AppHandle) {
             run.report("import from Brave: fake Cookies file reaches a page, httponly hidden from script", r);
             let r = run.brave_menu_path();
             run.report("import from Brave: the menu id runs start and run with every alert answered, blocked access asks for the folder", r);
+            run.passkey_lines();
         }
         run.bridge();
         run.claude();
@@ -24043,6 +24062,11 @@ impl Run {
         }
     }
 }
+
+// ---- Sign In with Passkey (IRON_ONLY_PASSKEY), in selftest_passkey.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_passkey.rs"]
+mod passkey_group;
 
 // ---- Phase 7 item 6: sync (IRON_ONLY_SYNC), in selftest_sync.rs ----
 #[cfg(target_os = "macos")]

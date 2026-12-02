@@ -15,6 +15,8 @@ pub mod input;
 // Names at the login field (Phase 6 step 1): a real click on a login field, the native menu.
 pub mod names;
 pub mod pagefs;
+// File > Sign In with Passkey: a visible Chrome for the passkey, then that site's cookies only.
+pub mod passkey;
 pub mod popup;
 // Save and update logins (Phase 6 step 2): a real Enter or submit press, then Iron's Save bar.
 pub mod save;

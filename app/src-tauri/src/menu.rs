@@ -199,6 +199,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     {
         file.append(&sep()?)?;
         file.append(&MenuItem::with_id(app, crate::brave::MENU_ID, "Import from Brave\u{2026}", true, None::<&str>)?)?;
+        // Only Ali's click reaches it (no shortcut, no command, no agent tool, no page).
+        file.append(&MenuItem::with_id(app, crate::mac::passkey::MENU_ID, "Sign In with Passkey\u{2026}", true, None::<&str>)?)?;
         // Only Ali's click reaches these two (no shortcut, no command, no agent tool).
         file.append(&MenuItem::with_id(app, USER_RELOAD, "Reload User Scripts", true, None::<&str>)?)?;
         file.append(&MenuItem::with_id(app, USER_FOLDER, "Open User Scripts Folder", true, None::<&str>)?)?;
@@ -561,6 +563,13 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     if id == crate::brave::MENU_ID {
         crate::crumbs::note("menu", "import from Brave clicked");
         crate::brave::start(app);
+        return true;
+    }
+    // Sign In with Passkey waits for Ali: a thread of its own (started inside).
+    #[cfg(target_os = "macos")]
+    if id == crate::mac::passkey::MENU_ID {
+        crate::crumbs::note("menu", "sign in with passkey clicked");
+        crate::mac::passkey::start(app);
         return true;
     }
     // Reload reads a few small files: off the main thread. The folder item only opens Finder.

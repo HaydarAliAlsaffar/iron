@@ -105,8 +105,8 @@ pub const TOO_OLD: &str = "This Brave profile is too old to import.";
 /// Limits. Anything over one is skipped and counted (the file size refuses the whole import).
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_ROWS: i64 = 20_000;
-const MAX_NAME_VALUE: usize = 4096;
-const MAX_PATH: usize = 1024;
+pub(crate) const MAX_NAME_VALUE: usize = 4096;
+pub(crate) const MAX_PATH: usize = 1024;
 const MAX_HOST: usize = 253;
 
 /// Decrypt one "v10" value. The plaintext must start with SHA-256 of `host`, or the row is refused.
@@ -177,7 +177,7 @@ pub enum Outcome {
 
 /// A name, value or path WebKit could turn into a broken header: control characters anywhere,
 /// and ';' in the name or value. Chromium never stores these; a bad file could.
-fn clean(s: &str, semicolon_ok: bool) -> bool {
+pub(crate) fn clean(s: &str, semicolon_ok: bool) -> bool {
     !s.chars().any(|c| c.is_control() || (!semicolon_ok && c == ';'))
 }
 

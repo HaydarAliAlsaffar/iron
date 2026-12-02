@@ -897,6 +897,9 @@ fn main() {
             // The password helper: sleep and screen lock stop it; a crash's leftover is swept.
             #[cfg(target_os = "macos")]
             mac::apw::init(app.handle());
+            // Sign In with Passkey: a Chrome or profile folder a crash left is swept.
+            #[cfg(target_os = "macos")]
+            mac::passkey::init(app.handle());
             // Lists, rule compile and scriptlets. Hidden test runs never use the network.
             shield::start(app.handle(), &dir, !hidden);
             app.manage(session::Store::new(dir));
@@ -1009,6 +1012,8 @@ fn main() {
         if matches!(event, tauri::RunEvent::Exit) {
             #[cfg(target_os = "macos")]
             mac::apw::quit();
+            #[cfg(target_os = "macos")]
+            mac::passkey::quit();
             agent::stop();
             claude::cancel();
             history::drain(std::time::Duration::from_secs(2));

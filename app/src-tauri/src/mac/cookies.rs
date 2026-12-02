@@ -4,8 +4,9 @@
 // mac/blocker.rs `new_config`), and so does every call here, so a cookie set here reaches every visible
 // tab of this profile and no other profile's.
 // Everything runs on the main thread through run_on_main_thread; callers wait on a channel.
-// Cookie values are never read here, logged or sent anywhere: the copy hands WebKit's own cookie
-// objects from one store to the other.
+// Cookie values are never logged or sent anywhere. The borrow copy hands WebKit's own cookie objects
+// from one store to the other; Sign In with Passkey (`set_checked`) compares values in memory to
+// confirm each set landed.
 use crate::brave::Cookie;
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -126,6 +127,174 @@ pub fn set_all(app: &AppHandle, cookies: Vec<Cookie>) -> Result<(usize, usize), 
         failed += bad;
     }
     Ok((set, failed))
+}
+
+// The store a checked set (Sign In with Passkey) writes to in a selftest build: a fresh
+// non-persistent store the test makes, never Ali's (a selftest's default store is his real one).
+#[cfg(feature = "selftest")]
+thread_local! {
+    static TEST_STORE: std::cell::RefCell<Option<Retained<WKWebsiteDataStore>>> = const { std::cell::RefCell::new(None) };
+}
+/// Selftest only: compare names, domains and paths only (the old read back), the value-check control.
+#[cfg(feature = "selftest")]
+pub static KEYS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The store `set_checked` writes to: the running profile's. A selftest build writes only to its
+/// test store, and to nothing (fail closed) before the test made one.
+fn checked_store(mtm: MainThreadMarker) -> Option<Retained<WKHTTPCookieStore>> {
+    #[cfg(feature = "selftest")]
+    {
+        let _ = mtm;
+        // SAFETY: main thread (mtm); a plain getter.
+        TEST_STORE.with(|s| s.borrow().clone()).map(|s| unsafe { s.httpCookieStore() })
+    }
+    #[cfg(not(feature = "selftest"))]
+    store(mtm)
+}
+
+/// (domain, path, name, value) of each cookie, sorted. Compared in memory only, never logged.
+fn full_keys(all: &[Retained<NSHTTPCookie>]) -> Vec<(String, String, String, String)> {
+    #[cfg(feature = "selftest")]
+    let keys_only = KEYS_ONLY.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(feature = "selftest"))]
+    let keys_only = false;
+    let mut k: Vec<_> = all.iter().map(|c| (c.domain().to_string(), c.path().to_string(), c.name().to_string(), if keys_only { String::new() } else { c.value().to_string() })).collect();
+    k.sort();
+    k
+}
+
+/// Set `cookies` into the running profile's store (Sign In with Passkey), then read the store back:
+/// every one must be there with its domain, path, name and value. The store holds other cookies, so
+/// this is a subset check, and the value is in it so an old cookie with the same name cannot pass for
+/// a set that did not land (setCookie reports no error). Ok(how many) only if Foundation made every
+/// cookie and every one was found. Off the main thread; at most 20 s.
+pub fn set_checked(app: &AppHandle, cookies: Vec<Cookie>) -> Result<usize, ()> {
+    let n = cookies.len();
+    let (tx, rx) = channel::<bool>();
+    app.run_on_main_thread(move || {
+        let mut cookies = cookies;
+        let made: Vec<_> = cookies.iter().filter_map(ns_cookie).collect();
+        for c in &mut cookies {
+            crate::passwords::wipe_string(&mut c.value);
+        }
+        let Some(cs) = MainThreadMarker::new().and_then(checked_store) else {
+            let _ = tx.send(false);
+            return;
+        };
+        if made.is_empty() || made.len() != cookies.len() {
+            let _ = tx.send(false);
+            return;
+        }
+        let want = full_keys(&made);
+        #[allow(unused_mut)]
+        let mut to_set = made;
+        #[cfg(feature = "selftest")]
+        if FAIL_SET.load(std::sync::atomic::Ordering::SeqCst) {
+            to_set.pop();
+        }
+        let check = {
+            let cs = cs.clone();
+            move || {
+                let (want, tx) = (want.clone(), tx.clone());
+                let back = RcBlock::new(move |all: std::ptr::NonNull<objc2_foundation::NSArray<NSHTTPCookie>>| {
+                    // SAFETY: WebKit passes a valid array for the duration of the call.
+                    let got = full_keys(&unsafe { all.as_ref() }.to_vec());
+                    let _ = tx.send(want.iter().all(|w| got.binary_search(w).is_ok()));
+                });
+                // SAFETY: main thread.
+                unsafe { cs.getAllCookies(&back) };
+            }
+        };
+        if to_set.is_empty() {
+            check();
+            return;
+        }
+        let left = Rc::new(Cell::new(to_set.len()));
+        let check = Rc::new(check);
+        for k in &to_set {
+            let (left, check) = (left.clone(), check.clone());
+            let one = RcBlock::new(move || {
+                left.set(left.get() - 1);
+                if left.get() == 0 {
+                    check();
+                }
+            });
+            // SAFETY: main thread; WebKit copies the cookie and calls `one` on the main thread.
+            unsafe { cs.setCookie_completionHandler(k, Some(&one)) };
+        }
+    })
+    .map_err(|_| ())?;
+    match rx.recv_timeout(crate::borrow::COPY_TIMEOUT) {
+        Ok(true) => Ok(n),
+        _ => Err(()),
+    }
+}
+
+/// Delete the cookies in `set_checked`'s store whose domain `pick` says yes to (Sign In with
+/// Passkey's "remove old cookies" box). Cookies only: no storage, no other records. Ok(how many)
+/// once WebKit says each delete is done. Off the main thread; at most 20 s.
+pub fn remove_where(app: &AppHandle, pick: impl Fn(&str) -> bool + Send + 'static) -> Result<usize, ()> {
+    let (tx, rx) = channel::<usize>();
+    app.run_on_main_thread(move || {
+        let Some(cs) = MainThreadMarker::new().and_then(checked_store) else { return };
+        let cs2 = cs.clone();
+        let done = RcBlock::new(move |all: std::ptr::NonNull<objc2_foundation::NSArray<NSHTTPCookie>>| {
+            // SAFETY: WebKit passes a valid array for the duration of the call.
+            let hits: Vec<_> = unsafe { all.as_ref() }.iter().filter(|c| pick(&c.domain().to_string())).collect();
+            let n = hits.len();
+            if n == 0 {
+                let _ = tx.send(0);
+                return;
+            }
+            let left = Rc::new(Cell::new(n));
+            for c in &hits {
+                let (left, tx) = (left.clone(), tx.clone());
+                let gone = RcBlock::new(move || {
+                    left.set(left.get() - 1);
+                    if left.get() == 0 {
+                        let _ = tx.send(n);
+                    }
+                });
+                // SAFETY: main thread; WebKit calls `gone` on the main thread.
+                unsafe { cs2.deleteCookie_completionHandler(c, Some(&gone)) };
+            }
+        });
+        // SAFETY: main thread.
+        unsafe { cs.getAllCookies(&done) };
+    })
+    .map_err(|_| ())?;
+    rx.recv_timeout(crate::borrow::COPY_TIMEOUT).map_err(|_| ())
+}
+
+/// Selftest: make a fresh non-persistent store for `set_checked` (`on`), or drop it.
+#[cfg(feature = "selftest")]
+pub fn test_store(app: &AppHandle, on: bool) {
+    let (tx, rx) = channel::<()>();
+    let _ = app.run_on_main_thread(move || {
+        // SAFETY: main thread (mtm); WebKit makes a new store that lives in memory only.
+        let s = MainThreadMarker::new().filter(|_| on).map(|mtm| unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) });
+        TEST_STORE.with(|t| *t.borrow_mut() = s);
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(10));
+}
+
+/// Selftest: (domain, name, path, value) of every cookie in the test store, sorted.
+#[cfg(feature = "selftest")]
+pub fn test_store_list(app: &AppHandle) -> Vec<(String, String, String, String)> {
+    let (tx, rx) = channel();
+    let _ = app.run_on_main_thread(move || {
+        let Some(s) = TEST_STORE.with(|t| t.borrow().clone()) else { return };
+        let done = RcBlock::new(move |all: std::ptr::NonNull<objc2_foundation::NSArray<NSHTTPCookie>>| {
+            // SAFETY: WebKit passes a valid array for the duration of the call.
+            let mut v: Vec<_> = unsafe { all.as_ref() }.iter().map(|c| (c.domain().to_string(), c.name().to_string(), c.path().to_string(), c.value().to_string())).collect();
+            v.sort();
+            let _ = tx.send(v);
+        });
+        // SAFETY: main thread.
+        unsafe { s.httpCookieStore().getAllCookies(&done) };
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default()
 }
 
 /// Why a borrow's copy did not happen. Every one of them grants nothing.
