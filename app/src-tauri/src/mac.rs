@@ -12,6 +12,7 @@ pub mod fill;
 // shortcut: `Verified::describe` and `Unpacked::files` are used only by the selftest; drop the allow when they get a normal caller.
 #[allow(dead_code)]
 pub mod crx;
+pub mod dlctl;
 pub mod dlpanel;
 pub mod input;
 // Names at the login field (Phase 6 step 1): a real click on a login field, the native menu.
@@ -268,6 +269,23 @@ pub fn ensure_quarantine(path: &std::path::Path) -> Result<bool, String> {
     let value: &AnyObject = &dict;
     // SAFETY: NSURLQuarantinePropertiesKey takes a dictionary of strings.
     unsafe { url.setResourceValue_forKey_error(Some(value), key) }.map(|()| false).map_err(|e| e.localizedDescription().to_string())
+}
+
+/// Does the open file carry `com.apple.quarantine`? A read only; any error says no.
+pub fn has_quarantine(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a live fd and a NUL-terminated name; a null buffer of size 0 only asks for the length.
+    unsafe { libc::fgetxattr(file.as_raw_fd(), c"com.apple.quarantine".as_ptr(), std::ptr::null_mut(), 0, 0, 0) > 0 }
+}
+
+/// Open a file with its default app, the way Finder does (Gatekeeper checks a quarantined file first).
+/// Call on the main thread.
+#[cfg(not(feature = "selftest"))]
+pub fn open_file(path: &std::path::Path) {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
 /// Open a Finder window with the file selected. Call on the main thread.

@@ -6,11 +6,14 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::NSObject};
 use objc2_foundation::{
-  MainThreadMarker, NSData, NSError, NSObjectProtocol, NSString, NSURL, NSURLResponse,
+  MainThreadMarker, NSData, NSError, NSHTTPURLResponse, NSObjectProtocol, NSString, NSURL,
+  NSURLRequest, NSURLResponse,
 };
-use objc2_web_kit::{WKDownload, WKDownloadDelegate};
+use objc2_web_kit::{WKDownload, WKDownloadDelegate, WKDownloadRedirectPolicy};
 
-use crate::wkwebview::download::{download_did_fail, download_did_finish, download_policy};
+use crate::wkwebview::download::{
+  download_did_fail, download_did_finish, download_policy, download_redirect_allowed,
+};
 
 pub struct WryDownloadDelegateIvars {
   pub started: Option<RefCell<Box<dyn FnMut(String, &mut PathBuf) -> bool + 'static>>>,
@@ -35,6 +38,29 @@ define_class!(
       handler: &block2::Block<dyn Fn(*const NSURL)>,
     ) {
       download_policy(self, download, response, suggested_filename, handler);
+    }
+
+    // Iron patch: every redirect of a download must pass the app's check, else it is cancelled.
+    #[unsafe(method(download:willPerformHTTPRedirection:newRequest:decisionHandler:))]
+    fn download_redirect(
+      &self,
+      _download: &WKDownload,
+      _response: &NSHTTPURLResponse,
+      request: &NSURLRequest,
+      handler: &block2::Block<dyn Fn(WKDownloadRedirectPolicy)>,
+    ) {
+      let allowed = download_redirect_allowed(request.URL());
+      if !allowed {
+        // Cancel the download itself first: answering Cancel alone also broke other running downloads
+        // (NSURLErrorDomain -1005, measured). After `cancel:` WebKit reports nothing, so let go here.
+        unsafe { _download.cancel(None) };
+        crate::wkwebview::download::release_download(_download);
+      }
+      handler.call((if allowed {
+        WKDownloadRedirectPolicy::Allow
+      } else {
+        WKDownloadRedirectPolicy::Cancel
+      },));
     }
 
     #[unsafe(method(downloadDidFinish:))]

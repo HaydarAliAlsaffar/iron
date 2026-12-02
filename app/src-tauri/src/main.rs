@@ -389,6 +389,30 @@ async fn show_download(webview: Webview, id: i64) -> Result<(), String> {
     downloads::reveal(webview.app_handle(), id)
 }
 
+/// Open a finished download with its app, by its id in our own downloads table (never by a path).
+#[tauri::command]
+async fn open_download(webview: Webview, id: i64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    check_id(id)?;
+    downloads::open(webview.app_handle(), id)
+}
+
+/// Cancel a running download, by id.
+#[tauri::command]
+async fn cancel_download(webview: Webview, id: i64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    check_id(id)?;
+    downloads::cancel(webview.app_handle(), id)
+}
+
+/// Start a failed or cancelled download again, by id (the address comes from the row).
+#[tauri::command]
+async fn retry_download(webview: Webview, id: i64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    check_id(id)?;
+    downloads::retry(webview.app_handle(), id)
+}
+
 /// A site's shield mode (off, light or full) for the shield button. Site names are checked
 /// in filters.rs; anything that is not a plain host name is refused.
 #[tauri::command]
@@ -802,7 +826,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
             suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
-            storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
+            storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, sync_app::sync_check, sync_app::sync_check_apply
@@ -931,6 +955,8 @@ fn main() {
                 wb = wb.position(x, y).inner_size(w, h);
             }
             let win = wb.build()?;
+            #[cfg(target_os = "macos")]
+            mac::dlctl::guard_redirects(app.handle());
             let origins = ipc_guard::app_origins(app.handle());
             // The chrome may only ever show our own files. A remote page here would get IPC.
             let chrome = WebviewBuilder::new(ipc_guard::CHROME, WebviewUrl::App("index.html".into()))

@@ -1275,8 +1275,7 @@ pub fn requests_of(app: &AppHandle, id: u32) -> u32 {
     with(app, |i| i.tabs.iter().find(|t| t.id == id).map_or(0, |t| t.requests))
 }
 
-/// Is there a tab with this id at all, hidden or not? (selftest)
-#[cfg(feature = "selftest")]
+/// Is there a tab with this id at all, hidden or not? (selftest, and mac/dlctl.rs)
 pub fn has_tab(app: &AppHandle, id: u32) -> bool {
     with(app, |i| i.tabs.iter().any(|t| t.id == id))
 }

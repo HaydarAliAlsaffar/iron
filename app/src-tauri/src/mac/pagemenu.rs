@@ -4,6 +4,11 @@
 // item, so WebKit asks for the new window with the real link address. No page script is involved,
 // and only a click on a native menu item (Ali's own) can arm a pick.
 //
+// The download items ("Download Linked File", "Download Image", QoL D2) do nothing in a plain WKWebView,
+// so Iron swaps each for its own item with the same title. Choosing it starts a download of the exact
+// link or image address read at menu time (`find_link`), in that tab, through downloads.rs (staging,
+// the Save panel, quarantine), counted as Ali's choice for that one WebKit download (mac/dlctl.rs).
+//
 // `willOpenMenu:withEvent:` is public NSView API. Like mac/popup.rs, the method is added at run time
 // to wry's view class (an override of NSView's, calling the one it replaces first). The stock item
 // is found by its identifier string, which WebKit does not document (listed in DECISIONS). If the
@@ -21,6 +26,9 @@ use tauri::AppHandle;
 
 /// WebKit's identifier of the stock item (read from a real menu, see SPIKES 21).
 const STOCK: &str = "WKMenuItemIdentifierOpenLinkInNewWindow";
+/// WebKit's download items (read from a real menu, see SPIKES 22).
+const STOCK_DL_LINK: &str = "WKMenuItemIdentifierDownloadLinkedFile";
+const STOCK_DL_IMAGE: &str = "WKMenuItemIdentifierDownloadImage";
 const NEW_TAB: &str = "Open Link in New Tab";
 const BACKGROUND: &str = "Open Link in Background Tab";
 // wry 0.57.3 names its view class after the module path and version (as mac/popup.rs relies on).
@@ -111,15 +119,30 @@ fn identifier(item: &NSMenuItem) -> Option<String> {
     id.map(|s| s.to_string())
 }
 
-/// Swap the stock item in `menu` (shown for the tab view `view`) for the two Iron items. False when
-/// the view is not an ordinary tab, or the menu has no such item (nothing is touched then).
+/// Swap the stock items in `menu` (shown for the tab view `view`) for Iron's. False when the view is
+/// not an ordinary tab, or the menu has none of them (nothing is touched then).
 pub fn customise(app: &AppHandle, menu: &NSMenu, view: usize) -> bool {
     let Some(mtm) = MainThreadMarker::new() else { return false };
     if crate::tabs::menu_tab(app, view).is_none() {
         return false;
     }
+    let mut changed = false;
+    // The download items: the same title, Iron's action.
+    for (id, action) in [(STOCK_DL_LINK, sel!(downloadLinked:)), (STOCK_DL_IMAGE, sel!(downloadImage:))] {
+        let items = menu.itemArray();
+        let Some(at) = items.iter().position(|i| identifier(&i).as_deref() == Some(id)) else { continue };
+        let title = items.objectAtIndex(at).title();
+        // SAFETY: a new item with a title, an action our target answers and no key.
+        let it = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &title, Some(action), &NSString::from_str("")) };
+        // SAFETY: the target is never freed.
+        unsafe { it.setTarget(Some(&*target())) };
+        it.setTag(view as isize);
+        menu.removeItemAtIndex(at as isize);
+        menu.insertItem_atIndex(&it, at as isize);
+        changed = true;
+    }
     let items = menu.itemArray();
-    let Some(at) = items.iter().position(|i| identifier(&i).as_deref() == Some(STOCK)) else { return false };
+    let Some(at) = items.iter().position(|i| identifier(&i).as_deref() == Some(STOCK)) else { return changed };
     let stock = items.objectAtIndex(at);
     let target = target();
     let make = |title: &str, action: Sel| {
@@ -148,6 +171,41 @@ extern "C-unwind" fn open_in_background_tab(_this: *mut AnyObject, _cmd: Sel, se
     chosen(sender as usize, true);
 }
 
+extern "C-unwind" fn download_linked(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    download_chosen(sender as usize, false);
+}
+
+extern "C-unwind" fn download_image(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    download_chosen(sender as usize, true);
+}
+
+// Ali picked a download item: download the link (or image) read under his click, in that tab, once.
+fn download_chosen(sender: usize, image: bool) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: AppKit passes the item that was chosen.
+        let Some(item) = (unsafe { (sender as *const NSMenuItem).as_ref() }) else { return };
+        let view = item.tag() as usize;
+        let read = LINK.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|r| r.view == view);
+        let Some(read) = read else {
+            eprintln!("pagemenu: no address read under the click yet; nothing downloads");
+            return;
+        };
+        let Some(url) = (if image { read.image } else { read.link }) else { return };
+        let Some(app) = APP.get() else { return };
+        let Some(tab) = crate::tabs::menu_tab(app, view) else { return };
+        if !crate::mac::dlctl::start(app, view, &url, tab, None) {
+            eprintln!("pagemenu: the download could not start");
+            return;
+        }
+        #[cfg(feature = "selftest")]
+        DOWNLOAD_STARTS.fetch_add(1, Ordering::SeqCst);
+    });
+}
+
+/// Selftest: download items that started a download.
+#[cfg(feature = "selftest")]
+pub static DOWNLOAD_STARTS: AtomicUsize = AtomicUsize::new(0);
+
 // Ali picked one of the two items: arm the pick, then press the stock item the way the menu would.
 fn chosen(sender: usize, background: bool) {
     let _ = std::panic::catch_unwind(|| {
@@ -158,8 +216,8 @@ fn chosen(sender: usize, background: bool) {
         let (Some(action), Some(mtm)) = (stock.action(), MainThreadMarker::new()) else { return };
         // The link under the click, read at menu time (`find_link`); none (a frame, no link yet) means no pick.
         let view = item.tag() as usize;
-        let link = LINK.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(v, _, _)| *v == view);
-        let Some((_, _, link)) = link else { return };
+        let read = LINK.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|r| r.view == view);
+        let Some(link) = read.and_then(|r| r.link) else { return };
         if !crate::tabs::pick_control(if background { "nobg" } else { "nofg" }) {
             crate::tabs::arm_pick(view, background, link);
         }
@@ -171,10 +229,41 @@ fn chosen(sender: usize, background: bool) {
     });
 }
 
-// The link under the latest menu's click: (view, menu number, address). Filled by `find_link` when
-// the script answers, which is long before a person can choose.
-static LINK: std::sync::Mutex<Option<(usize, u64, tauri::Url)>> = std::sync::Mutex::new(None);
+// The link and image under the latest menu's click, and the view they are for. Filled by `find_link`
+// when the script answers, which is long before a person can choose.
+struct Read {
+    view: usize,
+    link: Option<tauri::Url>,
+    image: Option<tauri::Url>,
+}
+static LINK: std::sync::Mutex<Option<Read>> = std::sync::Mutex::new(None);
 static MENUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The read under the click: the link's address, a line break, then the image's (a parsed address
+/// never holds a raw line break). It fails closed (both empty) when the click is not plainly on this
+/// document's own content, since an outer link is then not what WebKit hit:
+/// - open shadow roots are walked down to the deepest element under the click;
+/// - that element is a frame, object or embed (another document);
+/// - or it could hold a closed shadow root (a custom element, or one of the elements that allow
+///   `attachShadow`) and none of its own text is drawn at that point: a closed root draws over its light
+///   content, and this world cannot see inside it. An empty box of that kind inside a link reads nothing too.
+/// The link and image are then looked up from that element outward, crossing open shadow roots.
+const FIND_LINK_JS: &str = r"(function(x,y){
+var T=function(n){return String(n&&n.tagName||'').toUpperCase()};
+var e=document.elementFromPoint(x,y);
+for(var k=0;e&&e.shadowRoot&&k<32;k++){var f=e.shadowRoot.elementFromPoint(x,y);if(!f||f===e)break;e=f;}
+if(!e)return '\n';
+var t=T(e);
+if(/^(IFRAME|FRAME|OBJECT|EMBED)$/.test(t))return '\n';
+if(!e.shadowRoot&&(t.indexOf('-')>=0||/^(ARTICLE|ASIDE|BLOCKQUOTE|DIV|FOOTER|H[1-6]|HEADER|MAIN|NAV|P|SECTION|SPAN)$/.test(t))){
+var hit=false,c=e.childNodes;
+for(var i=0;i<c.length&&!hit;i++){if(c[i].nodeType!==3)continue;var g=document.createRange();g.selectNodeContents(c[i]);var r=g.getClientRects();
+for(var j=0;j<r.length;j++){var q=r[j];if(x>=q.left&&x<=q.right&&y>=q.top&&y<=q.bottom){hit=true;break;}}}
+if(!hit)return '\n';}
+var up=function(n,s){for(var m=0;n&&m<32;m++){var a=n.closest?n.closest(s):null;if(a)return a;var h=n.getRootNode?n.getRootNode():null;n=h&&h.host;}return null};
+var s=function(v){return typeof v==='string'?v:''};
+var a=up(e,'a[href]'),im=up(e,'img');
+return s(a&&a.href)+'\n'+s(im&&(im.currentSrc||im.src));})";
 
 /// Ask the page which link is under the click, with the public `evaluateJavaScript` in Iron's own
 /// named content world (page script cannot see or change that world). `elementFromPoint` runs in the
@@ -193,13 +282,15 @@ fn find_link(view: usize, event: usize) {
     // SAFETY: a plain property read (macOS 11 and later; 1 if it is missing).
     let zoom: f64 = if wk.respondsToSelector(sel!(pageZoom)) { unsafe { msg_send![wk, pageZoom] } } else { 1.0 };
     let zoom = if zoom > 0.0 { zoom } else { 1.0 };
-    let js = format!("(function(x,y){{var e=document.elementFromPoint(x,y);var a=e&&e.closest&&e.closest('a[href]');return a&&typeof a.href==='string'?a.href:'';}})({:.2},{:.2})", p.x / zoom, y / zoom);
+    let js = format!("{FIND_LINK_JS}({:.2},{:.2})", p.x / zoom, y / zoom);
     let block = block2::RcBlock::new(move |r: *mut AnyObject, _e: *mut objc2_foundation::NSError| {
         // SAFETY: a string result is an NSString; anything else is ignored.
         let Some(s) = (unsafe { r.as_ref() }).and_then(|r| r.downcast_ref::<NSString>()) else { return };
-        let Ok(u) = tauri::Url::parse(&s.to_string()) else { return };
-        if MENUS.load(Ordering::SeqCst) == n {
-            *LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, n, u));
+        let s = s.to_string();
+        let (link, image) = s.split_once('\n').unwrap_or((&s, ""));
+        let (link, image) = (tauri::Url::parse(link).ok(), tauri::Url::parse(image).ok());
+        if MENUS.load(Ordering::SeqCst) == n && (link.is_some() || image.is_some()) {
+            *LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Read { view, link, image });
         }
     });
     // SAFETY: main thread; WebKit copies the block. The world is created on first use (named, ours alone).
@@ -216,6 +307,8 @@ fn target() -> Retained<AnyObject> {
         unsafe {
             b.add_method(sel!(openInNewTab:), open_in_new_tab as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
             b.add_method(sel!(openInBackgroundTab:), open_in_background_tab as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            b.add_method(sel!(downloadLinked:), download_linked as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            b.add_method(sel!(downloadImage:), download_image as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
         }
         let cls = b.register();
         // SAFETY: a plain NSObject subclass; the one instance is leaked on purpose.
@@ -241,7 +334,8 @@ fn list(menu: &NSMenu) -> Vec<(String, String)> {
 }
 
 /// Selftest: what to do 600 ms after a real menu opens (a hidden run has nobody to click):
-/// 0 nothing, 1 close it, 2 choose "Open Link in New Tab", 3 choose "Open Link in Background Tab"
+/// 0 nothing, 1 close it, 2 choose "Open Link in New Tab", 3 choose "Open Link in Background Tab",
+/// 4 choose Iron's "Download Linked File", 5 its "Download Image"
 /// (the item's own action, as AppKit sends it), then close it.
 #[cfg(feature = "selftest")]
 pub static ACT: AtomicU8 = AtomicU8::new(0);
@@ -258,12 +352,28 @@ fn act_later(app: &AppHandle, menu: &NSMenu, mode: u8) {
         let _ = app.run_on_main_thread(move || {
             let held = held; // the whole struct (closures capture fields one by one)
             let m = held.0;
-            if mode >= 2 {
-                press(&m, TITLES[usize::from(mode - 2)]);
+            match mode {
+                2 | 3 => {
+                    press(&m, TITLES[usize::from(mode - 2)]);
+                }
+                4 | 5 => {
+                    press_action(&m, if mode == 4 { sel!(downloadLinked:) } else { sel!(downloadImage:) });
+                }
+                _ => {}
             }
             m.cancelTracking();
         });
     });
+}
+
+/// Selftest: send the item whose action is `action` (Iron's download items keep WebKit's titles).
+#[cfg(feature = "selftest")]
+fn press_action(menu: &NSMenu, action: Sel) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let items = menu.itemArray();
+    let Some(it) = items.iter().find(|i| i.action() == Some(action)) else { return false };
+    // SAFETY: the item's own action and target.
+    unsafe { NSApplication::sharedApplication(mtm).sendAction_to_from(action, it.target().as_deref(), Some(&it)) }
 }
 
 /// Selftest: send the action of the item titled `title`, the way AppKit does when it is chosen. Main thread.

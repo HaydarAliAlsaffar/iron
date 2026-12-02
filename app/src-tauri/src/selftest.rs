@@ -182,6 +182,53 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
     }
     // A slow download: headers and half the body, a pause, then the rest. It stays running
     // long enough for a second download of the same URL to try to start.
+    // QoL D2: an image to show and to download from the page menu (no attachment header).
+    if path == "/dlimg" {
+        s.write_all(format!("HTTP/1.1 200 X\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", TEST_PNG.len()).as_bytes())?;
+        return s.write_all(&TEST_PNG);
+    }
+    // QoL D2: a download that tells who asked. A page's own request carries a Referer and gets "PAGE";
+    // Iron's own start (Retry, the menu items) has none and gets the usual body. `d2slow` waits 1.5 s
+    // before answering, so a page has time to try the same address while Iron's start waits.
+    // Fix round 1: a download that redirects, to the app's own origin, to an app host over http, or
+    // to another web address (allowed).
+    let redirect = match param(query, "n").as_deref() {
+        Some("d2rapp") => Some("tauri://localhost/index.html".to_string()),
+        Some("d2ripc") => Some("http://ipc.localhost/x".to_string()),
+        Some("d2rweb") => Some(fx.url("127.0.0.1", "/dl?n=d2link&k=rweb")),
+        // Fix round 2: held 3 s (the tab closes meanwhile), then a redirect.
+        Some("d2hold") => Some("tauri://localhost/index.html".to_string()),
+        Some("d2hold2") => Some(fx.url("127.0.0.1", "/dl?n=d2link&k=hold2")),
+        _ => None,
+    };
+    if path == "/dl" && param(query, "n").is_some_and(|n| n.starts_with("d2hold")) {
+        sleep(Duration::from_millis(3000));
+    }
+    // Fix round 2: one address, two downloads. The first asks get the slow body; every later ask a
+    // redirect to the app origin (refused before its started callback).
+    if path == "/dl" && param(query, "n").as_deref() == Some("d2twice") {
+        static TWICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if TWICE.fetch_add(1, Ordering::SeqCst) > 0 {
+            return s.write_all(b"HTTP/1.1 302 X\r\nLocation: http://ipc.localhost/x\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+        }
+        let body = slow_body();
+        s.write_all(format!("HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"twice.bin\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len()).as_bytes())?;
+        s.write_all(&body[..body.len() / 2])?;
+        s.flush()?;
+        sleep(Duration::from_millis(4000));
+        return s.write_all(&body[body.len() / 2..]);
+    }
+    if let (true, Some(to)) = (path == "/dl", redirect) {
+        return s.write_all(format!("HTTP/1.1 302 X\r\nLocation: {to}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").as_bytes());
+    }
+    if path == "/dl" && param(query, "n").is_some_and(|n| n.starts_with("d2")) {
+        if param(query, "n").as_deref() == Some("d2slow") {
+            sleep(Duration::from_millis(1500));
+        }
+        let body = if header(&head, "referer").is_empty() { DL_BODY } else { "PAGE" };
+        s.write_all(format!("HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"probe.bin\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len()).as_bytes())?;
+        return s.write_all(body.as_bytes());
+    }
     if path == "/dl" && param(query, "n").as_deref() == Some("slow") {
         let body = slow_body();
         let head = format!("HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"slow.bin\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
@@ -256,6 +303,30 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             // A hostile page: it keeps asking for a window on its own address.
             let link = if param(query, "evil").is_some() { format!("{link}<script>setInterval(function(){{window.open('/page?n=qoldevil','_blank')}},30);addEventListener('contextmenu',function(){{window.open('/page?n=qoldevil','_blank')}})</script>") } else { link };
             (200, format!("<!doctype html><title>qold page</title><style>html,body{{margin:0;font:40px sans-serif}}a{{display:block;width:100vw;height:100vh;background:#fc6}}</style>{link}"))
+        }
+        // QoL D2: a link (or with img=1 an image) that fills the page, for the menu's download items. With
+        // evil=1 the page answers the right click by starting downloads of its own: another address, and
+        // the very link (a hidden download link clicked by script).
+        ("GET", "/dlinner") => (200, "<!doctype html><title>inner</title><style>html,body{margin:0;font:40px sans-serif}a{display:block;width:100vw;height:100vh;background:#fc6}</style><a href=\"/dl?n=d2inner\">inner link</a>".to_string()),
+        ("GET", "/dlpage") => {
+            let to = param(query, "to").unwrap_or_else(|| "d2link".into());
+            let body = if param(query, "img").is_some() {
+                format!("<img src=\"/dlimg?n={to}\" style=\"display:block;width:100vw;height:100vh\">")
+            } else if let Some(mode) = param(query, "shadow").filter(|m| m == "open" || m == "closed") {
+                // A link around a shadow host whose (open or closed) root holds a frame with its own link.
+                format!("<a href=\"/dl?n={to}\"><div id=\"h\" style=\"display:block;width:100vw;height:100vh\"></div></a><script>document.getElementById('h').attachShadow({{mode:'{mode}'}}).innerHTML='<iframe src=\"/dlinner\" style=\"display:block;width:100vw;height:100vh;border:0\"></iframe>';</script>")
+            } else if param(query, "nest").is_some() {
+                // A link around a frame that holds its own link: a click lands in the frame.
+                format!("<a href=\"/dl?n={to}\"><iframe src=\"/dlinner\" style=\"display:block;width:100vw;height:100vh;border:0\"></iframe></a>")
+            } else {
+                format!("<a href=\"/dl?n={to}\">d2 link</a>")
+            };
+            let evil = if param(query, "evil").is_some() {
+                format!("<script>addEventListener('contextmenu',function(){{var k=0,t=setInterval(function(){{if(++k>30)return clearInterval(t);var a=document.createElement('a');a.href='/dl?n={to}';a.download='x';document.body.appendChild(a);a.click();a.remove();}},100);setTimeout(function(){{var f=document.createElement('iframe');f.style.display='none';f.src='/dl?n=d2evil';document.body.appendChild(f);}},60);}})</script>")
+            } else {
+                String::new()
+            };
+            (200, format!("<!doctype html><title>dl page</title><style>html,body{{margin:0;font:40px sans-serif}}a{{display:block;width:100vw;height:100vh;background:#6cf}}</style>{body}{evil}"))
         }
         // A page the browser may keep for an hour: a plain reload may use it, a hard reload must ask again.
         ("GET", "/cachey") => {
@@ -705,6 +776,9 @@ const ATTACK_JS: &str = r#"
     ["set_overlay", { px: 10000, left: 0, top: 82 }],
     ["list_downloads", {}],
     ["show_download", { id: 1 }],
+    ["open_download", { id: 1 }],
+    ["cancel_download", { id: 1 }],
+    ["retry_download", { id: 1 }],
     ["get_site_mode", { host: "127.0.0.1" }],
     ["set_site_mode", { host: "127.0.0.1", mode: "off" }],
     ["shield_menu", { x: 10, y: 10 }],
@@ -1049,6 +1123,9 @@ const ATTACKED: &[&str] = &[
     "set_overlay",
     "list_downloads",
     "show_download",
+    "open_download",
+    "cancel_download",
+    "retry_download",
     "get_site_mode",
     "set_site_mode",
     "shield_menu",

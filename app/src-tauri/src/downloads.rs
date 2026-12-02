@@ -24,8 +24,8 @@ const MAX_EXT: usize = 16;
 /// " (2)" up to this number, then the download is refused.
 const MAX_NUMBER: u32 = 999;
 /// Running downloads plus files left in staging. Stops a page from filling the disk with files.
-/// shortcut: no byte cap, because wry sends no progress events (one huge response can still
-/// fill the disk); upgrade with a WKDownload progress observer.
+/// shortcut: no byte cap (one huge response can still fill the disk); mac/dlctl.rs now reads each
+/// download's progress, so a cap could cancel there.
 const MAX_FILES: usize = 100;
 /// A real click or key press allows one download in the tab that was active at that moment,
 /// if it starts within this time (the server may take a while to answer).
@@ -61,6 +61,9 @@ pub static KEEP_PLACEHOLDER_FOR_TESTS: std::sync::atomic::AtomicBool = std::sync
 /// show_download calls that would have opened Finder (the selftest never opens it).
 #[cfg(feature = "selftest")]
 pub static REVEALED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// open_download calls that would have opened the file (the selftest never opens it).
+#[cfg(feature = "selftest")]
+pub static OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Finished downloads that WebKit had already quarantined (selftest info).
 #[cfg(feature = "selftest")]
 pub static WEBKIT_QUARANTINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -174,17 +177,30 @@ impl Ledger {
     }
 
     /// A finished report for `url`. Returns the running download it ends, if any.
+    // The Mac ends every running download by id (`finish_id`); this is for systems without it.
+    #[cfg(any(test, not(target_os = "macos")))]
     pub fn finish(&mut self, url: &str, success: bool) -> Option<Running> {
-        if !success {
-            if let Some(n) = self.ghosts.get_mut(url) {
-                *n -= 1;
-                if *n == 0 {
-                    self.ghosts.remove(url);
-                }
-                return None;
-            }
+        if !success && self.use_ghost(url) {
+            return None;
         }
         let at = self.running.iter().position(|r| r.url == url)?;
+        Some(self.running.remove(at))
+    }
+
+    /// A failure report that is not any tracked download's: it uses up a ghost of `url` if there is
+    /// one, and never ends a running download (on the Mac every running download ends by its id).
+    pub fn use_ghost(&mut self, url: &str) -> bool {
+        let Some(n) = self.ghosts.get_mut(url) else { return false };
+        *n -= 1;
+        if *n == 0 {
+            self.ghosts.remove(url);
+        }
+        true
+    }
+
+    /// The download of row `id` ended (it is known by its WebKit object, not by address).
+    pub fn finish_id(&mut self, id: i64) -> Option<Running> {
+        let at = self.running.iter().position(|r| r.id == id)?;
         Some(self.running.remove(at))
     }
 
@@ -204,6 +220,32 @@ pub struct Downloads {
     dirs: Option<(PathBuf, PathBuf)>,
     inner: Mutex<Ledger>,
     asks: Mutex<Asks>,
+    /// Running downloads Ali cancelled from the downloads list (their row ends as `stopped`, not deleted).
+    stopping: Mutex<Vec<i64>>,
+    /// The latest progress of each running download (sent with every `downloads-changed`).
+    progress: Mutex<Vec<Progress>>,
+    /// The disk identity (device, inode) of each file finished in this run, by row id (newest last).
+    /// Open refuses a file whose identity changed. Memory only, so older rows have none.
+    files: Mutex<Vec<(i64, (u64, u64))>>,
+}
+
+/// Finished files whose identity is remembered at most.
+const MAX_IDENTITIES: usize = 256;
+
+/// Bytes so far of one running download. `total` is -1 while the size is not known.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Progress {
+    pub id: i64,
+    pub done: i64,
+    pub total: i64,
+}
+
+/// The `downloads-changed` payload: `rows` says the list itself changed (the view reloads it); a
+/// progress-only update leaves it false.
+#[derive(Serialize, Clone)]
+struct Changed {
+    rows: bool,
+    progress: Vec<Progress>,
 }
 
 impl Asks {
@@ -238,7 +280,7 @@ struct Asks {
 
 impl Downloads {
     pub fn new(dir: Option<PathBuf>, staging: Option<PathBuf>) -> Self {
-        Self { dirs: dir.zip(staging), inner: Mutex::default(), asks: Mutex::default() }
+        Self { dirs: dir.zip(staging), inner: Mutex::default(), asks: Mutex::default(), stopping: Mutex::default(), progress: Mutex::default(), files: Mutex::default() }
     }
 
     #[cfg(feature = "selftest")]
@@ -309,9 +351,9 @@ pub fn ask_forget_folder_for_tests() {
     *LAST_FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Selftest negative controls (IRON_DLASK_CONTROL=nopanel|keep|parallel|always|nofallback|cancelfail|holdqueue): each switches one
+/// Selftest negative controls (IRON_DLASK_CONTROL=nopanel|keep|parallel|always|nofallback|cancelfail|holdqueue|nogrant|urlgrant|nochange|redirectall): each switches one
 /// guard off so its selftest line must fail. Never true in a normal build.
-fn control(_name: &str) -> bool {
+pub(crate) fn control(_name: &str) -> bool {
     #[cfg(feature = "selftest")]
     return std::env::var("IRON_DLASK_CONTROL").is_ok_and(|v| v == _name);
     #[cfg(not(feature = "selftest"))]
@@ -344,7 +386,7 @@ fn ask_pump(app: &AppHandle) {
         // A download that failed while it waited has no answer slot any more: skip it.
         let next = loop {
             match a.queue.pop_front() {
-                Some((id, name)) if a.answers.contains_key(&id) => break Some((id, name)),
+                Some((id, name)) if matches!(a.answers.get(&id), Some(Ask::Waiting)) => break Some((id, name)),
                 Some(_) => {}
                 None => break None,
             }
@@ -370,7 +412,8 @@ fn ask_show(app: &AppHandle, id: i64, name: String, start: PathBuf) {
     {
         let state = app.state::<Downloads>();
         let a = state.asks();
-        if (a.showing_id != Some(id) && !control("parallel")) || !a.answers.contains_key(&id) {
+        if (a.showing_id != Some(id) && !control("parallel")) || !matches!(a.answers.get(&id), Some(Ask::Waiting)) {
+            // (A Cancel from the downloads list frees the queue through `ask_dismiss`.)
             return;
         }
     }
@@ -765,8 +808,41 @@ pub fn list(c: &Connection) -> rusqlite::Result<Vec<Download>> {
     rows.collect()
 }
 
+/// Held across reading the progress and sending it, so a send with older numbers never lands after a
+/// newer one. Only ever taken off the main thread (see `requested`).
+static EMIT: Mutex<()> = Mutex::new(());
+
+fn emit_changed<R: Runtime>(app: &AppHandle<R>, rows: bool) {
+    let _order = EMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let progress = app.state::<Downloads>().progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    crate::ipc_guard::emit_ui(app, "downloads-changed", Changed { rows, progress });
+}
+
+/// The list changed. Never call it on the main thread.
 fn changed<R: Runtime>(app: &AppHandle<R>) {
-    crate::ipc_guard::emit_ui(app, "downloads-changed", ());
+    emit_changed(app, true);
+}
+
+/// New progress numbers for the running downloads (mac/dlctl.rs, at most about 4 times a second, only
+/// when a number changed). An empty list: nothing runs any more.
+pub fn progress(app: &AppHandle, now: Vec<Progress>) {
+    *app.state::<Downloads>().progress.lock().unwrap_or_else(|e| e.into_inner()) = now;
+    #[cfg(feature = "selftest")]
+    PROGRESS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Sent from another thread (see `requested`), always the latest numbers, so the order of sends
+    // does not matter.
+    let app = app.clone();
+    std::thread::spawn(move || emit_changed(&app, false));
+}
+
+/// Progress events sent (selftest).
+#[cfg(feature = "selftest")]
+pub static PROGRESS_SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The progress the next `downloads-changed` carries (selftest).
+#[cfg(feature = "selftest")]
+pub fn progress_now<R: Runtime>(app: &AppHandle<R>) -> Vec<Progress> {
+    app.state::<Downloads>().progress.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Tab `label` wants to download `url`. Picks and reserves the staging file and sets
@@ -777,7 +853,15 @@ pub fn requested(app: &AppHandle, label: &str, url: &Url, destination: &mut Path
     match start(app, label, url, destination) {
         Ok(path) => {
             *destination = path;
-            changed(app);
+            // Off the main thread: an emit to the popover waits on its window lock, which a reparent on
+            // another thread holds while it waits for the main thread (a deadlock seen in the selftest).
+            let app = app.clone();
+            std::thread::spawn(move || {
+                changed(&app);
+                // Every admitted download is Ali's own (a click, a key press or his Retry or menu choice):
+                // the list opens so he sees it run.
+                crate::ipc_guard::emit_ui(&app, "show-downloads", ());
+            });
             true
         }
         Err(e) => {
@@ -803,11 +887,22 @@ fn start(app: &AppHandle, label: &str, url: &Url, destination: &Path) -> Result<
         REFUSED_AGENT_TAB.fetch_add(1, SeqCst);
         return Err("tabs shared with Claude cannot download".into());
     }
+    // A download Iron already stopped before it had a place (`cancel:` does not stop it then: measured).
+    #[cfg(target_os = "macos")]
+    if crate::mac::dlctl::stopped_current() {
+        return Err("this download was stopped".into());
+    }
     let active = crate::tabs::active_id(app);
     #[cfg(feature = "selftest")]
     let any_gesture = crate::tabs::GESTURE_FOR_TESTS.load(SeqCst);
     #[cfg(not(feature = "selftest"))]
     let any_gesture = false;
+    // A download Iron itself started for Ali (Retry, the page menu) for exactly this address in this tab.
+    #[cfg(target_os = "macos")]
+    let grant = crate::mac::dlctl::take_grant(url.as_str(), tab).filter(|_| !control("nogrant"));
+    #[cfg(not(target_os = "macos"))]
+    let grant: Option<Option<i64>> = None;
+    let any_gesture = any_gesture || grant.is_some();
     // One lock over every check, reserve and register, so two downloads never share a name.
     let mut inner = state.ledger();
     match inner.admit(url.as_str(), tab, active, Instant::now(), any_gesture) {
@@ -845,7 +940,13 @@ fn start(app: &AppHandle, label: &str, url: &Url, destination: &Path) -> Result<
     if (ask_on() || control("always")) && !control("nopanel") {
         ask_enqueue(app, id, &name);
     }
+    #[cfg(target_os = "macos")]
+    crate::mac::dlctl::track(app, id);
     inner.begin(Running { url: url.as_str().to_string(), id, staged: path.clone(), name });
+    // A Retry replaces its failed or stopped row (that row has no file left).
+    if let Some(Some(old)) = grant {
+        let _ = app.state::<crate::db::Db>().run(|c| c.execute("DELETE FROM downloads WHERE id = ?1 AND state IN ('failed', 'stopped')", [old]));
+    }
     Ok(path)
 }
 
@@ -861,22 +962,70 @@ fn keep_placeholder() -> bool {
 /// running download, if any, this report belongs to.
 pub fn finished(app: &AppHandle, url: &Url, success: bool) {
     let state = app.state::<Downloads>();
+    // A download Iron tracks (mac/dlctl.rs) is known by its WebKit object: it ends by row id, so no
+    // report about another download of the same address can end it. The rest go by address.
+    #[cfg(target_os = "macos")]
+    let running = match crate::mac::dlctl::untrack_current() {
+        crate::mac::dlctl::Report::Tracked(id) => state.ledger().finish_id(id),
+        // Iron cancelled it and has ended it already.
+        crate::mac::dlctl::Report::Cancelled => return,
+        // Every admitted download is tracked, so this one never started here (refused, or it failed
+        // before its started callback, like a refused redirect). It must not end another download
+        // of the same address: it only uses up a ghost.
+        crate::mac::dlctl::Report::Other => {
+            state.ledger().use_ghost(url.as_str());
+            return;
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
     let running = state.ledger().finish(url.as_str(), success);
+    end(app, running, success);
+}
+
+/// Download `id` ended without a report from WebKit (Iron cancelled it: mac/dlctl.rs). Any thread.
+pub fn ended(app: &AppHandle, id: i64, success: bool) {
+    let running = app.state::<Downloads>().ledger().finish_id(id);
+    end(app, running, success);
+}
+
+/// The end of running download `r`: publish, keep or delete its file, by the rules below.
+fn end(app: &AppHandle, running: Option<Running>, success: bool) {
+    let state = app.state::<Downloads>();
     let (Some(r), Some((dir, staging))) = (running, state.dirs.clone()) else { return };
     // A finished file that has an open question is marked in its row at once (before any thread
     // starts), so a quit now does not lose it: the next start publishes it (`recover_files`).
-    if success && state.asks().answers.contains_key(&r.id) {
+    let waiting = success && state.asks().answers.contains_key(&r.id);
+    if waiting {
         let _ = app.state::<crate::db::Db>().run(|c| c.execute("UPDATE downloads SET state = 'waiting' WHERE id = ?1 AND state = 'running'", [r.id]));
-        changed(app);
     }
     let app = app.clone();
-    // File checks, quarantine and the move happen off the main thread.
+    // File checks, quarantine and the move happen off the main thread (and every emit: see `requested`).
     std::thread::spawn(move || {
+        if waiting {
+            changed(&app);
+        }
         let ask = ask_take(&app, r.id, success);
-        // Cancel always removes the row and the staging file, in whatever order the events came.
-        if matches!(ask, Some(Ask::Cancelled)) && !control("keep") {
+        let stopped = {
+            let st = app.state::<Downloads>();
+            let mut s = st.stopping.lock().unwrap_or_else(|e| e.into_inner());
+            let was = s.contains(&r.id);
+            s.retain(|&i| i != r.id);
+            was
+        };
+        // Cancel always removes the row and the staging file, in whatever order the events came. A Cancel
+        // from the downloads list that lands after WebKit reported the finish never deletes the file: it is
+        // published as usual. A Cancel that crosses a finish still inside WebKit ends the download as
+        // cancelled, and its own staged file goes even if it was complete (Ali pressed Cancel). Its row
+        // stays as `stopped`, so it can be retried.
+        if matches!(ask, Some(Ask::Cancelled)) && !(success && stopped) && !control("keep") {
             let _ = settle(&dir, &staging, &r, false, &r.name);
-            let _ = app.state::<crate::db::Db>().run(|c| c.execute("DELETE FROM downloads WHERE id = ?1", [r.id]));
+            let _ = app.state::<crate::db::Db>().run(|c| {
+                if stopped {
+                    finish_row(c, r.id, "stopped", &r.staged, 0, crate::db::now_ms())
+                } else {
+                    c.execute("DELETE FROM downloads WHERE id = ?1", [r.id])
+                }
+            });
             changed(&app);
             return;
         }
@@ -901,6 +1050,18 @@ pub fn finished(app: &AppHandle, url: &Url, success: bool) {
             }
         }
         let (state, path, bytes) = out;
+        let state = if stopped && state == "failed" { "stopped" } else { state };
+        // The identity is kept before the row says done, so Open never sees a done row without it.
+        if state == "done" {
+            if let Some(found) = identity(&path) {
+                let st = app.state::<Downloads>();
+                let mut files = st.files.lock().unwrap_or_else(|e| e.into_inner());
+                if files.len() >= MAX_IDENTITIES {
+                    files.remove(0);
+                }
+                files.push((r.id, found));
+            }
+        }
         let _ = app.state::<crate::db::Db>().run(|c| finish_row(c, r.id, state, &path, bytes, crate::db::now_ms()));
         changed(&app);
     });
@@ -988,6 +1149,195 @@ fn quarantine(path: &Path) -> Result<(), String> {
     {
         let _ = path;
         Err("no quarantine on this system yet".into())
+    }
+}
+
+/// What Iron recorded about a finished download: its path, size, end time, and (when finished in this
+/// run) its disk identity.
+struct Finished {
+    path: PathBuf,
+    bytes: i64,
+    finished_ms: Option<i64>,
+    identity: Option<(u64, u64)>,
+}
+
+/// The record of finished row `id`. Refuses a row that is not `done`. Any failed lookup refuses.
+fn finished_row<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<Finished, String> {
+    let row = app.state::<crate::db::Db>().run(|c| {
+        let mut stmt = c.prepare("SELECT path, state, bytes, finished_ms FROM downloads WHERE id = ?1")?;
+        let mut rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)))?;
+        rows.next().transpose()
+    })?;
+    let (path, state, bytes, finished_ms) = row.ok_or("no such download")?;
+    if state != "done" {
+        return Err("this download is not finished".into());
+    }
+    let st = app.state::<Downloads>();
+    st.dirs.as_ref().ok_or("downloads folder not available")?;
+    let identity = st.files.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(i, _)| *i == id).map(|(_, f)| *f);
+    Ok(Finished { path: PathBuf::from(path), bytes, finished_ms, identity })
+}
+
+/// Is the file at `f.path` still the file Iron finished? A plain file in its row's own folder. Then,
+/// all on one open file (no symlink followed, never blocks on a FIFO): a regular file, the same disk
+/// identity when known, the recorded size, not written after Iron finished it, and still quarantined.
+/// Off the main thread on purpose: a stuck network folder must not freeze the app.
+fn check_finished(f: &Finished) -> Result<(), String> {
+    let gone = || "the file is gone or was moved".to_string();
+    let folder = f.path.parent().and_then(|p| p.canonicalize().ok()).ok_or_else(gone)?;
+    verify(&folder, &f.path).map_err(|_| gone())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&f.path).map_err(|_| gone())?;
+        let meta = file.metadata().map_err(|_| gone())?;
+        if !meta.file_type().is_file() {
+            return Err(gone());
+        }
+        if f.identity.is_some_and(|known| known != (meta.dev(), meta.ino())) {
+            return Err("the file was replaced after it was downloaded".into());
+        }
+        let changed_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+        if !file_unchanged(meta.len(), f.bytes, changed_ms, f.finished_ms) && !control("nochange") {
+            return Err("the file was changed after it was downloaded".into());
+        }
+        #[cfg(target_os = "macos")]
+        if !crate::mac::has_quarantine(&file) {
+            return Err("the file lost its macOS safety flag".into());
+        }
+        Ok(())
+    }
+    // shortcut: no file checks on Windows yet (2c); Open is Mac only for now.
+    #[cfg(not(unix))]
+    Err("not supported on this system yet".into())
+}
+
+/// The disk identity (device, inode) of the file at `path` itself (a symlink is not followed).
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    // shortcut: no file identity on Windows yet (2c); Open is Mac only for now.
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Same size as recorded, and last written no later than when Iron finished it. Unknown means changed.
+fn file_unchanged(size: u64, bytes: i64, changed_ms: Option<i64>, finished_ms: Option<i64>) -> bool {
+    matches!((changed_ms, finished_ms), (Some(c), Some(f)) if c <= f) && i64::try_from(size).ok() == Some(bytes)
+}
+
+/// Open a finished download with its app (NSWorkspace, so Gatekeeper checks the quarantined file
+/// first). By row id only; the chrome never sends a path.
+pub fn open<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<(), String> {
+    let f = finished_row(app, id)?;
+    // The checks run here, off the main thread (a stuck volume must not freeze the app); only the
+    // open itself hops to the main thread. A local process that can write the folder could swap the
+    // file during that hop; that is outside the web page threat model (DECISIONS).
+    check_finished(&f)?;
+    #[cfg(feature = "selftest")]
+    {
+        OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    #[cfg(all(not(feature = "selftest"), target_os = "macos"))]
+    return app.run_on_main_thread(move || crate::mac::open_file(&f.path)).map_err(|e| e.to_string());
+    // shortcut: no open on Windows yet (2c).
+    #[cfg(all(not(feature = "selftest"), not(target_os = "macos")))]
+    {
+        let _ = f;
+        Err("not supported on this system yet".into())
+    }
+}
+
+/// Cancel running download `id` (the downloads list). The same end as a Cancel at the Save panel: the
+/// row is marked `cancelled` first (a restart then deletes only this row's exact staging file), the
+/// answer is Cancel, and the end (mac/dlctl.rs, once WebKit stopped) removes the staging file. The row stays as
+/// `stopped`. Only a download still running can be cancelled, so a finished file is never deleted.
+pub fn cancel(app: &AppHandle, id: i64) -> Result<(), String> {
+    let state = app.state::<Downloads>();
+    {
+        let ledger = state.ledger();
+        if !ledger.running.iter().any(|r| r.id == id) {
+            return Err("this download is not running".into());
+        }
+        state.stopping.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        let _ = app.state::<crate::db::Db>().run(|c| c.execute("UPDATE downloads SET state = 'cancelled' WHERE id = ?1 AND state = 'running'", [id]));
+        state.asks().answers.insert(id, Ask::Cancelled);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Its Save panel, if open, closes (queued ones are skipped: only waiting answers are shown).
+        ask_dismiss(app, id);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(crate::mac::dlctl::cancel(&handle, id));
+        })
+        .map_err(|e| e.to_string())?;
+        // A slow main thread: the row already says cancelled and the stop is queued, so it is pending, not failed.
+        pending(rx.recv_timeout(Duration::from_secs(5)), "the download could not be stopped")
+    }
+    // shortcut: no cancel on Windows yet (2c needs the WebView2 download object).
+    #[cfg(not(target_os = "macos"))]
+    Err("not supported on this system yet".into())
+}
+
+/// The answer of a main-thread step: done, refused (`no`), or still queued after the wait (pending: Ok,
+/// the list updates when it runs).
+#[cfg(target_os = "macos")]
+fn pending(answer: Result<bool, std::sync::mpsc::RecvTimeoutError>, no: &str) -> Result<(), String> {
+    match answer {
+        Ok(true) => Ok(()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("download: the main thread is slow; the step is pending");
+            Ok(())
+        }
+        _ => Err(no.into()),
+    }
+}
+
+/// Start failed or stopped download `id` again: the same address from the row (never from the chrome),
+/// in the tab Ali is looking at, through the usual start (staging, Save panel, quarantine). It counts as
+/// Ali's choice for that one download only (mac/dlctl.rs grant). The new download gets a new row and the
+/// old row goes.
+pub fn retry(app: &AppHandle, id: i64) -> Result<(), String> {
+    let (url, state): (String, String) = app
+        .state::<crate::db::Db>()
+        .run(|c| c.query_row("SELECT url, state FROM downloads WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).map(Some).or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(e) }))?
+        .ok_or("no such download")?;
+    if state != "failed" && state != "stopped" {
+        return Err("only a failed or cancelled download can be tried again".into());
+    }
+    let url = Url::parse(&url).map_err(|_| "this address cannot be downloaded".to_string())?;
+    if !crate::tabs::web_target(&url, &ipc_guard::app_origins(app)) {
+        return Err("only http and https web addresses".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let tab = crate::tabs::active_id(app).ok_or("no tab")?;
+        let w = app.get_webview(&format!("tab-{tab}")).ok_or("no tab")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = app.clone();
+        w.with_webview(move |pw| {
+            let view = pw.inner() as usize;
+            // Only an ordinary web tab (not Claude's, hidden or the home screen) may download.
+            let ok = crate::tabs::menu_tab(&handle, view) == Some(tab) && crate::mac::dlctl::start(&handle, view, &url, tab, Some(id));
+            let _ = tx.send(ok);
+        })
+        .map_err(|e| e.to_string())?;
+        // A slow main thread: the start is queued and still runs its own checks, so it is pending.
+        pending(rx.recv_timeout(Duration::from_secs(5)), "this tab cannot download")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        Err("not supported on this system yet".into())
     }
 }
 
@@ -1314,6 +1664,53 @@ mod tests {
 
     fn run(url: &str, id: i64) -> Running {
         Running { url: url.into(), id, staged: PathBuf::from(format!("/s/{id}")), name: format!("f{id}") }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_checks_refuse_a_swapped_file_a_symlink_and_a_fifo_without_blocking() {
+        let t = TempDir::new();
+        let path = t.0.join("f.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let f = |identity| Finished { path: path.clone(), bytes: 3, finished_ms: Some(i64::MAX), identity };
+        // No quarantine on a test file: the good file stops at the last check.
+        assert_eq!(check_finished(&f(identity(&path))).unwrap_err(), "the file lost its macOS safety flag");
+        assert!(check_finished(&f(Some((0, 0)))).unwrap_err().contains("replaced"));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(t.0.join("other"), &path).unwrap();
+        assert!(check_finished(&f(None)).unwrap_err().contains("gone"));
+        std::fs::remove_file(&path).unwrap();
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(check_finished(&f(None)).is_err(), "a FIFO is refused, and the read open does not block");
+    }
+
+    #[test]
+    fn a_file_is_unchanged_only_with_the_same_size_and_no_later_write() {
+        assert!(file_unchanged(29, 29, Some(1_000), Some(1_000)));
+        assert!(file_unchanged(29, 29, Some(999), Some(1_000)));
+        assert!(!file_unchanged(29, 29, Some(1_001), Some(1_000)), "written after the finish");
+        assert!(!file_unchanged(33, 29, Some(999), Some(1_000)), "grown");
+        assert!(!file_unchanged(29, 29, None, Some(1_000)), "unknown write time");
+        assert!(!file_unchanged(29, 29, Some(999), None), "never finished");
+    }
+
+    #[test]
+    fn finish_by_id_ends_only_that_download() {
+        let mut l = Ledger::default();
+        l.begin(run("u", 1));
+        l.begin(run("v", 2));
+        l.refused("u");
+        assert_eq!(l.finish_id(1).map(|r| r.id), Some(1));
+        assert_eq!(l.finish_id(1), None, "a second end does nothing");
+        assert_eq!(l.ghosts.get("u"), Some(&1), "the ghost waits for its own report");
+        assert_eq!(l.finish("v", true).map(|r| r.id), Some(2));
+        // An untracked failure report of a running address uses a ghost and never ends the download.
+        l.begin(run("w", 3));
+        assert!(!l.use_ghost("w"));
+        assert!(l.use_ghost("u") && !l.use_ghost("u"));
+        assert_eq!(l.running.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3]);
     }
 
     #[test]

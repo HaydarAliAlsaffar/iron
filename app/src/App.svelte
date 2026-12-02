@@ -78,6 +78,15 @@
   let shieldBtn: HTMLElement | undefined = $state();
   let keyBtn: HTMLElement | undefined = $state();
   let dlBtn: HTMLElement | undefined = $state();
+  // Running downloads' bytes (Rust sends them with downloads-changed, about 4 times a second at most).
+  type DlProgress = { id: number; done: number; total: number };
+  let dlProg: DlProgress[] = $state([]);
+  // The ring's filled part, 0 to 1, or null when a size is not known yet (a spinning part ring then).
+  const dlFrac = $derived.by(() => {
+    if (!dlProg.length || dlProg.some((p) => p.total <= 0)) return null;
+    const total = dlProg.reduce((n, p) => n + p.total, 0);
+    return Math.min(1, dlProg.reduce((n, p) => n + p.done, 0) / total);
+  });
   // Set when the database could not be opened: history and bookmarks are not saved.
   let storageError = $state('');
   let suggestSeq = 0;
@@ -550,6 +559,7 @@
     });
     const offOffer = listen<number>('session-offer', (e) => (offer = e.payload));
     const offDownloads = listen('show-downloads', () => (userPop = 'downloads'));
+    const offDlProg = listen<{ progress?: DlProgress[] } | null>('downloads-changed', (e) => (dlProg = e.payload?.progress ?? []));
     // Menu shortcuts (Rust sends them): the chrome owns the star, the sidebar and the find bar.
     const offFind = listen('show-find', showFind);
     const offSearch = listen('show-tab-search', showSearch);
@@ -607,6 +617,7 @@
       offFocus.then((f) => f());
       offOffer.then((f) => f());
       offDownloads.then((f) => f());
+      offDlProg.then((f) => f());
       offLog.then((f) => f());
       offOverlay.then((f) => f());
       offConfirm.then((f) => f());
@@ -814,7 +825,11 @@
     <div class="cap">
       <button class="ib" title="Sidebar" aria-label="Sidebar" aria-pressed={sidebar} onclick={() => (sidebar = !sidebar)}>{@render icon('M4 3h8a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM6 3v10')}</button>
       <button class="ib" title="Ask Claude" aria-label="Ask Claude" aria-pressed={sidebar && pane === 'claude'} onclick={() => openPane('claude')}>{@render icon('M8 2l1.4 4.6L14 8l-4.6 1.4L8 14l-1.4-4.6L2 8l4.6-1.4z')}</button>
-      <button class="ib" title="Downloads" aria-label="Downloads" aria-haspopup="dialog" aria-expanded={popKind === 'downloads'} bind:this={dlBtn} onclick={() => (userPop = userPop === 'downloads' ? null : 'downloads')}>{@render icon('M8 2v8M5 7l3 3 3-3M3 13h10')}</button>
+      <button class="ib dl" title="Downloads" aria-label={dlProg.length ? `Downloads, ${dlProg.length} running` : 'Downloads'} aria-haspopup="dialog" aria-expanded={popKind === 'downloads'} bind:this={dlBtn} onclick={() => (userPop = userPop === 'downloads' ? null : 'downloads')}
+        >{@render icon('M8 2v8M5 7l3 3 3-3M3 13h10')}{#if dlProg.length}<svg class="ring" class:spin={dlFrac === null} width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"
+            ><circle cx="13" cy="13" r="11" pathLength="100" stroke-dasharray={`${dlFrac === null ? 25 : Math.max(2, dlFrac * 100)} 100`} /></svg
+          >{/if}</button
+      >
     </div>
   </div>
 </header>
@@ -905,6 +920,11 @@
   .ib:active:not(:disabled) { background: var(--hairline); }
   .ib[aria-pressed='true'] { background: var(--hover); }
   .plus { width: 28px; height: 28px; border-radius: 14px; }
+  .dl { position: relative; }
+  .ring { position: absolute; inset: 0; margin: auto; transform: rotate(-90deg); pointer-events: none; }
+  .ring circle { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; transition: stroke-dasharray 0.25s linear; }
+  .ring.spin { animation: dlspin 1s linear infinite; }
+  @keyframes dlspin { to { transform: rotate(270deg); } }
 
   /* Fills the room between the side groups, like Brave; capped so it stays a pill, not a bar. */
   .field { position: relative; display: flex; align-items: center; width: 100%; max-width: 720px; height: 32px; border-radius: 16px; border: 1px solid var(--capsule-line); background: var(--field); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 0 transparent; transition: background-color 0.15s ease-out, box-shadow 0.15s ease-out; }
