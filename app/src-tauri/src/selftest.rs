@@ -3686,6 +3686,33 @@ impl Run {
         Ok(ev.lock().unwrap().clone())
     }
 
+    // The menu's own action (no menu is shown) goes to the chrome, which asks through claude_ask; the fake records stdin.
+    fn claude_translate(&self, id: u32) -> Result<String, String> {
+        let fake = self.fake();
+        tabs::switch(&self.app, id)?;
+        wait(|| tabs::active_id(&self.app) == Some(id));
+        sleep(Duration::from_millis(500));
+        if !wait(|| !crate::claude::test::busy()) {
+            return Err("a job was still running".into());
+        }
+        std::fs::write(fake.with_extension("mode"), "stream").map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(fake.with_extension("rec"));
+        let texts = text_requests();
+        crate::menu::run(&self.app, crate::menu::TRANSLATE_PAGE)?;
+        let rec = self.claude_rec()?;
+        let done = wait(|| !crate::claude::test::busy());
+        let question = crate::claude::translate_question(&crate::menu::preferred_language());
+        let stdin = rec["stdin"].as_str().unwrap_or("");
+        let tail = format!("<question>\n{question}\n</question>\n");
+        let page = stdin.split("</page>").next().unwrap_or("");
+        let r = if done && stdin.contains("<page>\n") && stdin.ends_with(&tail) && page.contains("Iron claude fixture") && !question.contains("fixture") && text_requests() == texts + 1 && stdin.matches("<question>").count() == 1 {
+            self.claude_gone(&rec).map(|()| format!("one job for the active tab: \"{question}\" after the page part, one text request, nothing left"))
+        } else {
+            Err(format!("done {done}, stdin {stdin:?}, text requests {texts} -> {}", text_requests()))
+        };
+        r
+    }
+
     fn claude_rec(&self) -> Result<Value, String> {
         let p = self.fake().with_extension("rec");
         wait(|| p.exists());
@@ -4302,6 +4329,9 @@ impl Run {
         let (follow, fresh) = self.claude_memory();
         self.report("claude: a follow-up from the sidebar sends the chat's earlier turns first, tagged and escaped (IRON_CLAUDE_CONTROL=nomemory fails it)", follow);
         self.report("claude: after New chat the next message sends no earlier turns (IRON_CLAUDE_CONTROL=keepchat fails it)", fresh);
+
+        let r = self.claude_translate(id);
+        self.report("claude: View > Translate Page starts a job for the active tab with the fixed question, the page text only in the page part", r);
 
         // 9. Closing the tab kills it.
         let ev = self.claude_start(id, q, "hang")?;

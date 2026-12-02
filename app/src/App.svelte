@@ -14,7 +14,7 @@
   import FindBar from './FindBar.svelte';
   import BookmarksView from './BookmarksView.svelte';
   import ClaudePanel from './ClaudePanel.svelte';
-  import { task, chats, chat, dropChat, stop as stopClaude, sync as syncClaude, leave as leaveClaude } from './claudeTask.svelte';
+  import { task, chats, chat, dropChat, ask as askClaude, stop as stopClaude, sync as syncClaude, leave as leaveClaude } from './claudeTask.svelte';
   import AgentBar, { type Confirm } from './AgentBar.svelte';
   import type { Pair } from './PairBar.svelte';
   import { watchDismiss, type Dismiss } from './dismiss';
@@ -622,6 +622,14 @@
     const offStar = listen('toggle-bookmark', toggleBookmark);
     const offHistory = listen('show-history', () => openPane('history'));
     const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
+    // View > Translate Page: Rust sends the fixed question. It goes through the same ask as the Ask button, so the page text stays in Rust's page part.
+    const offTranslate = listen<string>('translate-page', (e) => {
+      if (!current || snap.active === null || owner === null || task.busy) return;
+      chat(owner);
+      sidebar = true;
+      pane = 'claude';
+      askClaude({ tab: snap.active, owner, url: current.url, doc: current.doc, title: current.title || shown, question: e.payload, act: false });
+    });
     const offClear = listen('show-clear', () => {
       sidebar = true;
       pane = 'clear';
@@ -695,6 +703,7 @@
       offStar.then((f) => f());
       offHistory.then((f) => f());
       offSidebar.then((f) => f());
+      offTranslate.then((f) => f());
       offSync.then((f) => f());
       offClear.then((f) => f());
       offSettings.then((f) => f());

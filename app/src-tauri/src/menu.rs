@@ -91,6 +91,9 @@ pub const SHARE_PAGE: &str = "share_page";
 const SHOT_PAGE: &str = "page_screenshot";
 /// File > Create QR Code (a web page only; the chrome shows the popover).
 const QR_PAGE: &str = "qr_page";
+/// View > Translate Page: asks the chrome to open the Claude sidebar and send the fixed translate question for this tab.
+#[cfg(target_os = "macos")]
+pub const TRANSLATE_PAGE: &str = "translate_page";
 /// History > Site Permissions (permissions.rs): one item per site with a stored camera or microphone choice. Filled by `sync_site_perms`.
 #[cfg(target_os = "macos")]
 const SITEPERM_MENU: &str = "siteperm_menu";
@@ -182,6 +185,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         view.append(&sep()?)?;
         // toggleFullScreen: with Ctrl+Cmd+F (muda's own key for it). Zoom and full screen stay two things.
         view.append(&PredefinedMenuItem::fullscreen(app, Some("Enter Full Screen"))?)?;
+        // Disabled until a web page is shown (`sync_clear_site` turns it on and off).
+        view.append(&MenuItem::with_id(app, TRANSLATE_PAGE, "Translate Page\u{2026}", false, None::<&str>)?)?;
         view.append(&sep()?)?;
         view.append(&CheckMenuItem::with_id(app, DARK_PAGES, "Dark Pages", true, crate::dark::is_on(), None::<&str>)?)?;
         view.append(&CheckMenuItem::with_id(app, SLEEP_TABS, "Sleep Background Tabs", true, crate::sleep::is_on(), None::<&str>)?)?;
@@ -391,7 +396,7 @@ pub fn sync_clear_site(app: &AppHandle, snap: &crate::tabs::Snapshot) {
     if let Some(i) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(CLEAR_SITE)?.as_menuitem().cloned())) {
         let _ = i.set_enabled(on);
     }
-    for id in [SHARE_PAGE, QR_PAGE] {
+    for id in [SHARE_PAGE, QR_PAGE, TRANSLATE_PAGE] {
         if let Some(i) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(id)?.as_menuitem().cloned())) {
             let _ = i.set_enabled(on);
         }
@@ -1128,6 +1133,9 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "focus_address" => focus_address(app),
         "downloads" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
         QR_PAGE => app.emit_to(CHROME, "show-qr", ()).map_err(|e| e.to_string()),
+        // The chrome opens the sidebar and asks through the usual claude_ask, so the page text goes in `<page>`.
+        #[cfg(target_os = "macos")]
+        TRANSLATE_PAGE => app.emit_to(CHROME, "translate-page", crate::claude::translate_question(&preferred_language())).map_err(|e| e.to_string()),
         // These four are only asks to the chrome, which owns the sidebar, the bookmark star and the find bar.
         "bookmark" => app.emit_to(CHROME, "toggle-bookmark", ()).map_err(|e| e.to_string()),
         "history" => app.emit_to(CHROME, "show-history", ()).map_err(|e| e.to_string()),
@@ -1210,6 +1218,25 @@ fn focus_address(app: &AppHandle) -> Result<(), String> {
         c.set_focus().map_err(|e| e.to_string())?;
     }
     app.emit_to(CHROME, "focus-address", ()).map_err(|e| e.to_string())
+}
+
+/// The Mac's first preferred language as an English name ("French (France)"). NSLocale is called by
+/// name (no extra crate feature). Empty when it cannot be read.
+#[cfg(target_os = "macos")]
+pub fn preferred_language() -> String {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::{NSArray, NSString};
+    let Some(cls) = AnyClass::get(c"NSLocale") else { return String::new() };
+    // SAFETY: +preferredLanguages returns an NSArray of NSString; +localeWithLocaleIdentifier: takes an
+    // NSString and returns an NSLocale; -localizedStringForLocaleIdentifier: takes one and returns one or nil.
+    unsafe {
+        let all: Option<Retained<NSArray<NSString>>> = objc2::msg_send![cls, preferredLanguages];
+        let Some(first) = all.and_then(|a| a.firstObject()) else { return String::new() };
+        let en: Option<Retained<AnyObject>> = objc2::msg_send![cls, localeWithLocaleIdentifier: &*NSString::from_str("en")];
+        let name: Option<Retained<NSString>> = en.and_then(|l| objc2::msg_send![&*l, localizedStringForLocaleIdentifier: &*first]);
+        name.map(|n| n.to_string()).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
