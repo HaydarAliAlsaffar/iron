@@ -143,6 +143,13 @@ pub fn store_id() -> Option<Option<[u8; 16]>> {
     running().map(|r| r.uuid)
 }
 
+/// A selftest or diagnostic run's (`--selftest`, `--probe`, `--shots`, `--crash-probe`) own persistent WebKit store, used in place of the default store (Ali's real one).
+/// The same id every run and in every child, so a group that restarts keeps its data.
+#[cfg(feature = "selftest")]
+pub fn selftest_store() -> Option<[u8; 16]> {
+    std::env::args().any(|a| matches!(a.as_str(), "--selftest" | "--probe" | "--shots" | "--crash-probe")).then_some(*b"IronSelftestStor")
+}
+
 /// What the pick found. `list` is None when profiles.json is missing or unreadable (then nothing is
 /// ever written back: a file Iron cannot read is not replaced).
 pub struct Picked {
@@ -889,7 +896,7 @@ pub fn default_store_uses(src: &Path) -> Vec<String> {
             let in_stores = p.ends_with("mac/stores.rs");
             let mut inside = false;
             for (n, line) in text.lines().enumerate() {
-                if in_stores && line.starts_with("pub fn profile_store") {
+                if in_stores && (line.starts_with("pub fn profile_store") || line.starts_with("pub fn real_default_store")) {
                     inside = true;
                 } else if inside && line.starts_with('}') {
                     inside = false;

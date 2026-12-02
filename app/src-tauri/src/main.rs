@@ -1054,6 +1054,9 @@ fn main() {
                 std::thread::spawn(move || selftest::probe(handle));
                 return Ok(());
             }
+            // One time: old selftest cookies (names iron_selftest_*) go from the default store.
+            #[cfg(target_os = "macos")]
+            mac::stores::clean_selftest_cookies(&handle, root.join("selftest-cookies-cleaned"));
             // Off the main thread: tab operations wait for it (see tabs.rs).
             std::thread::spawn(move || {
                 session::start(&handle, None);

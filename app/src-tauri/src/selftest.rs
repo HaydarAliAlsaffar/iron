@@ -12541,6 +12541,15 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only the selftest store line (IRON_ONLY_STORE=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_STORE").is_some() {
+            run.selftest_store_line();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the Phase 7 item 5 tests, profiles (IRON_ONLY_PROFILES=1).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_PROFILES").is_some() {
@@ -12963,6 +12972,8 @@ pub fn spawn(app: AppHandle) {
         run.user_scripts();
         #[cfg(target_os = "macos")]
         run.sleeping();
+        #[cfg(target_os = "macos")]
+        run.selftest_store_line();
         #[cfg(target_os = "macos")]
         run.profiles();
         #[cfg(target_os = "macos")]
@@ -14911,6 +14922,29 @@ fn canary_on_disk(app: &AppHandle, needle: &str) -> (usize, usize, usize) {
 #[cfg(target_os = "macos")]
 impl Run {
     /// One cookie of the selftest's own in Ali's default store (host-only on `domain`, path /).
+    /// A selftest cookie lands in the selftest's own store and never in the default store (Ali's real one).
+    #[cfg(target_os = "macos")]
+    fn selftest_store_line(&mut self) {
+        const NAME: &str = "iron_selftest_isolated";
+        let r = (|| {
+            let store = crate::mac::stores::profile_store_name(&self.app).unwrap_or_default();
+            if store.is_empty() || store == "default" {
+                return Err(format!("the selftest's store is {store:?}, the default store"));
+            }
+            self.test_cookie("127.0.0.1", NAME)?;
+            let mine = self.store_names(None)?.iter().any(|n| n == NAME);
+            let (tx, rx) = channel();
+            self.on_main(move || crate::mac::stores::default_cookie_names(tx))?;
+            let real = rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "the default store did not answer".to_string())?;
+            if !mine || real.iter().any(|n| n == NAME) {
+                return Err(format!("in the selftest store {mine}, in the default store {}", real.iter().any(|n| n == NAME)));
+            }
+            Ok(format!("the cookie is in the selftest store {store}, not in the default store"))
+        })();
+        crate::mac::cookies::delete_for_test(&self.app, &[("127.0.0.1", NAME)]);
+        self.report("store: a selftest cookie lands in the selftest's own store, never in the default store", r);
+    }
+
     fn test_cookie(&self, domain: &str, name: &str) -> Result<(), String> {
         let c = crate::brave::Cookie { domain: domain.into(), name: name.into(), value: "1".into(), path: "/".into(), expires: None, secure: false, http_only: false, same_site: 0 };
         match crate::mac::cookies::set_all(&self.app, vec![c])? {
@@ -26555,7 +26589,11 @@ impl Run {
             .run_on_main_thread(move || {
                 let Some(mtm) = MainThreadMarker::new() else { return };
                 // SAFETY: main thread; a plain view of our own, leaked so the load can finish.
-                let view = unsafe { WKWebView::initWithFrame_configuration(mtm.alloc(), NSRect::ZERO, &WKWebViewConfiguration::new(mtm)) };
+                let config = unsafe { WKWebViewConfiguration::new(mtm) };
+                if let Some(store) = crate::mac::stores::profile_store(mtm) {
+                    unsafe { config.setWebsiteDataStore(&store) }; // the selftest's own store, never the default
+                }
+                let view = unsafe { WKWebView::initWithFrame_configuration(mtm.alloc(), NSRect::ZERO, &config) };
                 // WebKit shows a web archive from its bytes (a file URL on a .webarchive stays blank).
                 let data = objc2_foundation::NSData::with_bytes(&std::fs::read(&f).unwrap_or_default());
                 let base = NSURL::URLWithString(&NSString::from_str("about:blank"));

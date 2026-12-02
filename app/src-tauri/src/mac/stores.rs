@@ -250,6 +250,19 @@ pub fn cookie_names(owner: Option<u64>, done: std::sync::mpsc::Sender<Vec<String
     names_of(owner.map_or(Pick::Default, Pick::Owner), done);
 }
 
+/// Cookie names in the real default store, on the main thread. (selftest)
+#[cfg(feature = "selftest")]
+pub fn default_cookie_names(done: std::sync::mpsc::Sender<Vec<String>>) {
+    use objc2_foundation::{NSArray, NSHTTPCookie};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let block = RcBlock::new(move |all: std::ptr::NonNull<NSArray<NSHTTPCookie>>| {
+        // SAFETY: WebKit hands a valid array for the call.
+        let _ = done.send(unsafe { all.as_ref() }.to_vec().iter().map(|c| c.name().to_string()).collect());
+    });
+    // SAFETY: main thread.
+    unsafe { real_default_store(mtm).httpCookieStore().getAllCookies(&block) };
+}
+
 /// Cookie names in store `gen` (none if it is not held). (selftest)
 #[cfg(feature = "selftest")]
 pub fn cookie_names_in(gen: u64, done: std::sync::mpsc::Sender<Vec<String>>) {
@@ -306,9 +319,11 @@ pub fn profile_store(mtm: MainThreadMarker) -> Option<Retained<WKWebsiteDataStor
     let id = crate::profiles::store_id()?;
     #[cfg(feature = "selftest")]
     let id = if crate::profiles::test::control("store") { None } else { id }; // negative control
+    // A selftest run never uses the default store (Ali's real one): its own persistent store instead.
+    #[cfg(feature = "selftest")]
+    let id = id.or_else(crate::profiles::selftest_store);
     let Some(id) = id else {
-        // SAFETY: main thread (mtm); the default store lives for the whole app.
-        return Some(unsafe { WKWebsiteDataStore::defaultDataStore(mtm) });
+        return Some(real_default_store(mtm));
     };
     let store = PROFILE_STORES.with(|m| {
         m.borrow_mut()
@@ -318,6 +333,71 @@ pub fn profile_store(mtm: MainThreadMarker) -> Option<Retained<WKWebsiteDataStor
             .clone()
     });
     Some(store)
+}
+
+/// WebKit's default store: Ali's real cookies. Only the first profile's views, and the one-time cleanup
+/// and the selftest's check that reads it, use it.
+pub fn real_default_store(mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore> {
+    // SAFETY: main thread (mtm); the default store lives for the whole app.
+    unsafe { WKWebsiteDataStore::defaultDataStore(mtm) }
+}
+
+/// A leftover of an old selftest run: the exact name prefix on a fixture host (what the selftest
+/// fixtures serve from), nothing else. A real site's cookie with such a name stays.
+pub fn is_selftest_cookie(name: &str, domain: &str) -> bool {
+    let host = domain.trim_start_matches('.').trim_start_matches('[').trim_end_matches(']');
+    name.starts_with("iron_selftest_") && (matches!(host, "localhost" | "127.0.0.1" | "::1") || host.ends_with(".localhost"))
+}
+
+/// One time: delete the `iron_selftest_` cookies on fixture hosts that old selftest runs left in the
+/// default store. `marker` is written only after every delete reported done and a second read finds
+/// none left; on any failure there is no marker and the next start tries again. Any thread; the work
+/// runs on the main thread.
+pub fn clean_selftest_cookies(app: &tauri::AppHandle, marker: std::path::PathBuf) {
+    use objc2_foundation::{NSArray, NSHTTPCookie};
+    if marker.exists() {
+        return;
+    }
+    let _ = app.run_on_main_thread(move || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let left_of = |all: &NSArray<NSHTTPCookie>| -> Vec<Retained<NSHTTPCookie>> { all.to_vec().into_iter().filter(|c| is_selftest_cookie(&c.name().to_string(), &c.domain().to_string())).collect() };
+        // The second read, after every delete reported: nothing left means the marker.
+        let verify: Rc<dyn Fn()> = Rc::new(move || {
+            let marker = marker.clone();
+            let block = RcBlock::new(move |all: std::ptr::NonNull<NSArray<NSHTTPCookie>>| {
+                // SAFETY: WebKit hands a valid array for the call.
+                if left_of(unsafe { all.as_ref() }).is_empty() {
+                    let _ = std::fs::write(&marker, "done
+");
+                }
+            });
+            // SAFETY: main thread.
+            unsafe { real_default_store(mtm).httpCookieStore().getAllCookies(&block) };
+        });
+        let done = RcBlock::new(move |all: std::ptr::NonNull<NSArray<NSHTTPCookie>>| {
+            // SAFETY: WebKit hands a valid array for the call; main thread.
+            let found = left_of(unsafe { all.as_ref() });
+            if found.is_empty() {
+                verify();
+                return;
+            }
+            let store = unsafe { real_default_store(mtm).httpCookieStore() };
+            let left = Rc::new(Cell::new(found.len()));
+            for c in &found {
+                let (left, verify) = (left.clone(), verify.clone());
+                let gone = RcBlock::new(move || {
+                    left.set(left.get() - 1);
+                    if left.get() == 0 {
+                        verify();
+                    }
+                });
+                // SAFETY: main thread.
+                unsafe { store.deleteCookie_completionHandler(c, Some(&gone)) };
+            }
+        });
+        // SAFETY: main thread.
+        unsafe { real_default_store(mtm).httpCookieStore().getAllCookies(&done) };
+    });
 }
 
 /// The persistent profile stores WebKit has on disk. Main thread; `done` hears once.
@@ -403,4 +483,17 @@ pub fn profile_store_name(app: &tauri::AppHandle) -> Option<String> {
     })
     .ok()?;
     rx.recv_timeout(std::time::Duration::from_secs(10)).ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn selftest_cookie_is_an_exact_prefix_on_a_fixture_host() {
+        for (n, d) in [("iron_selftest_devtok", "127.0.0.1"), ("iron_selftest_", "localhost"), ("iron_selftest_pk", ".localhost"), ("iron_selftest_x", "a.localhost"), ("iron_selftest_x", "::1"), ("iron_selftest_x", "[::1]")] {
+            assert!(super::is_selftest_cookie(n, d), "{n} {d}");
+        }
+        for (n, d) in [("", "127.0.0.1"), ("iron_selftest", "127.0.0.1"), ("Iron_selftest_a", "localhost"), ("xiron_selftest_a", "localhost"), ("iron-selftest_a", "localhost"), ("session", "localhost"), ("iron_selftest_a", "example.com"), ("iron_selftest_a", "evil-localhost"), ("iron_selftest_a", "localhost.evil.com"), ("iron_selftest_a", "127.0.0.1.evil.com"), ("iron_selftest_a", "")] {
+            assert!(!super::is_selftest_cookie(n, d), "{n} {d}");
+        }
+    }
 }
