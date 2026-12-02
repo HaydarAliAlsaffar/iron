@@ -79,6 +79,7 @@ const COMMANDS: &[&str] = &[
     "pw_status",
     "find",
     "find_close",
+    "clear_browsing_data",
     "overlay_show",
     "overlay_hide",
     "overlay_state",

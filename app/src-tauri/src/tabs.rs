@@ -3962,24 +3962,60 @@ fn page_view(app: &AppHandle) -> Result<Webview, String> {
     webview(app, id)
 }
 
-/// Find `text` in the active page (WKWebView's own search: no page script). Ok(true) if found.
+/// The answer to a find: a match was found, which one the page is on (1 based, 0 if unknown) and how
+/// many there are (0 if not counted). The count is a small script in Iron's private world (mac.rs).
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct FindOut {
+    pub found: bool,
+    pub index: u32,
+    pub total: u32,
+}
+
+/// Find `text` in the active page (WKWebView's own search). Ok(true) if found.
 /// Empty text clears the highlight. `backwards` searches up from the current match.
-#[cfg(target_os = "macos")]
 pub fn find(app: &AppHandle, text: &str, backwards: bool) -> Result<bool, String> {
+    find_counted(app, text, backwards, false).map(|o| o.found)
+}
+
+/// `find`, and with `count` the match number and the total ("3 of 12" in the find bar).
+#[cfg(target_os = "macos")]
+pub fn find_counted(app: &AppHandle, text: &str, backwards: bool, count: bool) -> Result<FindOut, String> {
     let text = cap(text, MAX_FIND);
     if !text.is_empty() {
         *LAST_FIND.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
     }
     let w = page_view(app)?;
     let (tx, rx) = std::sync::mpsc::channel();
-    w.with_webview(move |pw| crate::mac::find(pw.inner(), &text, backwards, move |found| {
-        let _ = tx.send(found);
+    w.with_webview(move |pw| crate::mac::find(pw.inner(), &text, backwards, count, move |found, index, total| {
+        let _ = tx.send(FindOut { found, index, total });
     })).map_err(|e| e.to_string())?;
     rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "find timed out".to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn find(_: &AppHandle, _: &str, _: bool) -> Result<bool, String> {
+pub fn find_counted(_: &AppHandle, _: &str, _: bool, _: bool) -> Result<FindOut, String> {
+    Err("Not available on Windows yet.".into())
+}
+
+/// The shown page's selected text as one line, at most MAX_FIND characters (Cmd+E). It becomes the
+/// text of the next find. Empty if nothing is selected.
+#[cfg(target_os = "macos")]
+pub fn selection_text(app: &AppHandle) -> Result<String, String> {
+    let w = page_view(app)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.with_webview(move |pw| crate::mac::selection(pw.inner(), move |s| {
+        let _ = tx.send(s);
+    })).map_err(|e| e.to_string())?;
+    let raw = rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "selection timed out".to_string())?;
+    let t = cap(&raw.split_whitespace().collect::<Vec<_>>().join(" "), MAX_FIND);
+    if !t.is_empty() {
+        *LAST_FIND.lock().unwrap_or_else(|e| e.into_inner()) = t.clone();
+    }
+    Ok(t)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn selection_text(_: &AppHandle) -> Result<String, String> {
     Err("Not available on Windows yet.".into())
 }
 

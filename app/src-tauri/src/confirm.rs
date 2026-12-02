@@ -286,6 +286,9 @@ pub struct View {
     pub label: String,
     /// The folder an `upload` bar's "Always allow from" button turns on (empty on other bars).
     pub folder: String,
+    /// No sidebar task asked (an outside client or a share): the "this time" grant lasts until Stop,
+    /// and the button says so.
+    pub until_stop: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -384,7 +387,12 @@ impl Book {
         let view = View {
             id,
             kind,
-            origin: if kind == Kind::Borrow { req.url.host_str().unwrap_or_default().to_string() } else { grants::display_origin(&req.url).unwrap_or_default() },
+            origin: match kind {
+                Kind::Borrow => req.url.host_str().unwrap_or_default().to_string(),
+                // The new-site bar names what the grant covers: the whole site when it is keyed by one.
+                Kind::Site => grants::granted_shown(&req.url),
+                _ => grants::display_origin(&req.url).unwrap_or_default(),
+            },
             path: short_path(&req.url),
             action: req.bind.action.words(),
             reason: clean(&req.reason, MAX_TEXT),
@@ -396,6 +404,8 @@ impl Book {
                 _ => clean(&req.label, MAX_TEXT),
             },
             folder,
+            // An outside client or a share (no sidebar task): "Allow this time" lasts until Stop.
+            until_stop: crate::agent::job_of(seen) == 0,
         };
         self.list.push(Entry { bind: req.bind.clone(), view, seen, deadline, shown: None, outcome: None });
         Ok(id)
@@ -593,7 +603,14 @@ impl Pass {
         // The hidden page's store and the promote in one step under the retire gate: a retire waits
         // for a promote under way, and none starts after it. Torn down means no promote. A failed
         // save or promote leaves only this one action allowed (db.rs logs why).
-        crate::hidden::admit(self.bind.gen, || pending && db.run(|c| grants::promote(c, &self.bind.origin, stamp)).unwrap_or(false)).ok_or(CLOSED)
+        let done = crate::hidden::admit(self.bind.gen, || pending && db.run(|c| grants::promote(c, &self.bind.origin, stamp)).unwrap_or(false)).ok_or(CLOSED);
+        // Agent > Always Allowed Sites shows the new site (a thread of its own: menu calls go through the main thread).
+        #[cfg(target_os = "macos")]
+        if done == Ok(true) {
+            let app = app.clone();
+            std::thread::spawn(move || crate::menu::sync_always(&app));
+        }
+        done
     }
 }
 
@@ -874,6 +891,13 @@ pub fn asking() -> bool {
 }
 
 // ---- selftest views ----
+
+/// How many questions were ever raised (each one has its own id). Emits are not questions: a bar
+/// that closes emits too.
+#[cfg(feature = "selftest")]
+pub fn raised() -> u64 {
+    book().next
+}
 
 #[cfg(feature = "selftest")]
 pub fn head_id() -> Option<u64> {

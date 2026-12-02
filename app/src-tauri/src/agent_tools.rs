@@ -972,7 +972,7 @@ fn open_url(app: &AppHandle, seen: u64, a: OpenUrl) -> Result<Reply, &'static st
         None if tabs::group(app).len() >= MAX_AGENT_TABS => return Err(GROUP_FULL),
         None => None,
     };
-    let verdict = grants::verdict(app, &a.url, false);
+    let verdict = grants::verdict(app, &a.url, false, seen);
     // Every `verdict` caller checks the Stop count after it.
     if agent::stopped(seen) {
         return Err(confirm::STOPPED);
@@ -1036,7 +1036,7 @@ fn open_url(app: &AppHandle, seen: u64, a: OpenUrl) -> Result<Reply, &'static st
     };
     // The switch went off (or Stop came) since its grant: that grant is gone, so nothing goes. A turn
     // off after this look meets a navigation already on its way (accepted limit, DECISIONS 26/11/26).
-    if by_switch && !grants::in_session(&origin) {
+    if by_switch && !grants::in_session_for(&origin, agent::job_of(seen)) {
         note("open_url not allowed", &shown, "Let Claude Visit Any Site was turned off.");
         return Err(NOT_ALLOWED);
     }
@@ -1663,7 +1663,7 @@ fn ready(app: &AppHandle, tab: u32, seen: u64) -> Result<Ready, &'static str> {
     }
     let url = Url::parse(&t.url).ok().filter(|u| nav::is_web_url(u)).filter(|_| !t.failed).ok_or(NO_LOAD)?;
     let bound = bound_of(&t).ok_or(NO_LOAD)?;
-    let verdict = grants::verdict(app, &url, false);
+    let verdict = grants::verdict(app, &url, false, seen);
     // Every `verdict` caller checks the Stop count after it.
     if agent::stopped(seen) {
         return Err(confirm::STOPPED);
@@ -2723,10 +2723,24 @@ fn with_gap(view: &objc2_web_kit::WKWebView, text: &str) -> String {
 /// What a confirm is bound to besides the box: every fact about the target the risk rules read
 /// (the page-wide facts are checked again with `assess` right before the events go), and a drag's
 /// drop target.
+/// The page's words for the bar: the control's name, and its visible text too when that says
+/// something else (an aria-label "Details" on a button that shows "Pay $40").
+fn bar_label(f: &crate::risk::Facts) -> String {
+    let (name, text) = (f.name.trim(), f.text.trim());
+    if text.is_empty() || text == name {
+        name.to_string()
+    } else if name.is_empty() {
+        text.to_string()
+    } else {
+        format!("{name} (shows: {text})")
+    }
+}
+
 fn fingerprint(p: &Probe) -> String {
     let f = &p.facts;
     let me = (&f.me.t, &f.me.a, &f.me.nm, &f.me.d, &f.me.im, &f.me.l);
-    let what = (&f.tag, me, &f.role, &f.name, &f.icons, &f.value, &f.tokens);
+    // The visible text too: a page must not turn "Pay $5" into "Pay $500" after Ali said yes.
+    let what = (&f.tag, me, &f.role, &f.name, &f.text, &f.icons, &f.value, &f.tokens);
     let goes = (&f.href, f.editable, f.field, f.submit, f.in_form, &f.action, &f.method, &f.override_method, &f.submitter);
     let drop = p.drop.as_ref().map(|d| (&d.tag, &d.role, &d.name, &d.icons, &d.value, &d.tokens, &d.href, &d.action));
     format!("{what:?}{goes:?}{drop:?}")
@@ -3109,7 +3123,7 @@ fn look(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Result<Looked, Reply>
     note(&format!("{what} checked"), &r.t.url, &if ask { format!("asks: {}", all.join("; ")) } else { "no question".into() });
     if ask {
         let reason = if site_asks && why.is_empty() { SITE_ASKS.to_string() } else { risk::summary(&why) };
-        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page.clone(), reason, label: p.facts.name.clone(), risky: true, folder: String::new() };
+        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page.clone(), reason, label: bar_label(&p.facts), risky: true, folder: String::new() };
         let pass = confirm::ask(app, req, seen).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
         same_page(app, &r, seen)?;
         pass.spend(app, &bind).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
@@ -3257,7 +3271,7 @@ fn go_history(app: &AppHandle, seen: u64, tab: u32, back: bool) -> Result<Reply,
     let origin = grants::origin_key(&dest).ok_or(HISTORY_UNKNOWN)?;
     let shown = safe_url(&item);
     let skip = act_control("nodest");
-    let verdict = if skip { Verdict::Act } else { grants::verdict(app, &dest, false) };
+    let verdict = if skip { Verdict::Act } else { grants::verdict(app, &dest, false, seen) };
     // Every `verdict` caller checks the Stop count after it.
     if agent::stopped(seen) {
         return Err(confirm::STOPPED);
@@ -3290,7 +3304,7 @@ fn go_history(app: &AppHandle, seen: u64, tab: u32, back: bool) -> Result<Reply,
         pass = Some(item.clone());
     }
     // The switch went off (or Stop came) since its grant: that grant is gone, so nothing goes.
-    if by_switch && !grants::in_session(&origin) {
+    if by_switch && !grants::in_session_for(&origin, agent::job_of(seen)) {
         note(&format!("{what} not allowed"), &shown, "Let Claude Visit Any Site was turned off.");
         return Err(NOT_ALLOWED);
     }
@@ -4035,7 +4049,7 @@ pub fn shared(app: &AppHandle, tab: u32, url: &str, nav: u32, freeze: u64, seen:
 fn share_decide(app: &AppHandle, tab: u32, url: &str, nav: u32, freeze: u64, seen: u64) {
     let Some(url) = Url::parse(url).ok() else { return };
     let Some(origin) = grants::origin_key(&url) else { return };
-    let v = grants::verdict(app, &url, false);
+    let v = grants::verdict(app, &url, false, seen);
     if agent::stopped(seen) {
         return;
     }
@@ -4087,7 +4101,7 @@ fn decide(app: &AppHandle, tab: u32, url: &str, nav: u32, freeze: u64, was_froze
         tabs::close_denied(app, tab);
         return;
     }
-    let verdict = step_verdict(grants::verdict(app, &url, false), was_frozen);
+    let verdict = step_verdict(grants::verdict(app, &url, false, seen), was_frozen);
     if agent::stopped(seen) {
         return;
     }
@@ -5342,6 +5356,14 @@ mod tests {
         let a = p(plain.clone());
         assert_ne!(fingerprint(&a), fingerprint(&p(Facts { method: "post".into(), ..plain.clone() })));
         assert_ne!(fingerprint(&a), fingerprint(&p(Facts { me: crate::risk::Field { a: "email".into(), ..Default::default() }, ..plain.clone() })));
+        // 02/12/26 review: the visible text is in it, so "Pay $5" turned into "Pay $500" after Allow is cancelled.
+        let five = p(Facts { name: "Details".into(), text: "Pay $5".into(), ..plain.clone() });
+        assert_ne!(fingerprint(&five), fingerprint(&p(Facts { name: "Details".into(), text: "Pay $500".into(), ..plain.clone() })));
+        // The bar shows the visible text when it differs from the name.
+        assert_eq!(bar_label(&five.facts), "Details (shows: Pay $5)");
+        assert_eq!(bar_label(&Facts { name: "Pay $5".into(), text: "Pay $5".into(), ..Default::default() }), "Pay $5");
+        assert_eq!(bar_label(&Facts { name: "Send".into(), ..Default::default() }), "Send");
+        assert_eq!(bar_label(&Facts { text: "Pay $5".into(), ..Default::default() }), "Pay $5");
     }
 
     #[test]

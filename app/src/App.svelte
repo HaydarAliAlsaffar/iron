@@ -9,6 +9,7 @@
   import { quintOut } from 'svelte/easing'; // = cubic-bezier(0.22, 1, 0.36, 1), the smooth-out token
   import HistoryView from './HistoryView.svelte';
   import SyncCheckView from './SyncCheckView.svelte';
+  import ClearDataView from './ClearDataView.svelte';
   import FindBar from './FindBar.svelte';
   import BookmarksView from './BookmarksView.svelte';
   import ClaudePanel from './ClaudePanel.svelte';
@@ -33,10 +34,10 @@
   let bookmarks: Bookmark[] = $state([]);
   // Sidebar: hidden by default. `pane` is the list it shows.
   let sidebar = $state(false);
-  let pane = $state<'bookmarks' | 'history' | 'claude' | 'sync'>('bookmarks');
+  let pane = $state<'bookmarks' | 'history' | 'claude' | 'sync' | 'clear'>('bookmarks');
   // Claude (its toolbar button) and "Sync needs a check" (File > Sync) have no tab in the switch;
   // closing the sidebar ends them.
-  const solo = $derived(pane === 'claude' || pane === 'sync');
+  const solo = $derived(pane === 'claude' || pane === 'sync' || pane === 'clear');
   $effect(() => {
     if (!sidebar && solo) pane = 'bookmarks';
   });
@@ -44,7 +45,9 @@
   // answer to a find the menu ran (Cmd+G). `note` is a short line from Rust (a link refused at the tab cap).
   let findOpen = $state(false);
   let findSeq = $state(0);
-  let findResult = $state<boolean | null>(null);
+  type FindOut = { found: boolean; index: number; total: number };
+  let findResult = $state<FindOut | null>(null);
+  let findInitial = $state('');
   let note = $state('');
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
   // Tabs offered by the "Restore tabs" bar (0: no bar).
@@ -386,7 +389,9 @@
     }
   }
 
-  function showFind() {
+  // `text` is the page's selection from Cmd+E (empty for Cmd+F).
+  function showFind(text = '') {
+    findInitial = text;
     findOpen = true;
     findSeq++;
     findResult = null;
@@ -563,12 +568,16 @@
     const offQr = listen('show-qr', () => (userPop = 'qr'));
     const offDlProg = listen<{ progress?: DlProgress[] } | null>('downloads-changed', (e) => (dlProg = e.payload?.progress ?? []));
     // Menu shortcuts (Rust sends them): the chrome owns the star, the sidebar and the find bar.
-    const offFind = listen('show-find', showFind);
+    const offFind = listen<string>('show-find', (e) => showFind(e.payload));
     const offSearch = listen('show-tab-search', showSearch);
-    const offFound = listen<boolean>('find-result', (e) => (findResult = e.payload));
+    const offFound = listen<FindOut>('find-result', (e) => (findResult = e.payload));
     const offStar = listen('toggle-bookmark', toggleBookmark);
     const offHistory = listen('show-history', () => openPane('history'));
     const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
+    const offClear = listen('show-clear', () => {
+      sidebar = true;
+      pane = 'clear';
+    });
     const offSync = listen('show-sync-check', () => {
       sidebar = true;
       pane = 'sync';
@@ -635,6 +644,7 @@
       offHistory.then((f) => f());
       offSidebar.then((f) => f());
       offSync.then((f) => f());
+      offClear.then((f) => f());
       offNote.then((f) => f());
       clearTimeout(noteTimer);
       offSave.then((f) => f());
@@ -858,7 +868,7 @@
       <button onclick={() => call('watchdog_dismiss', { tab: snap.active })}>Not now</button>
     </div>
   {/if}
-  {#if findOpen}{#key findSeq}<FindBar onclose={closeFind} result={findResult} />{/key}{/if}
+  {#if findOpen}{#key findSeq}<FindBar onclose={closeFind} result={findResult} initial={findInitial} />{/key}{/if}
   {#if note}<p class="bar" role="status">{note}</p>{/if}
   {#if error}<p class="bar danger" role="alert">{error}</p>{/if}
 </div>
@@ -866,7 +876,7 @@
 {#if sidebar}
   <aside in:fly={{ x: -SIDEBAR_W, duration: T(220), easing: quintOut }} out:fly={{ x: -SIDEBAR_W, duration: T(180), easing: quintOut }} style:top="{topInset}px" style:width="{SIDEBAR_W}px">
     {#if solo}
-      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
+      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : pane === 'clear' ? 'Clear Browsing Data' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
     {:else}
     <div class="seg" role="tablist" aria-label="Sidebar">
       <button role="tab" aria-selected={pane === 'bookmarks'} class:on={pane === 'bookmarks'} onclick={() => (pane = 'bookmarks')}>Bookmarks</button>
@@ -877,6 +887,8 @@
       <HistoryView onopen={open} />
     {:else if pane === 'bookmarks'}
       <BookmarksView onopen={open} onchange={loadBookmarks} />
+    {:else if pane === 'clear'}
+      <ClearDataView />
     {:else if pane === 'sync'}
       <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
     {:else if pane === 'claude' && owner !== null && chats[owner]}

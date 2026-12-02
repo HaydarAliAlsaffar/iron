@@ -13,6 +13,7 @@ mod borrow;
 mod brave;
 mod bucket;
 mod claude;
+mod cleardata;
 mod confirm;
 mod cosmetics;
 mod crumbs;
@@ -775,9 +776,16 @@ async fn pw_save_no(webview: Webview, id: u64) -> Result<(), String> {
 
 /// Find text in the active page (the find bar). Chrome only. True if there is a match.
 #[tauri::command]
-async fn find(webview: Webview, text: String, backwards: bool) -> Result<bool, String> {
+async fn find(webview: Webview, text: String, backwards: bool) -> Result<tabs::FindOut, String> {
     ipc_guard::guard(&webview)?;
-    tabs::find(webview.app_handle(), &text, backwards)
+    tabs::find_counted(webview.app_handle(), &text, backwards, true)
+}
+
+/// Clear Browsing Data: `range` is hour, day, week or all (anything else is refused). Chrome only.
+#[tauri::command]
+async fn clear_browsing_data(webview: Webview, range: String, history: bool, cookies: bool, cache: bool) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    cleardata::run(webview.app_handle(), &range, history, cookies, cache)
 }
 
 /// The find bar closed: clear the highlight and give the keyboard back to the page. Chrome only.
@@ -871,7 +879,7 @@ fn main() {
             suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day,
-            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close,
+            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply
         ])
         .menu(menu::build)
@@ -1023,6 +1031,8 @@ fn main() {
             menu::sync_profiles(app.handle());
             #[cfg(target_os = "macos")]
             menu::sync_uploads(app.handle());
+            #[cfg(target_os = "macos")]
+            menu::sync_always(app.handle());
             // Edit > Spelling and Grammar is native (AppKit), added to the menu bar once it exists.
             #[cfg(target_os = "macos")]
             if !mac::pagetools::install_spelling() {

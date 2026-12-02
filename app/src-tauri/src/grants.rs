@@ -101,11 +101,51 @@ pub fn decide(https: bool, saved: Option<Level>, session: bool, risky: bool) -> 
 /// An Always grant's first half (confirm.rs): it reads as no grant at all.
 pub const PENDING: &str = "pending";
 
-/// The saved level of `origin`, if any. A pending row is not a grant.
+/// The saved level of `origin`, if any. A pending row is not a grant. Rows under the exact origin
+/// (older grants, and every `never` or `ask`) and under its site key both count; the strictest wins.
 pub fn saved(c: &Connection, origin: &str) -> rusqlite::Result<Option<Level>> {
-    c.query_row("SELECT decision FROM permissions WHERE origin = ?1 AND kind = ?2 AND decision != ?3", params![origin, KIND, PENDING], |r| r.get::<_, String>(0))
-        .optional()
-        .map(|v| v.map(|s| Level::parse(&s)))
+    let site = site_key(origin);
+    let mut st = c.prepare("SELECT decision FROM permissions WHERE origin IN (?1, ?2) AND kind = ?3 AND decision != ?4")?;
+    let levels = st.query_map(params![origin, site, KIND, PENDING], |r| r.get::<_, String>(0))?.map(|v| v.map(|s| Level::parse(&s))).collect::<rusqlite::Result<Vec<Level>>>()?;
+    Ok(strictest(&levels))
+}
+
+/// `never` beats `ask`, which beats `act`.
+fn strictest(levels: &[Level]) -> Option<Level> {
+    [Level::Never, Level::Ask, Level::Act].into_iter().find(|l| levels.contains(l))
+}
+
+/// The key a grant is made and looked up under (02/12/26): an https address with a registrable name
+/// under a known public suffix is keyed by that name, `https://example.com` with no port, so "Allow
+/// this time" and "Always allow this site" cover its subdomains (shop.example.com, pay.example.com).
+/// Anything else (http, an IP, a private, special or unknown name, a trailing dot, junk) keeps its
+/// exact origin key: never a wider grant than before (fail closed).
+pub fn site_key(origin: &str) -> String {
+    let Ok(u) = Url::parse(origin) else { return origin.to_string() };
+    match u.domain().filter(|_| public_name(&u)).and_then(|d| psl::domain(d.as_bytes())).and_then(|d| std::str::from_utf8(d.as_bytes()).ok().map(str::to_string)) {
+        Some(d) => format!("https://{d}"),
+        None => origin.to_string(),
+    }
+}
+
+/// What a grant for `url` covers, as the new-site bar shows it: "example.com and its subdomains" when
+/// the grant is keyed by the registrable name, else the exact origin as shown elsewhere.
+pub fn granted_shown(url: &Url) -> String {
+    let Some(origin) = origin_key(url) else { return String::new() };
+    let site = site_key(&origin);
+    if site == origin {
+        display_origin(url).unwrap_or_default()
+    } else {
+        format!("{} and its subdomains", display_key(&site))
+    }
+}
+
+/// The site as Ali reads it in the menu: the registrable name, or the origin as shown elsewhere.
+pub fn display_key(key: &str) -> String {
+    match key.strip_prefix("https://") {
+        Some(d) if !d.contains(':') => d.to_string(),
+        _ => Url::parse(key).ok().and_then(|u| display_origin(&u)).unwrap_or_else(|| key.to_string()),
+    }
 }
 
 /// Save a level. Only https origins can be saved.
@@ -123,16 +163,20 @@ pub fn save(c: &Connection, origin: &str, level: Level, now_ms: i64) -> rusqlite
     Ok(())
 }
 
-/// An Always grant, first half: a pending row stamped `now_ms`. It replaces only a missing or
+/// An Always grant, first half: a pending row stamped `now_ms`, under the site key (`site_key`). It replaces only a missing or
 /// another pending row, so a saved level is never lost. Only https.
 pub fn save_pending(c: &Connection, origin: &str, now_ms: i64) -> rusqlite::Result<()> {
     if !origin.starts_with("https://") {
         return Err(rusqlite::Error::InvalidParameterName("only https origins can be saved".into()));
     }
+    // A level already saved for this origin or its site stays as it is (no site row on top of it).
+    if saved(c, origin)?.is_some() {
+        return Ok(());
+    }
     c.execute(
         "INSERT INTO permissions (origin, kind, decision, updated_ms) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (origin, kind) DO UPDATE SET updated_ms = excluded.updated_ms WHERE permissions.decision = ?3",
-        params![origin, KIND, PENDING, now_ms],
+        params![site_key(origin), KIND, PENDING, now_ms],
     )
     .map(|_| ())
 }
@@ -142,7 +186,7 @@ pub fn save_pending(c: &Connection, origin: &str, now_ms: i64) -> rusqlite::Resu
 pub fn promote(c: &Connection, origin: &str, at_ms: i64) -> rusqlite::Result<bool> {
     c.execute(
         "UPDATE permissions SET decision = ?3 WHERE origin = ?1 AND kind = ?2 AND decision = ?4 AND updated_ms = ?5",
-        params![origin, KIND, Level::Act.as_str(), PENDING, at_ms],
+        params![site_key(origin), KIND, Level::Act.as_str(), PENDING, at_ms],
     )
     .map(|n| n == 1)
 }
@@ -156,8 +200,19 @@ fn session() -> std::sync::MutexGuard<'static, BTreeSet<(String, u64, bool)>> {
     SESSION.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Is there a "this time" grant for `origin`'s site (`site_key`), made by anyone? Selftests and
+/// checks only; a decision uses `in_session_for`.
 pub fn in_session(origin: &str) -> bool {
-    session().iter().any(|(o, ..)| o == origin)
+    let site = site_key(origin);
+    session().iter().any(|(o, ..)| *o == site)
+}
+
+/// Does a "this time" grant for `origin`'s site count for a call of sidebar job `job` (0: an outside
+/// client or a share)? Only one that job made: a sidebar task's grant never covers an agent.sock
+/// client or another task, and an outside grant never covers a sidebar task (02/12/26 review).
+pub fn in_session_for(origin: &str, job: u64) -> bool {
+    let site = site_key(origin);
+    session().iter().any(|(o, j, _)| *o == site && *j == job)
 }
 
 /// Grant `origin` for this session to the call with stop mark `seen` (its sidebar job, or 0). Only
@@ -195,7 +250,7 @@ fn insert_if(origin: &str, job: u64, by_switch: bool, live: impl FnOnce() -> boo
     if !live() {
         return false;
     }
-    g.insert((origin.to_string(), job, by_switch));
+    g.insert((site_key(origin), job, by_switch));
     true
 }
 
@@ -291,7 +346,8 @@ fn blocked_now(url: &Url) -> bool {
     if TEST_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(o, l)| *o == origin && *l == Level::Never) {
         return true;
     }
-    held().as_ref().is_some_and(|m| m.get(&origin) == Some(&Level::Never))
+    let site = site_key(&origin);
+    held().as_ref().is_some_and(|m| m.get(&origin) == Some(&Level::Never) || m.get(&site) == Some(&Level::Never))
 }
 
 /// Is `origin` held back from the switch: a `never` or `ask` row, or no held copy at all?
@@ -300,7 +356,8 @@ fn held_back(origin: &str) -> bool {
     if TEST_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(o, l)| o == origin && *l != Level::Act) {
         return true;
     }
-    held().as_ref().is_none_or(|m| m.contains_key(origin))
+    let site = site_key(origin);
+    held().as_ref().is_none_or(|m| m.contains_key(origin) || m.contains_key(&site))
 }
 
 /// At a commit in a group tab (main thread, memory only): may this page keep loading and be let in
@@ -350,6 +407,11 @@ pub fn auto_ok(url: &Url) -> bool {
     if origin_key(url).is_some_and(|o| test_public(&o)) {
         return true;
     }
+    public_name(url)
+}
+
+/// https with a registrable name under a known public suffix, not a private or special name.
+fn public_name(url: &Url) -> bool {
     let Some(d) = url.domain() else { return false }; // None for an IP address
     let private = PRIVATE_NAMES.iter().any(|n| d == *n || d.strip_suffix(n).is_some_and(|rest| rest.ends_with('.')));
     url.scheme() == "https" && !d.starts_with('.') && !d.ends_with('.') && !private && psl::suffix(d.as_bytes()).is_some_and(|s| s.is_known()) && psl::domain(d.as_bytes()).is_some()
@@ -390,14 +452,15 @@ pub static TEST_LEVELS: Mutex<Vec<(String, Level)>> = Mutex::new(Vec::new());
 
 /// The verdict for one action on `url`. A database error refuses, session grant or not. `risky`: a risk rule fired (step 5).
 /// Step 3: a caller checks `agent::stops()` against its call's count after this returns.
-pub fn verdict(app: &AppHandle, url: &Url, risky: bool) -> Verdict {
+/// `seen`: the call's stop mark; only "this time" grants of its own job count (`in_session_for`).
+pub fn verdict(app: &AppHandle, url: &Url, risky: bool, seen: u64) -> Verdict {
     let Some(origin) = origin_key(url) else { return Verdict::Refuse };
     #[cfg(feature = "selftest")]
     if let Some(level) = TEST_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(o, _)| *o == origin).map(|(_, l)| *l) {
         return decide(true, Some(level), false, risky);
     }
     let Ok(level) = app.state::<crate::db::Db>().run(|c| saved(c, &origin)) else { return Verdict::Refuse };
-    let in_session = in_session(&origin);
+    let in_session = in_session_for(&origin, crate::agent::job_of(seen));
     #[cfg(feature = "selftest")]
     let https = url.scheme() == "https" || TEST_HTTPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&origin);
     #[cfg(not(feature = "selftest"))]
@@ -420,6 +483,34 @@ pub fn saved_always(app: &AppHandle, url: &Url) -> bool {
         return level == Level::Act;
     }
     url.scheme() == "https" && app.state::<crate::db::Db>().run(|c| saved(c, &origin)).ok().flatten() == Some(Level::Act)
+}
+
+// ---- Agent > Always Allowed Sites (02/12/26) ----
+
+/// The menu item id prefix: one item per Always allow; Ali's click removes it.
+pub const ALWAYS_REMOVE: &str = "agent_always_rm:";
+
+/// Every saved Always allow (`act`), as stored: a site key or an older exact origin.
+pub fn always_list(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare("SELECT origin FROM permissions WHERE kind = ?1 AND decision = 'act' ORDER BY origin")?;
+    let rows = st.query_map([KIND], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// Remove one Always allow. Only an `act` row: a `never` or `ask` row is never touched here.
+pub fn remove_always(c: &Connection, key: &str) -> rusqlite::Result<bool> {
+    c.execute("DELETE FROM permissions WHERE origin = ?1 AND kind = ?2 AND decision = 'act'", params![key, KIND]).map(|n| n == 1)
+}
+
+/// The menu click (only Ali's click reaches here). The id came from the menu, which may be older
+/// than the table: a row that is gone just deletes nothing.
+pub fn on_menu(app: &AppHandle, id: &str) {
+    let Some(key) = id.strip_prefix(ALWAYS_REMOVE) else { return };
+    if let Err(e) = app.state::<crate::db::Db>().run(|c| remove_always(c, key)) {
+        eprintln!("grants: remove failed: {e}");
+    }
+    #[cfg(target_os = "macos")]
+    crate::menu::sync_always(app);
 }
 
 #[cfg(test)]
@@ -485,6 +576,80 @@ pub(crate) mod tests {
         for bad in ["file:///etc/passwd", "data:text/html,hi", "about:blank", "tauri://localhost/", "javascript:alert(1)", "blob:https://example.com/1"] {
             assert_eq!(key(bad), None, "{bad}");
         }
+    }
+
+    // 02/12/26: grants are keyed by the registrable name; anything odd keeps its exact origin.
+    #[test]
+    fn site_keys() {
+        for (o, want) in [
+            ("https://shop.example.com:443", "https://example.com"),
+            ("https://example.com:8443", "https://example.com"),
+            ("https://a.b.example.co.uk:443", "https://example.co.uk"),
+            ("https://alice.github.io:443", "https://alice.github.io"),
+            ("http://shop.example.com:80", "http://shop.example.com:80"),
+            ("https://127.0.0.1:443", "https://127.0.0.1:443"),
+            ("https://router.lan:443", "https://router.lan:443"),
+            ("https://session.selftest.invalid:443", "https://session.selftest.invalid:443"),
+            ("https://foo.notarealtld:443", "https://foo.notarealtld:443"),
+            ("https://example.com.:443", "https://example.com.:443"),
+            ("https://co.uk:443", "https://co.uk:443"),
+            ("iron:", "iron:"),
+            ("junk", "junk"),
+        ] {
+            assert_eq!(site_key(o), want, "{o}");
+        }
+        assert_eq!(display_key("https://example.com"), "example.com");
+        assert_eq!(display_key("https://shop.example.com:443"), "https://shop.example.com");
+        // The new-site bar names what the grant covers.
+        let shown = |s: &str| granted_shown(&Url::parse(s).unwrap());
+        assert_eq!(shown("https://shop.example.com/a?b"), "example.com and its subdomains");
+        assert_eq!(shown("https://example.com:8443/"), "example.com and its subdomains");
+        assert_eq!(shown("https://router.lan/"), "https://router.lan");
+        assert_eq!(shown("https://127.0.0.1:8443/"), "https://127.0.0.1:8443");
+        assert_eq!(shown("http://shop.example.com/"), "http://shop.example.com");
+        // A subdomain's grant covers the whole site; another site is not covered.
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(insert_if("https://shop.site-key.com:443", 31, false, || true));
+        assert!(in_session("https://pay.site-key.com:443") && in_session("https://site-key.com:443"));
+        assert!(!in_session("https://site-key.org:443") && !in_session("https://othersite-key.com:443"));
+        // 02/12/26 review: a grant counts only for the job that made it.
+        assert!(in_session_for("https://pay.site-key.com:443", 31));
+        assert!(!in_session_for("https://pay.site-key.com:443", 0), "a task's grant does not cover an outside client");
+        assert!(!in_session_for("https://pay.site-key.com:443", 32), "nor another task");
+        assert!(insert_if("https://outside.site-key.net:443", 0, false, || true));
+        assert!(in_session_for("https://outside.site-key.net:443", 0));
+        assert!(!in_session_for("https://outside.site-key.net:443", 31), "an outside grant does not cover a task");
+        session().retain(|(o, ..)| o != "https://site-key.net");
+        end_job(31);
+        assert!(!in_session("https://pay.site-key.com:443"), "a job's grant ends with its job");
+    }
+
+    #[test]
+    fn site_rows() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("iron-siterows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let c = crate::db::open(dir.join("t.db")).unwrap();
+        // Always allow on shop.example.com saves the site row; it covers pay.example.com.
+        save_pending(&c, "https://shop.example.com:443", 5).unwrap();
+        assert!(promote(&c, "https://shop.example.com:443", 5).unwrap());
+        assert_eq!(saved(&c, "https://pay.example.com:443").unwrap(), Some(Act));
+        assert_eq!(always_list(&c).unwrap(), vec!["https://example.com".to_string()]);
+        // A `never` on one exact origin still wins over the site's Always.
+        c.execute("INSERT INTO permissions VALUES ('https://bad.example.com:443', 'agent', 'never', 1)", []).unwrap();
+        assert_eq!(saved(&c, "https://bad.example.com:443").unwrap(), Some(Never));
+        // An older exact-origin Always still counts and can be removed.
+        c.execute("INSERT INTO permissions VALUES ('https://old.org:443', 'agent', 'act', 1)", []).unwrap();
+        assert_eq!(saved(&c, "https://old.org:443").unwrap(), Some(Act));
+        assert_eq!(always_list(&c).unwrap().len(), 2);
+        // Removing takes only an `act` row.
+        assert!(!remove_always(&c, "https://bad.example.com:443").unwrap());
+        assert!(remove_always(&c, "https://example.com").unwrap());
+        assert_eq!(saved(&c, "https://pay.example.com:443").unwrap(), None, "removed: the site asks again");
+        assert_eq!(saved(&c, "https://bad.example.com:443").unwrap(), Some(Never));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -67,23 +67,64 @@ pub fn is_loading(ptr: *mut c_void) -> bool {
     }
 }
 
-/// Find `text` in the page with WebKit's own search (no page script). `done(found)` runs on the
-/// main thread when WebKit answers. Empty text clears the highlight. Main thread.
-pub fn find(ptr: *mut c_void, text: &str, backwards: bool, done: impl Fn(bool) + 'static) {
+/// Find `text` in the page with WebKit's own search. `done(found, index, total)` runs on the main
+/// thread when WebKit answers. With `count`, a hit also runs `COUNT_JS` once in Iron's private world to
+/// give "index of total" (0, 0 if it could not count). Nothing runs in the page when idle: the count is
+/// only asked for after a find. Empty text clears the highlight. Main thread.
+pub fn find(ptr: *mut c_void, text: &str, backwards: bool, count: bool, done: impl Fn(bool, u32, u32) + 'static) {
     use objc2::MainThreadMarker;
     use objc2_foundation::NSString;
     use objc2_web_kit::{WKFindConfiguration, WKFindResult};
     use std::ptr::NonNull;
-    let (Some(wk), Some(mtm)) = (unsafe { ptr.cast::<WKWebView>().as_ref() }, MainThreadMarker::new()) else { return done(false) };
+    let (Some(wk), Some(mtm)) = (unsafe { ptr.cast::<WKWebView>().as_ref() }, MainThreadMarker::new()) else { return done(false, 0, 0) };
+    let done = std::rc::Rc::new(done);
+    // The needle goes in as a JSON string literal: no text of the page or of Ali's typing is ever code.
+    let js = (count && !text.is_empty()).then(|| format!("{COUNT_JS}({})", serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())));
+    // SAFETY: `ptr` is the live view `with_webview` gave us (see the note above); this keeps it alive until WebKit answers.
+    let view = unsafe { objc2::rc::Retained::retain(ptr.cast::<WKWebView>()) };
     // SAFETY: main thread; the configuration is ours and WebKit hands the result to the block once.
     unsafe {
         let cfg = WKFindConfiguration::new(mtm);
         cfg.setBackwards(backwards);
         cfg.setCaseSensitive(false);
         cfg.setWraps(true);
-        let block = block2::RcBlock::new(move |r: NonNull<WKFindResult>| done(r.as_ref().matchFound()));
+        let block = block2::RcBlock::new(move |r: NonNull<WKFindResult>| {
+            let found = r.as_ref().matchFound();
+            let (Some(js), Some(view), true) = (js.as_deref(), view.as_ref(), found) else { return done(found, 0, 0) };
+            let d = done.clone();
+            channel::eval(view, js, 64, move |res| {
+                let (i, n) = res.map_or((0, 0), |s| parse_count(&s));
+                d(found, i, n)
+            });
+        });
         wk.findString_withConfiguration_completionHandler(&NSString::from_str(text), Some(&cfg), &block);
     }
+}
+
+/// Counts the visible text matches of the needle (case blind, not overlapping) in the page's own text
+/// nodes and finds which one the page's selection (where WebKit puts the match it found) starts at.
+/// Answers "index,total". shortcut: a match split across tags, in a field, a frame or a shadow root is
+/// not counted (WebKit finds those), so the total can be low; capped at 9999.
+const COUNT_JS: &str = "(function(q){q=q.toLowerCase();if(!q)return '0,0';\
+var s=getSelection(),r=s&&s.rangeCount?s.getRangeAt(0):null,n=0,c=0;\
+var w=document.createTreeWalker(document.body||document.documentElement,4);\
+for(var t;n<9999&&(t=w.nextNode());){var p=t.parentElement;\
+if(!p||/^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|TITLE)$/.test(p.tagName))continue;\
+var d=t.data.toLowerCase(),i=d.indexOf(q);if(i<0)continue;\
+if(!p.getClientRects().length||getComputedStyle(p).visibility==='hidden')continue;\
+for(;i>=0&&n<9999;i=d.indexOf(q,i+q.length)){n++;if(r&&r.startContainer===t&&r.startOffset===i)c=n;}}\
+return c+','+n})";
+
+/// "index,total" from `COUNT_JS`; (0, 0) for anything else. The index is 0 if no match is selected.
+pub fn parse_count(s: &str) -> (u32, u32) {
+    s.split_once(',').and_then(|(i, n)| Some((i.parse().ok()?, n.parse().ok()?))).filter(|(i, n)| i <= n).unwrap_or((0, 0))
+}
+
+/// The page's selected text, for Use Selection for Find. `done` gets it (empty if nothing is selected)
+/// on the main thread. Main thread.
+pub fn selection(ptr: *mut c_void, done: impl Fn(String) + 'static) {
+    let Some(wk) = (unsafe { ptr.cast::<WKWebView>().as_ref() }) else { return done(String::new()) };
+    channel::eval(wk, "String(getSelection()).slice(0,400)", 1000, move |r| done(r.unwrap_or_default()));
 }
 
 /// The print operation for the page, its view framed to the page size (WebKit prints blank pages
@@ -527,5 +568,17 @@ mod click_tests {
         assert!(!same_page_click(7, Some(8))); // released on another view
         assert!(!same_page_click(7, None)); // released on our own UI
         assert!(!same_page_click(0, None));
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    #[test]
+    fn parse_count_takes_only_index_comma_total() {
+        assert_eq!(super::parse_count("3,12"), (3, 12));
+        assert_eq!(super::parse_count("0,0"), (0, 0));
+        for bad in ["", "3", "a,b", "5,2", "-1,2", "1,2,3", "1, 2"] {
+            assert_eq!(super::parse_count(bad), (0, 0), "{bad}");
+        }
     }
 }

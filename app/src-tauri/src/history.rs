@@ -246,6 +246,13 @@ pub fn delete_day(app: &AppHandle, at_ms: i64) -> Result<(), String> {
     rx.recv().map_err(|_| "history is shutting down".to_string())?
 }
 
+/// Delete every row last visited at or after `since_ms` (0 is everything), in order with the visits.
+pub fn clear_since(app: &AppHandle, since_ms: i64) -> Result<(), String> {
+    let (done, rx) = channel();
+    queue(app).send(Job::DeleteRange { from_ms: since_ms, to_ms: i64::MAX, done }).map_err(|_| "history is shutting down".to_string())?;
+    rx.recv().map_err(|_| "history is shutting down".to_string())?
+}
+
 /// On quit: wait (at most `wait`) until everything queued so far has been written.
 pub fn drain(wait: Duration) {
     let Some(tx) = QUEUE.get() else { return };

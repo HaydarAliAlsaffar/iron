@@ -58,6 +58,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("find", "Find\u{2026}", "CmdOrCtrl+F", true),
     ("find_next", "Find Next", "CmdOrCtrl+G", true),
     ("find_prev", "Find Previous", "CmdOrCtrl+Shift+G", true),
+    ("use_selection", "Use Selection for Find", "CmdOrCtrl+E", true),
+    ("clear_data", "Clear Browsing Data\u{2026}", "CmdOrCtrl+Shift+Backspace", true),
     ("print", "Print\u{2026}", "CmdOrCtrl+P", true),
     ("save_page", "Save Page As\u{2026}", "CmdOrCtrl+S", true),
     ("bookmark", "Bookmark This Page", "CmdOrCtrl+D", true),
@@ -101,6 +103,8 @@ pub const PROFILE_USE: &str = "profile_use:";
 pub const PROFILE_NEW: &str = "profile_new";
 pub const PROFILE_DELETE: &str = "profile_del:";
 pub const UPLOAD_MENU: &str = "upload_menu";
+/// Agent > Always Allowed Sites (grants.rs). Filled by `sync_always`.
+const ALWAYS_MENU: &str = "agent_always_menu";
 pub const UPLOAD_ADD: &str = "upload_add";
 pub const UPLOAD_REMOVE: &str = "upload_rm:";
 /// Agent > Upload Folders > Upload Without Asking > <folder> (a check item; Ali's click flips it).
@@ -164,7 +168,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         edit.append(&MenuItem::with_id(app, PW_LOCK, "Lock Passwords", true, None::<&str>)?)?;
     }
     edit.append(&sep()?)?;
-    for id in ["find", "find_next", "find_prev"] {
+    for id in ["find", "find_next", "find_prev", "use_selection"] {
         edit.append(&item(app, id)?)?;
     }
     let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "inspect"])?;
@@ -194,6 +198,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     {
         agent.append(&sep()?)?;
         agent.append(&Submenu::with_id(app, UPLOAD_MENU, "Upload Folders", true)?)?;
+        agent.append(&Submenu::with_id(app, ALWAYS_MENU, "Always Allowed Sites", true)?)?;
     }
     // The WINDOW_SUBMENU_ID makes Tauri tell AppKit this is the Window menu, so macOS adds Fill, Center,
     // Move & Resize, Tile and the list of open windows by itself. Zoom is performZoom: (same as the green button).
@@ -232,7 +237,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         file.append(&Submenu::with_id(app, PROFILE_MENU, "Profile", true)?)?;
         file.append(&Submenu::with_id(app, SYNC_MENU, "Sync", true)?)?;
     }
-    let history = submenu(app, "History", &["back", "forward", "back_alt", "forward_alt", "history"])?;
+    let history = submenu(app, "History", &["back", "forward", "back_alt", "forward_alt", "history", "clear_data"])?;
     #[cfg(target_os = "macos")]
     {
         history.append(&sep()?)?;
@@ -496,6 +501,30 @@ pub fn sync_uploads(app: &AppHandle) {
     }
 }
 
+/// Fill Agent > Always Allowed Sites: one item per Always allow; a click removes it (grants.rs).
+#[cfg(target_os = "macos")]
+pub fn sync_always(app: &AppHandle) {
+    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(ALWAYS_MENU)?.as_submenu().cloned())) else { return };
+    let fill = || -> tauri::Result<()> {
+        for old in sub.items()? {
+            sub.remove(&old)?;
+        }
+        let list = app.state::<crate::db::Db>().run(crate::grants::always_list).unwrap_or_default();
+        if list.is_empty() {
+            sub.append(&MenuItem::new(app, "None yet", false, None::<&str>)?)?;
+        } else {
+            sub.append(&MenuItem::new(app, "Click a site to remove it", false, None::<&str>)?)?;
+        }
+        for key in &list {
+            sub.append(&MenuItem::with_id(app, format!("{}{key}", crate::grants::ALWAYS_REMOVE), crate::grants::display_key(key), true, None::<&str>)?)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        eprintln!("menu: always allowed sites: {e}");
+    }
+}
+
 /// Fill History > Allowed App Links: one item per Always allow; a click removes it (applinks.rs).
 #[cfg(target_os = "macos")]
 pub fn sync_app_links(app: &AppHandle) {
@@ -660,6 +689,13 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     if id == UPLOAD_ADD || id.starts_with(UPLOAD_REMOVE) || id.starts_with(UPLOAD_AUTO) {
         let (app, id) = (app.clone(), id.to_string());
         std::thread::spawn(move || crate::upload::on_menu(&app, &id));
+        return true;
+    }
+    // Agent > Always Allowed Sites: a database write, off the main thread.
+    #[cfg(target_os = "macos")]
+    if id.starts_with(crate::grants::ALWAYS_REMOVE) {
+        let (app, id) = (app.clone(), id.to_string());
+        std::thread::spawn(move || crate::grants::on_menu(&app, &id));
         return true;
     }
     // History > Allowed App Links: a database write, off the main thread.
@@ -1068,9 +1104,18 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             if last.is_empty() {
                 return show_find(app);
             }
-            let found = tabs::find(app, &last, id == "find_prev").unwrap_or(false);
-            app.emit_to(CHROME, "find-result", found).map_err(|e| e.to_string())
+            let out = tabs::find_counted(app, &last, id == "find_prev", true).unwrap_or_default();
+            app.emit_to(CHROME, "find-result", out).map_err(|e| e.to_string())
         }
+        // Cmd+E: the page's selected text becomes the find text (the bar searches it as it opens).
+        "use_selection" => {
+            let text = tabs::selection_text(app).unwrap_or_default();
+            if let Some(c) = app.get_webview(CHROME) {
+                c.set_focus().map_err(|e| e.to_string())?;
+            }
+            app.emit_to(CHROME, "show-find", text).map_err(|e| e.to_string())
+        }
+        "clear_data" => app.emit_to(CHROME, "show-clear", ()).map_err(|e| e.to_string()),
         "print" => tabs::print(app),
         "save_page" => tabs::save_page(app),
         #[cfg(target_os = "macos")]
@@ -1113,7 +1158,7 @@ fn show_find(app: &AppHandle) -> Result<(), String> {
     if let Some(c) = app.get_webview(CHROME) {
         c.set_focus().map_err(|e| e.to_string())?;
     }
-    app.emit_to(CHROME, "show-find", ()).map_err(|e| e.to_string())
+    app.emit_to(CHROME, "show-find", String::new()).map_err(|e| e.to_string())
 }
 
 // Give keyboard focus to the chrome, then tell its UI to open the tab search.

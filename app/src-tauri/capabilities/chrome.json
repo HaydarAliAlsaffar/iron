@@ -82,6 +82,7 @@
     "allow-pw-status",
     "allow-find",
     "allow-find-close",
+    "allow-clear-browsing-data",
     "allow-overlay-show",
     "allow-site-perms",
     "allow-site-perm-set",

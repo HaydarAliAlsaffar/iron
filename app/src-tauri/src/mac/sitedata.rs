@@ -7,7 +7,7 @@
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_foundation::NSArray;
+use objc2_foundation::{NSArray, NSDate, NSSet, NSString};
 use objc2_web_kit::{WKWebsiteDataRecord, WKWebsiteDataStore};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,6 +101,49 @@ fn clear_key(app: &AppHandle, key: String, still: impl Fn() -> bool + Send + 'st
         cancelled.store(true, Ordering::SeqCst); // a late fetch answer now removes nothing
         Err("timed out")
     });
+    drop(keep_tx);
+    r
+}
+
+/// Clear Browsing Data: remove the cookie and site data and the cached files (as `cookies` and `cache`
+/// say) changed since `since_ms` (0 is all time) from the running profile's store. Off the main thread.
+/// The type names come from WebKit's own list, so a name WebKit does not know is never asked for.
+pub fn clear_since(app: &AppHandle, since_ms: i64, cookies: bool, cache: bool) -> Result<(), &'static str> {
+    let (tx, rx) = channel::<Result<(), &'static str>>();
+    let keep_tx = tx.clone(); // a block WebKit drops unanswered reads as a timeout, not a closed channel
+    app.run_on_main_thread(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            let _ = tx.send(Err("not on the main thread"));
+            return;
+        };
+        let Some(store) = super::stores::profile_store(mtm) else {
+            let _ = tx.send(Err("no store"));
+            return;
+        };
+        // SAFETY: main thread; plain getter.
+        let all = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) }.to_vec();
+        let names: Vec<String> = all.iter().map(|t| t.to_string()).collect();
+        let want = crate::cleardata::pick_types(&names, cookies, cache);
+        let left = crate::cleardata::unknown_types(&names).len();
+        if left > 0 {
+            crate::crumbs::note("cleardata", &format!("{left} WebKit data types are in neither list and were left alone"));
+        }
+        let chosen: Vec<Retained<NSString>> = all.into_iter().filter(|t| want.contains(&t.to_string())).collect();
+        if chosen.is_empty() {
+            let _ = tx.send(Ok(()));
+            return;
+        }
+        let (keep, tx2) = (store.clone(), tx.clone());
+        let done = RcBlock::new(move || {
+            let _ = &keep;
+            let _ = tx2.send(Ok(()));
+        });
+        let since = NSDate::dateWithTimeIntervalSince1970(since_ms as f64 / 1000.0);
+        // SAFETY: main thread; the arguments are valid for the call and WebKit copies the block.
+        unsafe { store.removeDataOfTypes_modifiedSince_completionHandler(&NSSet::from_retained_slice(&chosen), &since, &done) };
+    })
+    .map_err(|_| "no main thread")?;
+    let r = rx.recv_timeout(Duration::from_secs(60)).unwrap_or(Err("timed out"));
     drop(keep_tx);
     r
 }

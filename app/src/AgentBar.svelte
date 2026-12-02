@@ -1,7 +1,7 @@
 <script lang="ts" module>
   // seq: the number of the emit this came in (App.svelte drops older ones). Reported back with the
   // buttons, so Rust binds them to this exact question.
-  export type Confirm = { id: number; seq: number; kind: 'site' | 'once' | 'stop' | 'borrow' | 'upload'; origin: string; path: string; action: string; reason: string; label: string; folder: string };
+  export type Confirm = { id: number; seq: number; kind: 'site' | 'once' | 'stop' | 'borrow' | 'upload'; origin: string; path: string; action: string; reason: string; label: string; folder: string; until_stop: boolean };
   // Every report gets the next number (across bars), so Rust drops one that arrives late.
   let reports = 0;
 </script>
@@ -29,6 +29,8 @@
   const PAD = 10; // top and bottom padding (Rust's button row: 82 + 10, 24 tall)
   const ARM_MS = 1100; // Rust ignores presses for 1000 ms; a little more here so a click never lands early
   const HIDDEN = 'Make the window taller to see the full address and details.';
+  // Between the reason, the page's words and the path (a real text separator, never just a margin).
+  const SEP = ' · ';
   type Choice = 'allow' | 'session' | 'always' | 'folder' | 'deny';
   const buttons: Partial<Record<Choice, HTMLButtonElement | null>> = $state({});
   let originEl: HTMLParagraphElement | undefined = $state();
@@ -118,7 +120,10 @@
     {#if note || hidden}
       <p class="line why danger" role="alert">{note || HIDDEN}</p>
     {:else}
-      <p class="line why">{confirm.reason}{#if unread} Scroll to the end of the code to allow.{/if}{#if confirm.label && !ownLine && !script} <bdi>"{confirm.label}"</bdi>{/if}<span class="path">{confirm.path}</span></p>
+      <!-- Svelte drops a space at the start of a block, so the reason and the page's words once ran
+           together (stripe.com"08:00 AM"). Each piece now follows a real " · " text separator, written
+           as an expression so Svelte never trims it, and it is in the text a copy or a reader gets. -->
+      <p class="line why"><span>{confirm.reason}</span>{#if unread}{SEP}<span>Scroll to the end of the code to allow.</span>{/if}{#if confirm.label && !ownLine && !script}{SEP}<span><bdi>"{confirm.label}"</bdi></span>{/if}{#if confirm.path}{SEP}<span class="path">{confirm.path}</span>{/if}</p>
     {/if}
     {#if confirm.label && ownLine}<p class="why detail" bind:this={detailEl}><bdi>{confirm.label}</bdi></p>{/if}
     <!-- A new box for each confirm: a reused one would keep the last script's scroll position. -->
@@ -126,8 +131,8 @@
   </div>
   <div class="buttons">
     {#if confirm.kind === 'site'}
-      <button data-answer="session" disabled={!armed || hidden} bind:this={buttons.session}>Allow this session</button>
-      <button data-answer="always" disabled={!armed || hidden} bind:this={buttons.always}>Always allow</button>
+      <button data-answer="session" disabled={!armed || hidden} bind:this={buttons.session}>{confirm.until_stop ? 'Allow until Stop' : 'Allow this time'}</button>
+      <button data-answer="always" disabled={!armed || hidden} bind:this={buttons.always}>Always allow this site</button>
       <button data-answer="deny" bind:this={buttons.deny} onclick={deny}>No</button>
     {:else}
       <button data-answer="allow" disabled={!armed || hidden || unread} bind:this={buttons.allow}>{confirm.kind === 'stop' ? 'Continue' : 'Allow'}</button>
@@ -153,7 +158,7 @@
   /* A script, exactly as it runs: every line break kept, long lines wrapped (never scrolled sideways),
      left to right whatever its letters, at most 12 lines tall with its own scroll bar. */
   .codebox { margin: 0; max-height: 168px; overflow-y: auto; overflow-x: hidden; white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr; unicode-bidi: isolate; tab-size: 2; font-family: ui-monospace, Menlo, monospace; font-size: 11px; line-height: 14px; color: var(--text-2); border: 1px solid var(--hairline); padding: 2px 6px; }
-  .path { margin-left: 8px; }
+
   .buttons { flex: none; display: flex; gap: 4px; }
   button { height: 24px; padding: 0 8px; font-size: 13px; color: var(--accent); white-space: nowrap; }
 </style>

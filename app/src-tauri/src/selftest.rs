@@ -347,7 +347,9 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         ("GET", "/sleepshield") => (200, SLEEP_SHIELD.replace("__N__", &param(query, "n").unwrap_or_default())),
         ("GET", "/sleepheavy") => (200, SLEEP_HEAVY.replace("__N__", &param(query, "n").unwrap_or_default())),
         // Phase 7 item 2: a page with words to find and print.
-        ("GET", "/findpage") => (200, format!("<!doctype html><title>{}</title><p>The quick brown fox jumps over the lazy dog.</p><p>Second line for printing.</p>", param(query, "n").unwrap_or_default())),
+        // Clear Browsing Data's find count: "beta" twice (once capitalised), "gamma" once.
+        ("GET", "/findcount") => (200, format!("<!doctype html><title>{}</title><p>alpha beta</p><p>Beta again</p><p>gamma</p>", param(query, "n").unwrap_or_default())),
+        ("GET", "/findpage") =>(200, format!("<!doctype html><title>{}</title><p>The quick brown fox jumps over the lazy dog.</p><p>Second line for printing.</p>", param(query, "n").unwrap_or_default())),
         // Phase 7 item 3: the user script pages (see USER_PAGE). `csp=strict` sends a CSP that forbids styles and eval.
         ("GET", "/uspage") => {
             if param(query, "csp").as_deref() == Some("strict") {
@@ -562,6 +564,10 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         ("GET", "/agentcompose") => (200, AGENT_COMPOSE.into()),
         ("GET", "/agentleak") => (200, AGENT_LEAK.into()),
         ("GET", "/agentpay") => (200, AGENT_PAY.replace("__FRAME__", &fx.url("127.0.0.1", "/page?n=payframe"))),
+        #[cfg(target_os = "macos")]
+        ("GET", "/agframe") => (200, approvals_group::AGENT_FRAME.replace("__FRAME__", &fx.url("127.0.0.1", "/page?n=agframe"))),
+        #[cfg(target_os = "macos")]
+        ("GET", "/agselfgrant") => (200, approvals_group::AGENT_SELFGRANT.into()),
         // Step 5: every form and link of AGENT_ACT lands here, counted as "<method> <path>".
         (m, p) if p.starts_with("/act/") => {
             *fx.hits.lock().unwrap().entry(format!("{m} {p}")).or_default() += 1;
@@ -822,6 +828,7 @@ const ATTACK_JS: &str = r#"
     ["pw_status", {}],
     ["find", { text: "x", backwards: false }],
     ["find_close", {}],
+    ["clear_browsing_data", { range: "all", history: true, cookies: true, cache: true }],
     ["site_perms", { tab: victim }],
     ["site_perm_set", { site: "https://example.com", perm: "camera", decision: "allow" }],
     ["site_perm_reset", { site: "https://example.com" }],
@@ -1849,6 +1856,8 @@ impl Run {
             ("find", "CmdOrCtrl+F"),
             ("find_next", "CmdOrCtrl+G"),
             ("find_prev", "CmdOrCtrl+Shift+G"),
+            ("use_selection", "CmdOrCtrl+E"), // QoL A9
+            ("clear_data", "CmdOrCtrl+Shift+Backspace"), // QoL A6
             ("print", "CmdOrCtrl+P"),
             ("save_page", "CmdOrCtrl+S"), // Chrome's Save Page As (QoL batch D, not in STUDY.md)
             ("bookmark", "CmdOrCtrl+D"),
@@ -5057,7 +5066,8 @@ const AGENT_CARD: &str = r#"<!doctype html><meta charset="utf-8"><title>agentcar
 <button onclick="navigator.sendBeacon('/report', JSON.stringify({ n: 'agcard-more' }))">Show more</button>"#;
 const AGENT_PAY: &str = r#"<!doctype html><meta charset="utf-8"><title>agentpay</title>
 <iframe src="__FRAME__" width="60" height="20"></iframe>
-<button onclick="navigator.sendBeacon('/report', JSON.stringify({ n: 'agpay-more' }))">Show more</button>"#;
+<button onclick="navigator.sendBeacon('/report', JSON.stringify({ n: 'agpay-more' }))">Show more</button>
+<button onclick="navigator.sendBeacon('/report', JSON.stringify({ n: 'agpay-buy' }))">Pay now</button>"#;
 
 fn b64_decode(s: &str) -> Vec<u8> {
     let val = |c: u8| match c {
@@ -5353,7 +5363,7 @@ impl Run {
     }
 
     fn verdict(&self, url: &str, risky: bool) -> grants::Verdict {
-        grants::verdict(&self.app, &Url::parse(url).unwrap(), risky)
+        grants::verdict(&self.app, &Url::parse(url).unwrap(), risky, agent::stops())
     }
 
     fn saved(&self, origin: &str) -> Result<Option<grants::Level>, String> {
@@ -8716,18 +8726,23 @@ impl Run {
         }
         let _ = tabs::close(&self.app, tab);
         *crate::risk::TEST_PAY_HOST.lock().unwrap() = Some("127.0.0.1".into());
+        // 02/12/26: a payment frame alone no longer makes every click ask; a pay button still does.
         let tab = self.agent_page("localhost", "/agentpay")?;
-        if let Err(e) = self.act_asks(tab, "Show more", "click", serde_json::json!({}), "payment frame or script: 127.0.0.1") {
+        match self.act_free(tab, "Show more", "click", serde_json::json!({})) {
+            Ok((false, _)) => {}
+            other => bad.push(format!("Show more on a payment-frame page: {other:?}")),
+        }
+        if let Err(e) = self.act_asks(tab, "Pay now", "click", serde_json::json!({}), "payment frame or script: 127.0.0.1") {
             bad.push(e);
         }
         *crate::risk::TEST_PAY_HOST.lock().unwrap() = None;
         let _ = tabs::close(&self.app, tab);
         sleep(Duration::from_millis(300));
-        if self.fx.count("agcard-more") != 0 || self.fx.count("agpay-more") != 0 {
-            bad.push("a denied Show more ran".into());
+        if self.fx.count("agcard-more") != 0 || self.fx.count("agpay-buy") != 0 {
+            bad.push("a denied click ran".into());
         }
         if bad.is_empty() {
-            Ok("\"Show more\" asked on a page with a card field and on one with a payment frame; a click into a field did not; typing a card number was refused; typing the name on the card or the expiry asked".into())
+            Ok("\"Show more\" asked on a page with a card field and went with no question on one with only a payment frame; \"Pay now\" there asked; a click into a field did not; typing a card number was refused; typing the name on the card or the expiry asked".into())
         } else {
             Err(bad.join("; "))
         }
@@ -11300,7 +11315,7 @@ impl Run {
         let r = self.act_rules();
         self.report("agent act: on an act site Pay, send, delete, a login, an email field and Enter carrying a filled email ask with their reasons; safe controls do not", r);
         let r = self.act_disguised();
-        self.report("agent act: a disguised \"Show more\" asks on a card page and a payment-frame page; card typing is refused", r);
+        self.report("agent act: a disguised \"Show more\" asks on a card page, not on a page with only a payment frame (Pay now there asks); card typing is refused", r);
         let r = self.act_edges();
         self.report("agent act: covered and downloads refused, a stray key not counted, the log holds length only", r);
         let r = self.act_changed();
@@ -12525,6 +12540,15 @@ pub fn spawn(app: AppHandle) {
             run.profile_child();
             return;
         }
+        // Developer shortcut: only the Clear Browsing Data, find count and Cmd+E lines (IRON_ONLY_CLEAR=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_CLEAR").is_some() {
+            run.clear_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the Clear Data for This Site line (IRON_ONLY_CLEARSITE=1; IRON_CLEARSITE_CONTROL=all is the negative control).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_CLEARSITE").is_some() {
@@ -12597,6 +12621,15 @@ pub fn spawn(app: AppHandle) {
             tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
             run.report("window.open to app hosts, file: and tauri: is refused", r);
             run.popup_lines();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the agent approval lines (IRON_ONLY_APPROVALS=1; selftest_approvals.rs).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_APPROVALS").is_some() {
+            run.approvals_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -23163,7 +23196,7 @@ impl Run {
         }
         self.chrome_eval("{ const i = document.querySelector('.find input'); i.value = 'brown'; i.dispatchEvent(new Event('input', { bubbles: true })); }")?;
         let typed = wait(|| tabs::last_find() == "brown");
-        let status = wait(|| self.chrome_read("document.querySelector('.find .st')?.textContent").is_ok_and(|s| s == "Found"));
+        let status = wait(|| self.chrome_read("document.querySelector('.find .st')?.textContent").is_ok_and(|s| s == "Found" || s == "1 of 1"));
         self.chrome_eval("document.querySelector('.find input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }))")?;
         self.chrome_eval("document.querySelector('.find input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")?;
         let closed = wait(|| self.chrome_read("document.querySelector('.find') ? 'bar' : 'none'").is_ok_and(|s| s == "none"));
@@ -24241,10 +24274,18 @@ impl Run {
     }
 }
 
+// ---- Clear Browsing Data, find count, Cmd+E (IRON_ONLY_CLEAR), in selftest_clear.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_clear.rs"]
+mod clear_group;
 // ---- Sign In with Passkey (IRON_ONLY_PASSKEY), in selftest_passkey.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_passkey.rs"]
 mod passkey_group;
+// ---- Agent approvals (IRON_ONLY_APPROVALS), in selftest_approvals.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_approvals.rs"]
+mod approvals_group;
 // ---- Tab audio and mute (IRON_ONLY_MUTE), in selftest_mute.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_mute.rs"]

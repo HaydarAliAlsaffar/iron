@@ -676,8 +676,11 @@
     var ce = el.isContentEditable === true;
     return {
       tag: t, me: fieldOf(el, true), role: roleOf(el), name: nameOf(el), icons: iconsOf(el),
+      // The visible text too: an aria-label ("Details") can hide what the button shows ("Pay $40").
+      // Never a field's text (that is its value).
+      text: !/^(textarea|select|input)$/.test(t) && !ce ? textOf(el, 100) : "",
       value: t === "input" && /^(button|submit|reset)$/.test(el.type) && !marked(el) ? W(el.value, 100) : "",
-      tokens: tokensOf(el), href: t === "a" ? abs(attr(el, "href")) : "",
+      tokens: tokensOf(el), href: t === "a" ? abs(attr(el, "href")) : (t === "iframe" || t === "frame") ? abs(attr(el, "src")) : "",
       editable: t === "textarea" || ce, field: t === "select" || (t === "input" && !/^(button|submit|reset|image)$/.test(el.type)) || t === "textarea" || ce,
       submit: submit, in_form: !!form, action: action, method: method, override_method: W(over, 20), submitter: sub,
       fields: fields, compose: compose, nearby: box ? textOf(box, 2000) : "",

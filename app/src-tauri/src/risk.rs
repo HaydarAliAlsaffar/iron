@@ -75,6 +75,9 @@ pub struct Facts {
     pub role: String,
     /// Accessible name (aria-label, labelledby, label, text), cut to 100.
     pub name: String,
+    /// The visible text (not for fields), cut to 100. Checked with the name: an aria-label can hide
+    /// what the button shows (02/12/26).
+    pub text: String,
     /// title, and the labels of child icons (alt, svg title, aria-label).
     pub icons: String,
     /// The value of a button-like input.
@@ -564,14 +567,24 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
     let mail = mail_host(host);
     let button_like = f.tag == "button" || f.role == "button" || (f.tag == "input" && matches!(f.me.t.as_str(), "submit" | "button" | "image" | "reset"));
     // Target words: name, icon labels, a button's value, id/class/name/data-* tokens.
-    let tw: Vec<String> = [&f.name, &f.icons, &f.value, &f.tokens].iter().flat_map(|s| words(s)).collect();
+    let tw: Vec<String> = [&f.name, &f.text, &f.icons, &f.value, &f.tokens].iter().flat_map(|s| words(s)).collect();
     // Where it goes: a link's address, or the form's action when it submits.
     let dest = if f.tag == "a" && !f.href.is_empty() { Some(("link", f.href.as_str())) } else if submits || enter_box { Some(("form", f.action.as_str())).filter(|(_, a)| !a.is_empty()) } else { None };
 
     // 2. Page payment signals.
     let mut pay_page: Vec<String> = vec![];
-    if let Some(h) = f.hosts.iter().find_map(|h| pay_host(h)) {
-        pay_page.push(format!("payment frame or script: {h}"));
+    // A payment provider's script or frame on the page (02/12/26, Ali: an embedded Stripe frame must
+    // not ask on every click). Alone it counts only for a submit, Enter, a click into the provider's
+    // frame, and a click on a button or link that reads as paying. Card fields, Apple Pay and a
+    // checkout address below still make every click ask.
+    let pay_script = f.hosts.iter().find_map(|h| pay_host(h));
+    let link_like = f.tag == "a" || f.role == "link";
+    let buy_control = (button_like || link_like) && find_word(&tw, &BUY_WORDS, &BUY_PARTS, &AR_BUY).is_some();
+    let into_pay_frame = matches!(f.tag.as_str(), "iframe" | "frame") && Url::parse(&f.href).ok().and_then(|u| u.host_str().and_then(pay_host)).is_some();
+    if let Some(h) = &pay_script {
+        if submits || enter || (click && (buy_control || into_pay_frame)) {
+            pay_page.push(format!("payment frame or script: {h}"));
+        }
     }
     if f.apple_pay {
         pay_page.push("Apple Pay button".into());
@@ -586,7 +599,7 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
     // ("Search orders" is not an order). A checkbox, radio, switch or select can mean what it says
     // ("Subscribe to the plan"), so its words are, and on a payment page every field's are.
     let toggle = choose || f.role == "switch" || f.tag == "select" || matches!(f.me.t.as_str(), "checkbox" | "radio");
-    let words_count = click && (!f.field || toggle || !pay_page.is_empty());
+    let words_count = click && (!f.field || toggle || !pay_page.is_empty() || pay_script.is_some());
     // Purchase: on a payment page, every click asks except one into a field; so does Enter.
     if (click && !f.field) || enter {
         for p in &pay_page {
@@ -597,7 +610,7 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
         if let Some(w) = find_word(&tw, &BUY_WORDS, &BUY_PARTS, &AR_BUY) {
             add(Kind::Purchase, format!("word: \"{w}\""));
         }
-        if amount(&f.name) || amount(&f.value) {
+        if amount(&f.name) || amount(&f.text) || amount(&f.value) {
             add(Kind::Purchase, "a price on the button".into());
         }
     }
@@ -695,7 +708,9 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
             add(Kind::Personal, "login form".into());
         }
     }
-    // A frame from the outside: Iron cannot see what a click or Enter in it does, so it asks.
+    // A frame from the outside: Iron cannot see what a click or Enter in it does, so it asks every
+    // time. The page's src attribute cannot prove which site the frame shows (a redirect, a later
+    // location change, srcdoc or a nested frame), so no grant covers it (02/12/26 review).
     if matches!(f.tag.as_str(), "iframe" | "frame") && (click || enter) {
         add(Kind::Send, "inside a frame Iron cannot look into".into());
     }
@@ -781,7 +796,12 @@ mod tests {
             ("choosing in a list whose form posts", Facts { in_form: true, method: "post".into(), action: "https://shop.test/prefs".into(), ..list("Arabic", "lang") }, SHOP, choose, vec![Send]),
             ("choosing in a list whose form goes to /checkout", Facts { in_form: true, method: "get".into(), action: "https://shop.test/checkout".into(), ..list("Two", "qty") }, SHOP, choose, vec![Purchase]),
             ("choosing a country is personal", Facts { me: Field { t: "select".into(), a: "country-name".into(), nm: "country".into(), ..Default::default() }, ..list("Lebanon", "country") }, SHOP, choose, vec![Personal]),
-            ("a click into a frame", Facts { tag: "iframe".into(), ..Default::default() }, SHOP, click, vec![Send]),
+            ("a click into a frame with no readable address", Facts { tag: "iframe".into(), ..Default::default() }, SHOP, click, vec![Send]),
+            // 02/12/26 review: a frame's src proves nothing, so every frame click asks.
+            ("a click into another site's frame asks every time", Facts { tag: "iframe".into(), href: "https://www.youtube.com/embed/x".into(), ..Default::default() }, SHOP, click, vec![Send]),
+            ("a click into a payment provider's frame", Facts { tag: "iframe".into(), href: "https://js.stripe.com/v3/elements".into(), ..Default::default() }, SHOP, click, vec![Send]),
+            ("a click into a frame with a data: address", Facts { tag: "iframe".into(), href: "data:text/html,x".into(), ..Default::default() }, SHOP, click, vec![Send]),
+            ("Enter into another site's frame", Facts { tag: "iframe".into(), href: "https://maps.example.org/".into(), ..Default::default() }, SHOP, Act::Type { enter: true }, vec![Send]),
             ("Enter into a frame", Facts { tag: "iframe".into(), ..Default::default() }, SHOP, Act::Type { enter: true }, vec![Send]),
             ("typing into a frame is not a click", Facts { tag: "iframe".into(), ..Default::default() }, SHOP, Act::Type { enter: false }, vec![]),
             ("a click into a closed custom element", Facts { tag: "shut-box".into(), opaque: true, ..Default::default() }, SHOP, click, vec![Send]),
@@ -801,7 +821,26 @@ mod tests {
             ("token placeOrder in camelCase", Facts { tokens: "placeOrderBtn".into(), ..button("Go") }, SHOP, click, vec![Purchase]),
             ("Show more on a page with a card field", card_page.clone(), SHOP, click, vec![Purchase]),
             ("a click into a field on a card page fills only", Facts { page_fields: card_page.page_fields.clone(), ..text_field(input("text", "note")) }, SHOP, click, vec![]),
-            ("Show more on a page with a Stripe frame", Facts { hosts: vec!["js.stripe.com".into()], ..button("Show more") }, SHOP, click, vec![Purchase]),
+            // 02/12/26: a payment script or frame alone no longer makes every click ask.
+            ("dropped: Show more on a page with a Stripe frame", Facts { hosts: vec!["js.stripe.com".into()], ..button("Show more") }, SHOP, click, vec![]),
+            ("dropped: a time slot on a booking page with Stripe", Facts { hosts: vec!["js.stripe.com".into()], ..button("08:00 AM") }, SHOP, click, vec![]),
+            ("dropped: a plain link on a page with PayPal", Facts { tag: "a".into(), role: "link".into(), name: "Menu".into(), href: "https://shop.test/menu".into(), hosts: vec!["www.paypalobjects.com".into()], ..Default::default() }, SHOP, click, vec![]),
+            ("a click into another site's frame on a Stripe page still asks (frame rule)", Facts { tag: "iframe".into(), href: "https://www.youtube.com/embed/x".into(), hosts: vec!["js.stripe.com".into()], ..Default::default() }, SHOP, click, vec![Send]),
+            // An aria-label can hide what the button shows: both are read.
+            ("kept: aria-label Details on a button that shows Pay $40", Facts { text: "Pay $40".into(), hosts: vec!["js.stripe.com".into()], ..button("Details") }, SHOP, click, vec![Purchase]),
+            ("kept: visible Details with aria-label Buy now", Facts { text: "Details".into(), hosts: vec!["js.stripe.com".into()], ..button("Buy now") }, SHOP, click, vec![Purchase]),
+            ("kept: visible text Delete under an aria-label Close", Facts { text: "Delete".into(), ..button("Close") }, SHOP, click, vec![Delete]),
+            ("dropped: aria-label Details and visible text 08:00 AM on a Stripe page", Facts { text: "08:00 AM".into(), hosts: vec!["js.stripe.com".into()], ..button("Details") }, SHOP, click, vec![]),
+            ("kept: a submit on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..submit("Next", "get", "https://shop.test/next") }, SHOP, click, vec![Purchase]),
+            ("kept: Enter on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..text_field(input("text", "note")) }, SHOP, Act::Type { enter: true }, vec![Purchase, Send]),
+            ("kept: a click into the Stripe frame", Facts { tag: "iframe".into(), href: "https://js.stripe.com/v3/elements".into(), hosts: vec!["js.stripe.com".into()], ..Default::default() }, SHOP, click, vec![Purchase]),
+            ("kept: Pay now on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..button("Pay now") }, SHOP, click, vec![Purchase]),
+            ("kept: Place order link on a Stripe page", Facts { tag: "a".into(), role: "link".into(), name: "Place order".into(), hosts: vec!["js.stripe.com".into()], ..Default::default() }, SHOP, click, vec![Purchase]),
+            ("kept: Subscribe on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..button("Subscribe") }, SHOP, click, vec![Purchase]),
+            ("kept: Confirm purchase on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..button("Confirm purchase") }, SHOP, click, vec![Purchase]),
+            ("kept: Show more on a Stripe page with a card field", Facts { hosts: vec!["js.stripe.com".into()], ..card_page.clone() }, SHOP, click, vec![Purchase]),
+            ("kept: Show more on a Stripe page with Apple Pay", Facts { hosts: vec!["js.stripe.com".into()], apple_pay: true, ..button("Show more") }, SHOP, click, vec![Purchase]),
+            ("kept: Show more on a Stripe checkout address", Facts { hosts: vec!["js.stripe.com".into()], ..button("Show more") }, "https://shop.test/checkout/step2", click, vec![Purchase]),
             ("Show more with an Apple Pay button", Facts { apple_pay: true, ..button("Show more") }, SHOP, click, vec![Purchase]),
             ("Show more on /checkout", button("Show more"), "https://shop.test/checkout/step2", click, vec![Purchase]),
             ("Show more on a checkout host", button("Show more"), "https://checkout.shop.test/x", click, vec![Purchase]),
