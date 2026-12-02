@@ -73,24 +73,39 @@ const TICK: Duration = Duration::from_secs(1);
 /// Instant does not (it is CLOCK_UPTIME_RAW on macOS). The wall clock is an extra "end early" signal
 /// only: it runs on in sleep as well, but can be set back or forward.
 #[derive(Clone, Copy, Debug)]
-struct Clock {
+pub(crate) struct Clock {
     /// None: the read failed.
     mono: Option<Duration>,
     wall: SystemTime,
 }
 
 impl Clock {
-    fn now() -> Clock {
+    pub(crate) fn now() -> Clock {
         Clock { mono: awake_or_asleep(), wall: SystemTime::now() }
     }
 
     /// How long since `self`, at `now`: the sleep-counting clock, or the wall clock if it says more.
-    /// A failed read at either end, or a wall clock set back to before `self`, counts as forever, so
-    /// a limit is never stretched (it ends early instead).
-    fn since(self, now: Clock) -> Duration {
+    /// A failed read at either end, a wall clock set back to before `self`, or a sleep-counting clock
+    /// that reads earlier than `self` (it should never go back), counts as forever, so a limit is
+    /// never stretched (it ends early instead).
+    pub(crate) fn since(self, now: Clock) -> Duration {
+        self.since_with_slack(now, Duration::ZERO)
+    }
+
+    /// `since`, but a wall clock set back by less than `slack` is ignored (the clock is put right a
+    /// little after a wake; the pairing's day limit must not end on that). A larger step back, a
+    /// failed read, or a sleep-counting clock that went back still count as forever.
+    pub(crate) fn since_with_slack(self, now: Clock, slack: Duration) -> Duration {
         let (Some(start), Some(end)) = (self.mono, now.mono) else { return Duration::MAX };
-        let wall = now.wall.duration_since(self.wall).unwrap_or(Duration::MAX);
-        end.saturating_sub(start).max(wall)
+        if end < start {
+            return Duration::MAX;
+        }
+        let wall = match now.wall.duration_since(self.wall) {
+            Ok(d) => d,
+            Err(e) if e.duration() < slack => Duration::ZERO,
+            Err(_) => return Duration::MAX,
+        };
+        (end - start).max(wall)
     }
 }
 
@@ -752,6 +767,20 @@ mod tests {
         // The wall clock was set back an hour: the wait counts as over.
         let back = Clock { mono: m(t0, secs(5)), wall: t0.wall - secs(3600) };
         assert_eq!(t0.since(back), Duration::MAX);
+        // The sleep-counting clock read earlier than the start (it should never): over, not zero.
+        let mono_back = Clock { mono: t0.mono.map(|d| d - Duration::from_millis(1)), wall: t0.wall + secs(1) };
+        assert_eq!(t0.since(mono_back), Duration::MAX);
+        // With slack (the pairing's day limit): a wall clock put back under the slack is ignored and
+        // the sleep-counting clock counts; at or past the slack, or the sleep-counting clock going
+        // back, still counts as over. Plain `since` keeps no slack.
+        let slack = secs(60);
+        let small = Clock { mono: m(t0, secs(600)), wall: t0.wall - secs(30) };
+        assert_eq!(t0.since_with_slack(small, slack), secs(600));
+        assert_eq!(t0.since(small), Duration::MAX);
+        let big = Clock { mono: m(t0, secs(600)), wall: t0.wall - secs(60) };
+        assert_eq!(t0.since_with_slack(big, slack), Duration::MAX);
+        assert_eq!(t0.since_with_slack(mono_back, slack), Duration::MAX);
+        assert_eq!(t0.since_with_slack(slept, slack), secs(660), "a forward wall clock still ends it early");
         let mut t = Table::default();
         let a = t.store_for(0, t0);
         assert_eq!(t.retire(idle_at(slept, IDLE)), vec![a], "idle by the wall clock while asleep");

@@ -13,8 +13,10 @@
 //!   answer Apple's id, or nothing goes on (fail closed).
 //! - One request at a time. Every call has a timeout. Usernames first (Apple's names-only ghost
 //!   search, no Touch ID); one password per call (Apple's helper asks Touch ID for it).
-//! - Lifetime: starts on the first request, stops after 5 min with no request, at screen lock,
-//!   sleep, quit and `lock()`. Iron killed: pipe EOF ends Chrome (spike 13 r). Each start gets its
+//! - Lifetime: starts on the first request, stops 24 h after its pairing (on a clock that counts
+//!   sleep), at quit and `lock()`, and after any odd answer. Not at idle, sleep or screen lock
+//!   (02/12/26): the pairing lives only in this Chrome's worker and Apple's helper process (nothing
+//!   to save and restore), so every stop costs Ali a new code. Iron killed: pipe EOF ends Chrome (spike 13 r). Each start gets its
 //!   own profile folder (apw-chrome-<n>, 0700), deleted at its stop. A booting Chrome is already
 //!   in LIVE, so a stop kills it too. One lifecycle lock (LIFE) covers each start's setup and each
 //!   stop from take to the last delete. The launch sweep (a leftover Chrome with our uid, Chrome's
@@ -42,7 +44,10 @@ const APPLE_MANIFEST: &str = "/Library/Google/Chrome/NativeMessagingHosts/com.ap
 const MANIFEST_NAME: &str = "com.apple.passwordmanager";
 const PROFILE: &str = "apw-chrome";
 const BRIDGE: &str = include_str!("apw_bridge.js");
-const IDLE: Duration = Duration::from_secs(5 * 60);
+/// How long one pairing lasts (Ali, 02/12/26: a code at most once a day).
+const PAIRED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// A wall clock put back by less than this (a correction after a wake) does not end a pairing.
+const WALL_SLACK: Duration = Duration::from_secs(60);
 const PAIR_LIMIT: Duration = Duration::from_secs(120);
 const WRONG_LIMIT: u32 = 3;
 const STEP: Duration = Duration::from_secs(15);
@@ -431,7 +436,11 @@ struct Live {
     strong: bool,
     /// The hello said canFillOneTimeCodes === true (step 4: cmd 16 and 17). Read once, like `strong`.
     codes: bool,
-    last: Instant,
+    /// When the pairing was made (None until then); `watch` stops the helper PAIRED_FOR later.
+    paired_at: Option<crate::hidden::Clock>,
+    /// When it finished booting (its spawn until then): an unpaired helper is over a code wait
+    /// plus one step later (`over`).
+    born: crate::hidden::Clock,
     ext: Option<crx::Unpacked>,
     profile: PathBuf,
 }
@@ -459,14 +468,12 @@ static QUIT: AtomicBool = AtomicBool::new(false);
 static LIFE: Mutex<bool> = Mutex::new(false);
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
-/// Call once in setup, on the main thread: remember the app, watch sleep and screen lock, and
-/// sweep what a crash left (off the main thread; a start waits for it).
+/// Call once in setup, on the main thread: remember the app and sweep what a crash left (off the main thread; a start waits for it).
 pub fn init(app: &AppHandle) {
     let _ = APP.set(app.clone());
     crate::mac::names::init(app);
     crate::mac::save::init(app);
     crate::confirm::pair_on_cancel(cancel_bar);
-    observe();
     std::thread::spawn(|| {
         let mut swept = guard(&LIFE);
         launch_sweep(&mut swept);
@@ -515,13 +522,13 @@ pub fn password(url: &str, username: &str) -> Result<Secret, &'static str> {
 /// never starts Chrome or shows the code bar): no such helper is STOPPED. OP is held from the
 /// look at LIVE to the check after the reply, so no other request can start, pair or swap the
 /// helper in between, and a stop meanwhile drops the reply (as in `request`). Blocks; never call
-/// it on the main thread. `touch`: the request counts as use for the idle timer (a pick does; a
-/// click on a field, which only shows names, does not).
-pub fn names_paired(url: &str, want: Option<u64>, touch: bool) -> Result<(Names, u64), &'static str> {
+/// it on the main thread. `_touch` has no effect since the idle stop went (02/12/26: a pairing
+/// lasts PAIRED_FOR whatever the use); kept so the callers in fill.rs, names.rs and save.rs stay as they are.
+pub fn names_paired(url: &str, want: Option<u64>, _touch: bool) -> Result<(Names, u64), &'static str> {
     let epoch = EPOCH.load(Ordering::SeqCst); // first, as in `usernames`
     let o = passwords::origin(url)?;
     let mut id = 0;
-    let n = request_on(epoch, touch, |_| paired(want), |h| {
+    let n = request_on(epoch, |_| paired(want), |h| {
         id = h.id;
         let v = bridge(h, "usernames", json!({"origin": o.as_str()}), request_limit(REQUEST))?;
         passwords::parse_names(v).map(|r| r.map(|(n, a)| Names(n, a))).map_err(|e| bad(e, "usernames"))
@@ -546,7 +553,7 @@ pub fn strong_paired(url: &str, want: u64) -> Result<(), &'static str> {
     let o = passwords::origin(url)?;
     // Always https (the selftest's http fixture is asked as https too, the bridge only takes https).
     let asked = format!("https://{}", o.as_str().split_once("://").map_or("", |(_, r)| r));
-    request_on(epoch, true, |_| paired(Some(want)).and_then(|h| if strong_cap(want) { Ok(h) } else { Err(STOPPED) }), |h| {
+    request_on(epoch, |_| paired(Some(want)).and_then(|h| if strong_cap(want) { Ok(h) } else { Err(STOPPED) }), |h| {
         let v = bridge(h, "strong", json!({"origin": asked}), request_limit(REQUEST))?;
         passwords::parse_step(v).map_err(|e| bad(e, "strong"))
     })
@@ -562,11 +569,11 @@ pub fn codes_cap(id: u64) -> bool {
 /// origin (cmd 16; any code in the reply is dropped inside the worker), from the paired helper
 /// only, as `names_paired` (never a start or pairing; refused unless its hello said
 /// canFillOneTimeCodes). `apple_asks`: the reply's RequiresUserAuthenticationToFill.
-pub fn codes_paired(url: &str, want: Option<u64>, touch: bool) -> Result<(Names, u64), &'static str> {
+pub fn codes_paired(url: &str, want: Option<u64>, _touch: bool) -> Result<(Names, u64), &'static str> {
     let epoch = EPOCH.load(Ordering::SeqCst);
     let o = passwords::origin(url)?;
     let mut id = 0;
-    let n = request_on(epoch, touch, |_| paired(want).and_then(|h| if codes_cap(h.id) { Ok(h) } else { Err(STOPPED) }), |h| {
+    let n = request_on(epoch, |_| paired(want).and_then(|h| if codes_cap(h.id) { Ok(h) } else { Err(STOPPED) }), |h| {
         id = h.id;
         let v = bridge(h, "codes", json!({"origin": o.as_str()}), request_limit(REQUEST))?;
         passwords::parse_names(v).map(|r| r.map(|(n, a)| Names(n, a))).map_err(|e| bad(e, "codes"))
@@ -584,7 +591,7 @@ pub fn code_paired(url: &str, username: &str, want: u64) -> Result<Secret, &'sta
     if username.len() > passwords::MAX_NAME {
         return Err(NO_OTP);
     }
-    request_on(epoch, true, |_| paired(Some(want)).and_then(|h| if codes_cap(want) { Ok(h) } else { Err(STOPPED) }), |h| {
+    request_on(epoch, |_| paired(Some(want)).and_then(|h| if codes_cap(want) { Ok(h) } else { Err(STOPPED) }), |h| {
         let mut v = bridge(h, "code", json!({"origin": o.as_str(), "username": username}), request_limit(PASSWORD_REQUEST))?;
         // The bridge adds Apple's odd STATUS to a "no code" refusal: log the number only.
         if let Some(s) = v.as_object_mut().filter(|m| m.get("ok") == Some(&Value::Bool(false))).and_then(|m| m.remove("status")) {
@@ -605,7 +612,7 @@ pub fn save_paired(url: &str, user: &str, pw: Secret, want: u64) -> Result<(), &
     if user.is_empty() || user.len() > passwords::MAX_NAME || pw.expose().is_empty() || pw.expose().len() > passwords::MAX_SECRET {
         return Err(crate::mac::save::SAVE_FAILED);
     }
-    request_on(epoch, true, |_| paired(Some(want)), move |h| {
+    request_on(epoch, |_| paired(Some(want)), move |h| {
         let mut a = serde_json::Map::new();
         a.insert("origin".into(), Value::String(o.as_str().to_string()));
         a.insert("username".into(), Value::String(user.to_string()));
@@ -613,12 +620,6 @@ pub fn save_paired(url: &str, user: &str, pw: Secret, want: u64) -> Result<(), &
         let v = bridge(h, "save", Value::Object(a), request_limit(REQUEST))?;
         passwords::parse_step(v).map_err(|e| bad(e, "save"))
     })
-}
-
-/// Selftest: when the live helper was last used (its idle timer).
-#[cfg(feature = "selftest")]
-pub fn test_last() -> Option<Instant> {
-    guard(&LIVE).as_ref().map(|l| l.last)
 }
 
 /// The one password for `username` from helper `want` only, under the same rules as `names_paired`
@@ -629,13 +630,14 @@ pub fn password_paired(url: &str, username: &str, want: u64) -> Result<Secret, &
     if username.len() > passwords::MAX_NAME {
         return Err(NO_LOGIN);
     }
-    request_on(epoch, true, |_| paired(Some(want)), |h| {
+    request_on(epoch, |_| paired(Some(want)), |h| {
         let v = bridge(h, "password", json!({"origin": o.as_str(), "username": username}), request_limit(PASSWORD_REQUEST))?;
         passwords::parse_password(v).map_err(|e| bad(e, "password"))
     })
 }
 
-/// The live, booted, paired helper's id, if there is one. Never waits: a held LIVE is None (the
+/// The live, booted, paired helper's id, if there is one and it is not past its life (`over`:
+/// the names cache is read with no OP, so this is where the day limit holds for it). Never waits: a held LIVE is None (the
 /// main thread asks this on a page click).
 pub fn paired_id() -> Option<u64> {
     paired_now().ok().flatten()
@@ -646,7 +648,7 @@ pub fn paired_id() -> Option<u64> {
 pub fn paired_now() -> Result<Option<u64>, ()> {
     for _ in 0..20 {
         if let Ok(g) = LIVE.try_lock() {
-            return Ok(g.as_ref().filter(|l| l.paired && l.booted && !l.cdp.is_dead()).map(|l| l.id));
+            return Ok(g.as_ref().filter(|l| l.paired && l.booted && !l.cdp.is_dead() && !over(l)).map(|l| l.id));
         }
         std::thread::yield_now();
     }
@@ -658,12 +660,12 @@ fn paired(want: Option<u64>) -> Result<H, &'static str> {
     if QUIT.load(Ordering::SeqCst) {
         return Err(STOPPED);
     }
-    guard(&LIVE).as_ref().filter(|l| l.paired && l.booted && !l.cdp.is_dead() && want.is_none_or(|w| w == l.id)).map(Live::handles).ok_or(STOPPED)
+    guard(&LIVE).as_ref().filter(|l| l.paired && l.booted && !l.cdp.is_dead() && !over(l) && want.is_none_or(|w| w == l.id)).map(Live::handles).ok_or(STOPPED)
 }
 
-/// Is a paired helper running? (The key button's dot.)
+/// Is a paired helper running, not past its life? (The key button's dot, the Lock item.)
 pub fn is_paired() -> bool {
-    guard(&LIVE).as_ref().is_some_and(|l| l.paired)
+    guard(&LIVE).as_ref().is_some_and(|l| l.paired && !over(l))
 }
 
 /// Tell the chrome whether a paired helper runs now (the key button's dot), and the field menu
@@ -677,7 +679,8 @@ fn tell_paired() {
     }
 }
 
-/// "Lock passwords", screen lock, sleep: stop the helper now. A start under way is thrown away.
+/// "Lock passwords" (the key menu, the Passwords menu, pw_lock): stop the helper now, so the next
+/// use asks a new code. A start under way is thrown away.
 pub fn lock() {
     stop_if(None);
 }
@@ -697,12 +700,12 @@ fn bad(e: &'static str, what: &str) -> CallErr {
 /// not a plain "no login" stops the helper (fail closed): the next click starts fresh.
 /// `epoch` is EPOCH as the public call began.
 fn request<T>(epoch: u64, f: impl FnOnce(&H) -> Result<Result<T, Refused>, CallErr>) -> Result<T, &'static str> {
-    request_on(epoch, true, ready, f)
+    request_on(epoch, ready, f)
 }
 
 /// `request` with the helper from `get` (`ready`: start and pair if needed; `paired`: only the
-/// paired one), taken under OP. `touch`: restart the helper's idle timer.
-fn request_on<T>(epoch: u64, touch: bool, get: impl FnOnce(u64) -> Result<H, &'static str>, f: impl FnOnce(&H) -> Result<Result<T, Refused>, CallErr>) -> Result<T, &'static str> {
+/// paired one), taken under OP.
+fn request_on<T>(epoch: u64, get: impl FnOnce(u64) -> Result<H, &'static str>, f: impl FnOnce(&H) -> Result<Result<T, Refused>, CallErr>) -> Result<T, &'static str> {
     if objc2::MainThreadMarker::new().is_some() {
         return Err(STOPPED);
     }
@@ -718,20 +721,25 @@ fn request_on<T>(epoch: u64, touch: bool, get: impl FnOnce(u64) -> Result<H, &'s
         stop_if(Some(h.id));
         return Err(STOPPED);
     }
+    // The day limit, right before the send (the target check above can take a while).
+    if expired(h.id) {
+        crate::crumbs::note("passwords", "the pairing ran out before the request, stopping the helper");
+        stop_if(Some(h.id));
+        return Err(STOPPED);
+    }
     let r = f(&h);
     // A lock while the reply was on its way: the value is dropped (Secret and Names wipe
     // themselves) and nothing is given.
-    let live = match guard(&LIVE).as_mut().filter(|l| l.id == h.id) {
-        Some(l) => {
-            if touch {
-                l.last = Instant::now();
-            }
-            EPOCH.load(Ordering::SeqCst) == epoch
-        }
-        None => false,
-    };
+    let live = still(h.id) && EPOCH.load(Ordering::SeqCst) == epoch;
     if !live {
         drop(r);
+        return Err(STOPPED);
+    }
+    // The limit passed while the reply was on its way: dropped the same way, and the helper stops.
+    if expired(h.id) {
+        drop(r);
+        crate::crumbs::note("passwords", "the pairing ran out during the request, reply dropped, stopping the helper");
+        stop_if(Some(h.id));
         return Err(STOPPED);
     }
     let out = match r {
@@ -766,7 +774,8 @@ fn ready(epoch: u64) -> Result<H, &'static str> {
     if QUIT.load(Ordering::SeqCst) {
         return Err(STOPPED);
     }
-    let cur = guard(&LIVE).as_ref().map(|l| (l.handles(), l.paired, l.cdp.is_dead() || !l.booted));
+    // A helper past its life (`over`) is replaced like a dead one: this click asks a new code.
+    let cur = guard(&LIVE).as_ref().map(|l| (l.handles(), l.paired, l.cdp.is_dead() || !l.booted || over(l)));
     let (h, paired) = match cur {
         Some((h, p, false)) => (h, p),
         Some((h, _, true)) => {
@@ -912,7 +921,7 @@ fn start(epoch: u64) -> Result<H, &'static str> {
     let (cdp, ext) = {
         let mut life = guard(&LIFE);
         launch_sweep(&mut life);
-        // A stop since this request began (lock, sleep, quit) wins: no Chrome starts.
+        // A stop since this request began (lock, quit) wins: no Chrome starts.
         if EPOCH.load(Ordering::SeqCst) != epoch || QUIT.load(Ordering::SeqCst) {
             return Err(STOPPED);
         }
@@ -937,7 +946,7 @@ fn start(epoch: u64) -> Result<H, &'static str> {
             }
         };
         // In LIVE before LIFE is let go: from here every stop finds and kills this Chrome.
-        let live = Live { id, cdp: cdp.clone(), child, booted: false, sess: String::new(), global: String::new(), worker: String::new(), paired: false, strong: false, codes: false, last: Instant::now(), ext: None, profile };
+        let live = Live { id, cdp: cdp.clone(), child, booted: false, sess: String::new(), global: String::new(), worker: String::new(), paired: false, strong: false, codes: false, paired_at: None, born: crate::hidden::Clock::now(), ext: None, profile };
         let mut g = guard(&LIVE);
         if g.is_some() {
             // Not reachable under OP; fail closed anyway.
@@ -952,7 +961,7 @@ fn start(epoch: u64) -> Result<H, &'static str> {
     let mut g = guard(&LIVE);
     let h = match (booted, g.as_mut().filter(|l| l.id == id)) {
         (Ok((sess, global, worker, strong, codes)), Some(l)) => {
-            (l.booted, l.sess, l.global, l.worker, l.strong, l.codes, l.ext, l.last) = (true, sess, global, worker, strong, codes, Some(ext), Instant::now());
+            (l.booted, l.sess, l.global, l.worker, l.strong, l.codes, l.ext, l.born) = (true, sess, global, worker, strong, codes, Some(ext), crate::hidden::Clock::now());
             l.handles()
         }
         (r, l) => {
@@ -1127,12 +1136,12 @@ fn request_limit(normal: Duration) -> Duration {
     normal
 }
 
-fn idle_limit() -> Duration {
+fn paired_for() -> Duration {
     #[cfg(feature = "selftest")]
-    if let ms @ 1.. = test::IDLE_MS.load(Ordering::SeqCst) {
+    if let ms @ 1.. = test::PAIRED_MS.load(Ordering::SeqCst) {
         return Duration::from_millis(ms);
     }
-    IDLE
+    PAIRED_FOR
 }
 
 /// Pairing: ask Apple for a challenge (macOS shows a code), show the code bar, send what Ali types.
@@ -1179,7 +1188,7 @@ fn pair(h: &H) -> Result<(), &'static str> {
             Some("SessionKeySet") => {
                 let mut g = guard(&LIVE);
                 break match g.as_mut().filter(|l| l.id == h.id) {
-                    Some(l) => match crate::confirm::pair_commit(bar, || (l.paired, l.last) = (true, Instant::now())) {
+                    Some(l) => match crate::confirm::pair_commit(bar, || (l.paired, l.paired_at) = (true, Some(crate::hidden::Clock::now()))) {
                         true => Ok(()),
                         false => Err(CANCELLED),
                     },
@@ -1216,25 +1225,46 @@ fn cancel_bar(id: u64) {
     stop_if(Some(id));
 }
 
+/// Is helper `l` past its life? PAIRED_FOR after its pairing, or, never paired, the code wait plus
+/// one step after it booted. On the clock that counts sleep (`hidden::Clock`; a failed read, a
+/// sleep-counting clock that went back, or a wall clock put back by WALL_SLACK or more counts as over). The watcher stops such a helper once no request runs, and
+/// every request checks it too (under OP, before it sends and before it gives a reply), so a
+/// request that wins OP after a wake, or runs across the limit, gives nothing.
+fn over(l: &Live) -> bool {
+    let now = crate::hidden::Clock::now();
+    match l.paired_at {
+        Some(t) => t.since_with_slack(now, WALL_SLACK) >= paired_for(),
+        None => l.born.since_with_slack(now, WALL_SLACK) >= pair_limit() + STEP,
+    }
+}
+
+/// `over` for helper `id`; a helper that is gone counts as over.
+fn expired(id: u64) -> bool {
+    guard(&LIVE).as_ref().filter(|l| l.id == id).is_none_or(over)
+}
+
 /// One thread per helper: the worker keep-alive (an idle MV3 worker drops a half-done handshake
-/// within seconds, apwlib's finding), the idle stop, and the reap of a helper whose pipe died.
+/// within seconds, apwlib's finding), the stop PAIRED_FOR after the pairing (on a clock that counts
+/// sleep: Instant does not), and the reap of a helper whose pipe died. A helper still unpaired
+/// past the code wait with no request running (pairing runs under OP, so only a pairing that
+/// never finished) is stopped too: the old idle stop used to catch that one.
 fn watch(h: H) {
     let mut poke = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(100));
-        let Some((last, dead)) = guard(&LIVE).as_ref().filter(|l| l.id == h.id).map(|l| (l.last, l.cdp.is_dead())) else { return };
+        let Some((since, dead, over)) = guard(&LIVE).as_ref().filter(|l| l.id == h.id).map(|l| (l.paired_at, l.cdp.is_dead(), over(l))) else { return };
         if dead {
             return stop_if(Some(h.id));
         }
-        if last.elapsed() >= idle_limit() {
-            // Not while a request runs: it touches `last` when it ends.
+        if over {
+            // Not while a request runs: it ends first, then this stop.
             let op = match OP.try_lock() {
                 Ok(g) => Some(g),
                 Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()), // as request() does
                 Err(std::sync::TryLockError::WouldBlock) => None,
             };
             if let Some(op) = op {
-                crate::crumbs::note("passwords", "idle, stopping the helper");
+                crate::crumbs::note("passwords", if since.is_some() { "the pairing is a day old, stopping the helper" } else { "never paired, stopping the helper" });
                 let life = guard(&LIFE);
                 let l = take(Some(h.id));
                 drop(op); // a new request may start now; its start waits on LIFE for this shutdown
@@ -1251,7 +1281,7 @@ fn watch(h: H) {
 }
 
 /// Stop the helper (only helper `id`, if given), from take to the last delete under LIFE. A stop of
-/// every helper (lock, sleep, quit: `None`) bumps EPOCH even with no helper, so a request under way
+/// every helper (lock, quit: `None`) bumps EPOCH even with no helper, so a request under way
 /// starts nothing. A stop of one helper by id does not: it is the request's own cleanup (a dead or
 /// failed helper) or Cancel's, and never concerns a start that has not begun. Returns once Chrome
 /// is gone (quit relies on it).
@@ -1261,7 +1291,7 @@ fn stop_if(id: Option<u64>) {
 }
 
 fn take(id: Option<u64>) -> Option<Live> {
-    // Every stop (lock, sleep, quit, a dead or failed helper) forgets the field menu's names and
+    // Every stop (lock, quit, the day limit, a dead or failed helper) forgets the field menu's names and
     // every login snapshot waiting for its Save bar.
     crate::mac::names::clear_cache();
     crate::mac::save::clear();
@@ -1416,34 +1446,6 @@ fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
     (out.len() == argc as usize).then_some(out)
 }
 
-// ---- sleep and screen lock ----
-
-/// Lock on sleep (NSWorkspace's own center) and on screen lock (the distributed
-/// com.apple.screenIsLocked). The blocks only start a thread: a stop can wait up to 2 s.
-fn observe() {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::msg_send;
-    use objc2_foundation::NSString;
-    let on = block2::RcBlock::new(|_n: *mut AnyObject| {
-        std::thread::spawn(lock);
-    });
-    let nil: *const AnyObject = std::ptr::null();
-    // SAFETY: documented Foundation and AppKit calls with the types Apple documents. Each center
-    // copies the block and keeps the observer until the app ends (never removed).
-    unsafe {
-        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
-        let nc: Retained<AnyObject> = msg_send![&*ws, notificationCenter];
-        let name = NSString::from_str("NSWorkspaceWillSleepNotification");
-        let _: *mut AnyObject = msg_send![&*nc, addObserverForName: &*name, object: nil, queue: nil, usingBlock: &*on];
-        if let Some(cls) = AnyClass::get(c"NSDistributedNotificationCenter") {
-            let dc: Retained<AnyObject> = msg_send![cls, defaultCenter];
-            let name = NSString::from_str("com.apple.screenIsLocked");
-            let _: *mut AnyObject = msg_send![&*dc, addObserverForName: &*name, object: nil, queue: nil, usingBlock: &*on];
-        }
-    }
-}
-
 // ---- selftest seams (never in a normal build) ----
 
 #[cfg(feature = "selftest")]
@@ -1452,8 +1454,8 @@ pub mod test {
     /// The program started as Chrome (the selftest's fake), and Apple's manifest.
     pub static CHROME: Mutex<Option<PathBuf>> = Mutex::new(None);
     pub static MANIFEST: Mutex<Option<PathBuf>> = Mutex::new(None);
-    /// Shorter idle, pairing and request limits (0: the real 5 min, 120 s and 25 s).
-    pub static IDLE_MS: AtomicU64 = AtomicU64::new(0);
+    /// Shorter pairing life, code wait and request limits (0: the real 24 h, 120 s and 25 s).
+    pub static PAIRED_MS: AtomicU64 = AtomicU64::new(0);
     pub static PAIR_MS: AtomicU64 = AtomicU64::new(0);
     pub static REQUEST_MS: AtomicU64 = AtomicU64::new(0);
     /// A pause inside each shutdown, after the kill and before the deletes (a slow stop).
@@ -1539,13 +1541,14 @@ pub mod test {
         data_dir().map(|d| recover(&chrome_path(), &d)).unwrap_or(0)
     }
 
-    /// Post the sleep notification on NSWorkspace's own center (in this process only).
+    /// Post the sleep notification on NSWorkspace's own center (in this process only). Since 02/12/26
+    /// nothing in Iron stops the helper on it; the selftest posts it to prove that.
     pub fn post_sleep() {
         use objc2::msg_send;
         use objc2::rc::Retained;
         use objc2::runtime::AnyObject;
         let nil: *const AnyObject = std::ptr::null();
-        // SAFETY: the same center and name `observe` uses; posting is synchronous on this thread.
+        // SAFETY: a documented AppKit center and name; posting is synchronous on this thread.
         unsafe {
             let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
             let nc: Retained<AnyObject> = msg_send![&*ws, notificationCenter];

@@ -221,6 +221,12 @@ impl Fake {
         if let Some(ms) = self.mode["delay"][f].as_u64() {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
+        // `<name>.reject` (made while this fake runs): Apple's helper drops the session. The next
+        // request gets Apple's error STATUS ("helper error") while the worker still says SessionKeySet.
+        if !["info", "challenge", "pin"].contains(&f) && std::fs::remove_file(self.rec.with_extension("reject")).is_ok() {
+            note(&self.rec, json!({"ev": "rejected"}));
+            return json!({"ok": false, "error": "helper error"});
+        }
         let logins = self.mode["logins"].as_array().cloned().unwrap_or_default();
         // The selftest's fill lines ask for the fixture's http://127.0.0.1:<port> (passwords::TEST_HTTP).
         let host = a["origin"].as_str().and_then(|o| o.strip_prefix("https://").or_else(|| o.strip_prefix("http://127.0.0.1:").map(|_| &o[7..]))).map(str::to_string);

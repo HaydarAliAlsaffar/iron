@@ -15299,12 +15299,18 @@ impl Run {
         self.report("passwords: Cancel on the code bar stops the helper", r);
         let r = Self::pw_no_code(&fk);
         self.report("passwords: no code within the limit (test timer) stops the helper", r);
-        let r = Self::pw_idle(&fk);
-        self.report("passwords: idle stop after the limit (test timer)", r);
+        let r = Self::pw_day(&fk);
+        self.report("passwords: a pairing lasts the day limit from the pairing (test timer), use does not stretch it, and no code is asked inside it; after it the next request asks a code", r);
+        let r = Self::pw_day_reply(&fk);
+        self.report("passwords: a reply that comes after the day limit is dropped and the helper stops (control: a reply before the limit gives the names)", r);
         let r = Self::pw_lock(&fk);
         self.report("passwords: lock stops the helper at once, and the next request pairs again", r);
         let r = Self::pw_sleep(&fk);
-        self.report("passwords: the sleep notification stops the helper", r);
+        self.report("passwords: the sleep notification keeps the pairing and the next request needs no code (control: after a lock it asks one)", r);
+        let r = Self::pw_never_paired(&fk);
+        self.report("passwords: a helper that never paired is stopped after the code wait plus one step, with no request running", r);
+        let r = Self::pw_rejected(&fk);
+        self.report("passwords: a session Apple rejects stops the helper with nothing given, and the next request asks a new code (control: no code before the reject)", r);
         let r = Self::pw_eof(&fk);
         self.report("passwords: pipe EOF: with only Iron's end closed (no kill) the fake Chrome exits within 2 s", r);
         let r = Self::pw_wrong_id(&fk, &data);
@@ -15348,7 +15354,7 @@ impl Run {
         apw::lock();
         *at::CHROME.lock().unwrap() = None;
         *at::MANIFEST.lock().unwrap() = None;
-        at::IDLE_MS.store(0, Ordering::SeqCst);
+        at::PAIRED_MS.store(0, Ordering::SeqCst);
         at::PAIR_MS.store(0, Ordering::SeqCst);
         at::REQUEST_MS.store(0, Ordering::SeqCst);
         at::SHUT_DELAY_MS.store(0, Ordering::SeqCst);
@@ -15576,23 +15582,35 @@ impl Run {
         }
     }
 
-    fn pw_idle(fk: &PwFake) -> Result<String, String> {
-        use crate::mac::apw::test as at;
-        pw_pair(fk)?;
-        let pid = pw_helper_pid()?;
-        at::IDLE_MS.store(1500, Ordering::SeqCst);
-        let t0 = Instant::now();
-        sleep(Duration::from_millis(500));
-        let early = at::live().is_some();
-        let stopped = wait_for(Duration::from_secs(6), || at::live().is_none()).is_some();
-        let took = t0.elapsed();
-        at::IDLE_MS.store(0, Ordering::SeqCst);
-        // The stop finishes off the request path: Chrome reaped, then the profile deleted.
-        let deleted = wait_for(Duration::from_secs(3), || at::profiles_left() == 0).is_some();
-        match (early, stopped, pw_gone(pid), !deleted) {
-            (true, true, true, false) => Ok(format!("still running at 0.5 s, stopped after {} ms (limit 1500), profile deleted", took.as_millis())),
-            (e, s, g, p) => Err(format!("running early {e}, stopped {s}, gone {g}, profile left {p}")),
-        }
+    /// A pairing lasts the day limit (3 s here) from the pairing, whatever the use: a request at 2 s
+    /// needs no code (control) and does not move the end; after the end the next request asks a code.
+    fn pw_day(fk: &PwFake) -> Result<String, String> {
+        use crate::mac::apw::{self, test as at};
+        apw::lock();
+        at::PAIRED_MS.store(3000, Ordering::SeqCst);
+        let r = (|| {
+            pw_pair(fk)?;
+            let t0 = Instant::now();
+            let pid = pw_helper_pid()?;
+            let c0 = fk.calls("challenge");
+            sleep(Duration::from_millis(2000));
+            let used = pw_ask(fk.url()).join().map_err(|_| "panicked".to_string())?;
+            let same = at::live().map(|(p, _)| p) == Some(pid);
+            let stopped = wait_for(Duration::from_secs(5), || at::live().is_none()).is_some();
+            let took = t0.elapsed().as_millis();
+            // The stop finishes off the request path: Chrome reaped, then the profile deleted.
+            let deleted = wait_for(Duration::from_secs(3), || at::profiles_left() == 0).is_some();
+            let gone = pw_gone(pid);
+            let c1 = fk.calls("challenge");
+            let again = pw_pair(fk);
+            match (used, c1 - c0, same, stopped, (2700..4500).contains(&took), deleted, gone, again, fk.calls("challenge") - c1) {
+                (Ok(n), 0, true, true, true, true, true, Ok(_), 1) if n == [fk.user.clone()] => Ok(format!("a request at 2 s needed no code; stopped {took} ms after the pairing (limit 3000, not moved by use), profile deleted; the next request asked a new code")),
+                g => Err(format!("(use at 2 s, its new challenges, same helper, stopped, stop time ok, profile deleted, gone, next request, its new challenges) {g:?}, took {took} ms")),
+            }
+        })();
+        at::PAIRED_MS.store(0, Ordering::SeqCst);
+        apw::lock();
+        r
     }
 
     fn pw_lock(fk: &PwFake) -> Result<String, String> {
@@ -15610,17 +15628,107 @@ impl Run {
         }
     }
 
+    /// The day limit at the request boundary (limit 5 s, every names reply 2 s late): a request that
+    /// ends before the limit gives its names (control); one sent before the limit whose reply comes
+    /// after it gives nothing, and the helper stops (the watcher waits for OP, so only the request's
+    /// own check can catch this).
+    fn pw_day_reply(fk: &PwFake) -> Result<String, String> {
+        use crate::mac::apw::{self, test as at};
+        apw::lock();
+        fk.set_mode_with(None, &[], serde_json::json!({"delay": {"usernames": 2000}}))?;
+        at::PAIRED_MS.store(5000, Ordering::SeqCst);
+        let r = (|| {
+            pw_pair(fk)?; // its own names reply lands about 2 s after the pairing
+            let pid = pw_helper_pid()?;
+            let control = pw_ask(fk.url()).join().map_err(|_| "panicked".to_string())?; // ends about 4 s in
+            let u0 = fk.calls("usernames");
+            let late = pw_ask(fk.url()).join().map_err(|_| "panicked".to_string())?; // sent about 4 s in, reply about 6 s
+            let sent = fk.calls("usernames") - u0;
+            let stopped = at::live().is_none() && pw_gone(pid);
+            match (control, late, sent, stopped) {
+                (Ok(n), Err(apw::STOPPED), 1, true) if n == [fk.user.clone()] => Ok("a reply before the limit gave the names; a request sent before the limit whose reply came after it gave STOPPED and nothing, and the helper stopped".into()),
+                g => Err(format!("(request ending before the limit, request whose reply came after it, sent to the helper, helper stopped) {g:?}")),
+            }
+        })();
+        at::PAIRED_MS.store(0, Ordering::SeqCst);
+        apw::lock();
+        fk.set_mode(None)?;
+        r
+    }
+
+    /// A helper that never paired (started with no pairing and no request) is stopped once the code
+    /// wait (200 ms here) plus one step (15 s) has passed. Control: it is still there at 1 s.
+    fn pw_never_paired(fk: &PwFake) -> Result<String, String> {
+        use crate::mac::apw::{self, test as at};
+        apw::lock();
+        at::PAIR_MS.store(200, Ordering::SeqCst);
+        let c0 = fk.calls("challenge");
+        let r = (|| {
+            at::start_only()?;
+            let pid = pw_helper_pid()?;
+            let t0 = Instant::now();
+            sleep(Duration::from_millis(1000));
+            let early = at::live() == Some((pid, false));
+            let stopped = wait_for(Duration::from_secs(25), || at::live().is_none()).is_some();
+            let took = t0.elapsed().as_millis();
+            match (early, stopped, pw_gone(pid), fk.calls("challenge") - c0) {
+                (true, true, true, 0) if took >= 14000 => Ok(format!("unpaired and idle: still there at 1 s, stopped after {took} ms (code wait 200 ms plus one 15 s step)")),
+                g => Err(format!("(there at 1 s, stopped, gone, new challenges) {g:?} after {took} ms")),
+            }
+        })();
+        at::PAIR_MS.store(0, Ordering::SeqCst);
+        apw::lock();
+        r
+    }
+
+    /// Sleep no longer ends a pairing (02/12/26): the same helper stays and the next request needs no
+    /// code. Control: after a lock in the same setup the next request does ask one.
     fn pw_sleep(fk: &PwFake) -> Result<String, String> {
-        use crate::mac::apw::test as at;
+        use crate::mac::apw::{self, test as at};
         if at::live().is_none() {
             pw_pair(fk)?;
         }
         let pid = pw_helper_pid()?;
+        let c0 = fk.calls("challenge");
         at::post_sleep();
-        let stopped = wait_for(Duration::from_secs(4), || at::live().is_none()).is_some();
-        match (stopped, pw_gone(pid)) {
-            (true, true) => Ok("stopped".into()),
-            (s, g) => Err(format!("stopped {s}, gone {g}")),
+        sleep(Duration::from_millis(1500));
+        let kept = at::live() == Some((pid, true));
+        let after = pw_ask(fk.url()).join().map_err(|_| "panicked".to_string())?;
+        let c1 = fk.calls("challenge");
+        apw::lock();
+        let control = pw_pair(fk);
+        let c2 = fk.calls("challenge");
+        apw::lock();
+        match (kept, after, c1 - c0, control, c2 - c1) {
+            (true, Ok(n), 0, Ok(_), 1) if n == [fk.user.clone()] => Ok("same paired helper 1.5 s after the sleep notification, the next request needed no code; control: after a lock the next request asked one".into()),
+            g => Err(format!("(kept, request after sleep, its new challenges, control after lock, its new challenges) {g:?}")),
+        }
+    }
+
+    /// Apple drops the session (the fake's reject switch: an error STATUS while the worker still
+    /// says SessionKeySet): that request stops the helper and gives nothing, and the next one asks a
+    /// new code. Control: the request before the switch needed no code.
+    fn pw_rejected(fk: &PwFake) -> Result<String, String> {
+        use crate::mac::apw::{self, test as at};
+        if at::live().is_none() {
+            pw_pair(fk)?;
+        }
+        let pid = pw_helper_pid()?;
+        let c0 = fk.calls("challenge");
+        let before = pw_ask(fk.url()).join().map_err(|_| "panicked".to_string())?;
+        let c1 = fk.calls("challenge");
+        let flag = fk.rec.with_extension("reject");
+        std::fs::write(&flag, b"").map_err(|e| e.to_string())?;
+        let rejected = pw_ask(fk.url()).join().map_err(|_| "panicked".to_string())?;
+        let _ = std::fs::remove_file(&flag);
+        let seen = fk.count("rejected");
+        let stopped = at::live().is_none() && pw_gone(pid);
+        let next = pw_pair(fk);
+        let c2 = fk.calls("challenge");
+        apw::lock();
+        match (before, c1 - c0, rejected, seen > 0, stopped, next, c2 - c1) {
+            (Ok(_), 0, Err(apw::STOPPED), true, true, Ok(n), 1) if n == [fk.user.clone()] => Ok("before: no code needed; the rejected request gave STOPPED and nothing, the helper stopped; the next request asked a new code and paired".into()),
+            g => Err(format!("(before, its new challenges, rejected request, fake saw the reject, helper stopped, next request, its new challenges) {g:?}")),
         }
     }
 
@@ -17455,7 +17563,9 @@ impl Run {
         let r = self.nf_scrollbars(&l, &mut opened);
         self.report("names: a page with classic scroll bars (overflow: scroll on html, 15 px bars) still binds a click and shows the menu", r);
         let r = self.nf_no_logins(fk, &l, &site, &mut opened);
-        self.report("names: \"no logins for this site\" is cached like names (two clicks, one helper request, no menu), and field lookups do not restart the helper's idle timer", r);
+        self.report("names: \"no logins for this site\" is cached like names (two clicks, one helper request, no menu), and the same paired helper stays (no idle timer since 02/12/26)", r);
+        let r = self.nf_day_cache(fk, &l, &site, &mut opened);
+        self.report("names: past the pairing's day limit, while a long request holds the helper, a click on another field shows no cached names (control: before the limit the same click shows them)", r);
         let r = self.nf_watch_cost(&l, &mut opened);
         self.report("names: the pin watch costs under 0.5 ms per DOM change, runs only while a pin lives and stops when the fill uses the pin (light-browser check)", r);
         let r = self.nf_touch_id(fk, &l, &mut opened);
@@ -18065,6 +18175,58 @@ impl Run {
         }
     }
 
+    /// Pairing fix round 2: the names cache is read with no OP, so `paired_id` must refuse a helper
+    /// past its day limit. Each phase: a new page, a click on #u (names asked and cached), then a
+    /// password request the fake holds 4 s (it keeps OP, so the watcher cannot stop the helper), then
+    /// a click on #p. Control: before the limit that click shows the cached names with no new names
+    /// request. Past the limit (seam 1 ms) it shows nothing ("not-paired"), and the held request's
+    /// reply is dropped (STOPPED).
+    fn nf_day_cache(&self, fk: &PwFake, l: &PwLogin, site: &str, opened: &mut Vec<u32>) -> Result<String, String> {
+        use crate::mac::apw::{self, test as at};
+        let login = serde_json::json!({"sites": [site], "USR": l.user, "PWD": l.pass});
+        apw::lock();
+        fk.set_mode_with(None, std::slice::from_ref(&login), serde_json::json!({"delay": {"password": 4000}}))?;
+        pw_pair_at(fk, &self.fx.url("127.0.0.1", "/pwfield?n=nfdaypair"))?;
+        let held = |n: &str| {
+            let helper = apw::paired_id().ok_or("no paired helper")?;
+            let (url, user, p0) = (self.fx.url("127.0.0.1", &format!("/pwfield?n={n}")), l.user.clone(), fk.calls("password"));
+            let t = thread::spawn(move || apw::password_paired(&url, &user, helper).map(drop));
+            wait_for(Duration::from_secs(5), || fk.calls("password") > p0).ok_or("the held request never reached the helper")?;
+            Ok::<_, String>(t)
+        };
+        // One phase: (menu on #u, menu on #p while held, new names requests for #p, the held request's result, why).
+        let phase = |n: &str, expire: bool, opened: &mut Vec<u32>| {
+            let id = self.nf_page(n, l, "", opened)?;
+            self.nf_why();
+            let n0 = self.nf_shown().len();
+            self.nf_click(id, "#u", false, false)?;
+            let first = self.nf_menu(n0, 3000).is_some();
+            let t = held(n)?;
+            if expire {
+                at::PAIRED_MS.store(1, Ordering::SeqCst);
+            }
+            let (n1, u1) = (self.nf_shown().len(), fk.calls("usernames"));
+            self.nf_click(id, "#p", false, false)?;
+            let second = self.nf_menu(n1, 1500).is_some();
+            let asked = fk.calls("usernames") - u1;
+            let got = t.join().map_err(|_| "the held request panicked".to_string())?;
+            Ok::<_, String>((first, second, asked, got, self.nf_why()))
+        };
+        let r = (|| {
+            let before = phase("nfday1", false, opened)?;
+            let after = phase("nfday2", true, opened)?;
+            match (&before, &after) {
+                ((true, true, 0, Ok(()), _), (true, false, 0, Err(apw::STOPPED), why)) if why.iter().any(|w| w == "not-paired") => Ok("before the limit: the click while a request held the helper showed the cached names; past it: no menu (not-paired), and the held request's reply was dropped".into()),
+                _ => Err(format!("(menu on #u, menu on #p while held, new names requests, held request) before {before:?}, after {after:?}")),
+            }
+        })();
+        at::PAIRED_MS.store(0, Ordering::SeqCst);
+        apw::lock();
+        fk.set_mode_with(None, &[login], serde_json::json!({}))?;
+        pw_pair_at(fk, &self.fx.url("127.0.0.1", "/pwfield?n=nfdaypair2"))?;
+        r
+    }
+
     fn nf_no_logins(&self, fk: &PwFake, l: &PwLogin, site: &str, opened: &mut Vec<u32>) -> Result<String, String> {
         // The fake's logins without the fixture's site, for this line only (it reads them at start).
         crate::mac::apw::lock();
@@ -18079,17 +18241,17 @@ impl Run {
         let r = (|| {
             let id = self.nf_page("nfnl", l, "", opened)?;
             self.nf_why();
-            let (n0, u0, t0) = (self.nf_shown().len(), fk.calls("usernames"), crate::mac::apw::test_last());
+            let (n0, u0, t0) = (self.nf_shown().len(), fk.calls("usernames"), crate::mac::apw::paired_id());
             self.nf_click(id, "#u", false, false)?;
             sleep(Duration::from_millis(700));
             self.nf_click(id, "#u", false, false)?;
             sleep(Duration::from_millis(700));
             let why = self.nf_why();
-            let (u, t1) = (fk.calls("usernames") - u0, crate::mac::apw::test_last());
+            let (u, t1) = (fk.calls("usernames") - u0, crate::mac::apw::paired_id());
             let nn = why.iter().filter(|w| *w == "no-names").count();
             match (u, nn, self.nf_shown().len() - n0, t0.is_some() && t0 == t1) {
-                (1, 2, 0, true) => Ok("two clicks: one names request, both \"no-names\", no menu; the idle timer did not move".to_string()),
-                g => Err(format!("(names requests, no-names answers, menus, idle timer unchanged) {g:?} ({why:?})")),
+                (1, 2, 0, true) => Ok("two clicks: one names request, both \"no-names\", no menu; the same paired helper stayed".to_string()),
+                g => Err(format!("(names requests, no-names answers, menus, same paired helper) {g:?} ({why:?})")),
             }
         })();
         crate::mac::apw::lock();
