@@ -174,7 +174,7 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         let (n, k) = (param(query, "n").unwrap_or_default(), if path == "/bpage" { "doc".into() } else { param(query, "k").unwrap_or_default() });
         fx.bseen.lock().unwrap().push(BHit { n, k, host, names: test_cookie_names(&header(&head, "cookie")), at: Instant::now() });
     }
-    if matches!(path, "/page" | "/attack" | "/pwsubmit" | "/sleepmedia" | "/sleepheavy" | "/sleepshield" | "/slow") {
+    if matches!(path, "/page" | "/qoldpage" | "/attack" | "/pwsubmit" | "/sleepmedia" | "/sleepheavy" | "/sleepshield" | "/slow") {
         *fx.hits.lock().unwrap().entry(param(query, "n").unwrap_or_default()).or_default() += 1;
     }
     if path == "/cachey" {
@@ -214,6 +214,15 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         s.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{location}Connection: close\r\n\r\n", body.len()).as_bytes())?;
         return s.write_all(&body);
     }
+    // A download that breaks: it promises 100000 bytes, sends 1000, waits, and hangs up.
+    if path == "/dl" && param(query, "n").is_some_and(|n| n.starts_with("fail")) {
+        let head = "HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"fail.bin\"\r\nContent-Length: 100000\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        s.write_all(head.as_bytes())?;
+        s.write_all(&[7u8; 1000])?;
+        s.flush()?;
+        sleep(Duration::from_millis(2000));
+        return Ok(());
+    }
     let mut extra = String::new();
     let mut ctype = "text/html";
     let mut cache = "no-store";
@@ -239,6 +248,14 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         ("GET", "/pkother") => {
             extra = "Set-Cookie: iron_selftest_pkother=1; Path=/; Max-Age=600\r\n".into();
             (200, String::new())
+        }
+        // QoL D (02/12/26): a page with a big link (the whole page, so a right click anywhere hits it) and a unique word.
+        ("GET", "/qoldpage") => {
+            let href = if param(query, "app").is_some() { "ironselftest-app://go".to_string() } else if param(query, "nolink").is_some() { String::new() } else { format!("/page?n={}", param(query, "to").unwrap_or_else(|| "qoldlinked".into())) };
+            let link = if href.is_empty() { "qoldword zebra".to_string() } else { format!("<a href=\"{href}\">qoldword zebra link</a>") };
+            // A hostile page: it keeps asking for a window on its own address.
+            let link = if param(query, "evil").is_some() { format!("{link}<script>setInterval(function(){{window.open('/page?n=qoldevil','_blank')}},30);addEventListener('contextmenu',function(){{window.open('/page?n=qoldevil','_blank')}})</script>") } else { link };
+            (200, format!("<!doctype html><title>qold page</title><style>html,body{{margin:0;font:40px sans-serif}}a{{display:block;width:100vw;height:100vh;background:#fc6}}</style>{link}"))
         }
         // A page the browser may keep for an hour: a plain reload may use it, a hard reload must ask again.
         ("GET", "/cachey") => {
@@ -1732,6 +1749,7 @@ impl Run {
             ("find_next", "CmdOrCtrl+G"),
             ("find_prev", "CmdOrCtrl+Shift+G"),
             ("print", "CmdOrCtrl+P"),
+            ("save_page", "CmdOrCtrl+S"), // Chrome's Save Page As (QoL batch D, not in STUDY.md)
             ("bookmark", "CmdOrCtrl+D"),
             ("history", "CmdOrCtrl+Y"),
             ("sidebar", "CmdOrCtrl+Shift+L"),
@@ -12390,6 +12408,8 @@ pub fn spawn(app: AppHandle) {
     thread::spawn(move || {
         let fx = start_fixture();
         let mut run = Run { app, fx, results: vec![], shield_tabs: vec![], us_base: 0 };
+        // Ask-where-to-save is on by default; every older line expects the plain downloads folder.
+        downloads::ask_set_for_tests(false);
         println!("INFO fixture on port {}", run.fx.port);
         if !wait(|| CHROME_LOADED.load(Ordering::SeqCst) > 0) {
             println!("FAIL chrome UI did not load");
@@ -12467,6 +12487,15 @@ pub fn spawn(app: AppHandle) {
             tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
             run.report("window.open to app hosts, file: and tauri: is refused", r);
             run.popup_lines();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the downloads lines (IRON_ONLY_DOWNLOADS=1; IRON_DLASK_CONTROL=nopanel|keep|parallel|always
+        // is the negative control for one ask line).
+        if std::env::var_os("IRON_ONLY_DOWNLOADS").is_some() {
+            run.downloads_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -12567,6 +12596,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOLC2").is_some() {
             run.qol_c2();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the QoL batch D tests, page tools: link items, Save Page As, spelling, Share, screenshot (IRON_ONLY_QOLD=1; IRON_QOLD_CONTROL=<name> fails one line).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_QOLD").is_some() {
+            run.qol_d();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -12752,20 +12790,7 @@ pub fn spawn(app: AppHandle) {
         run.report("page visits are recorded in history", r);
         let r = run.data_folder_private();
         run.report("data folder 0700, database files 0600", r);
-        let r = run.download_no_gesture();
-        run.report("a download with no click or key press is refused", r);
-        let r = run.download_one_credit();
-        run.report("one recorded click allows one download, the next is refused", r);
-        tabs::GESTURE_FOR_TESTS.store(true, Ordering::SeqCst);
-        let r = run.download_lands_clean();
-        run.report("hostile download name lands clean, quarantined and recorded", r);
-        let r = run.download_same_url();
-        run.report("a second download of a running URL is refused, the first completes intact", r);
-        tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
-        let r = run.downloads_all_quarantined();
-        run.report("every file in the downloads folder has quarantine, staging is empty", r);
-        println!("INFO   download ghosts left (refusals whose failure report never came): {}", run.app.state::<crate::downloads::Downloads>().ghost_total());
-        println!("NEEDS ALI download a real file, check xattr -l shows com.apple.quarantine, and press Show in Finder (Finder is never opened here)");
+        run.downloads_group();
         let r = run.menu_table();
         run.report("menu accelerators match the STUDY.md table", r);
         let r = run.geolocation_denied();
@@ -24067,6 +24092,9 @@ impl Run {
 #[cfg(target_os = "macos")]
 #[path = "selftest_passkey.rs"]
 mod passkey_group;
+// ---- Downloads and Ask Where to Save Each File (IRON_ONLY_DOWNLOADS), in selftest_dl.rs ----
+#[path = "selftest_dl.rs"]
+mod dl;
 
 // ---- Phase 7 item 6: sync (IRON_ONLY_SYNC), in selftest_sync.rs ----
 #[cfg(target_os = "macos")]
@@ -26215,6 +26243,433 @@ impl Run {
             return Err("the first tab was sent away".into());
         }
         Ok("one more tab, the page loaded once, the first tab kept its page".into())
+    }
+}
+
+// QoL batch D (02/12/26): page tools. IRON_ONLY_QOLD=1 runs only this group. IRON_QOLD_CONTROL=<name> fails
+// one line (named in each line's text).
+#[cfg(target_os = "macos")]
+impl Run {
+    fn qol_d(&mut self) {
+        let mut made: Vec<u32> = vec![];
+        let r = self.qold_menu(&mut made);
+        self.report("page menu: a link's menu has Open Link in New Tab and Open Link in Background Tab, not Open Link in New Window, and keeps Copy Link (IRON_QOLD_CONTROL=nolink right-clicks no link)", r);
+        let r = self.qold_choose(&mut made, false);
+        self.report("choosing Open Link in New Tab (the item's action) opens the link in a new shown tab, once (IRON_QOLD_CONTROL=nofg fails it)", r);
+        let r = self.qold_choose(&mut made, true);
+        self.report("choosing Open Link in Background Tab opens the link in a new tab and the page stays shown (IRON_QOLD_CONTROL=nobg fails it)", r);
+        let r = self.qold_script(&mut made);
+        self.report("a page script cannot open a tab that way: window.open from the page opens nothing (IRON_QOLD_CONTROL=anyurl makes a pick accept any address)", r);
+        let r = self.qold_app_link(&mut made);
+        self.report("an app link chosen in the menu goes to the app link question, opens no tab and hands nothing over (IRON_QOLD_CONTROL=weblink uses a web link)", r);
+        let r = self.qold_save(&mut made);
+        self.report("Save Page As: Cancel writes nothing; picking a file writes a .webarchive that reloads the page's text from the file alone, with no new request to the server (IRON_QOLD_CONTROL=cancel picks an unwritable place)", r);
+        let r = self.qold_quarantine(&mut made);
+        self.report("Save Page As fails closed: if the web mark cannot be set, no file is left, not even a temporary one (IRON_QOLD_CONTROL=noquarfail does not force the failure)", r);
+        let r = self.qold_shot(&mut made);
+        self.report("Take Screenshot writes a PNG as big as the page view (points times the screen scale, in pixels) and showing the page (IRON_QOLD_CONTROL=wrongsize expects one pixel more)", r);
+        let r = self.qold_spelling();
+        self.report("Edit has a Spelling and Grammar submenu with Show Spelling and Grammar, Check Document Now and Check Spelling While Typing (IRON_QOLD_CONTROL=nospell skips adding it)", r);
+        let r = self.qold_share_enabled(&mut made);
+        self.report("File > Share is on only while a web page is shown (IRON_QOLD_CONTROL=stayweb keeps the web page up)", r);
+        let r = self.qold_share_items(&mut made);
+        self.report("Share gives the picker only the page's address and title, and nothing for the home screen (IRON_QOLD_CONTROL=wrongtitle expects another title)", r);
+        if std::env::var_os("IRON_QOLD_MEASURE").is_some() {
+            self.qold_measure(&mut made);
+        }
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+    }
+
+    /// One-off (IRON_QOLD_MEASURE=1): what Iron's content world costs a page, as the change in the
+    /// WebContent footprint over 1.5 s with a right click against the same without one, 6 pages each.
+    fn qold_measure(&self, made: &mut Vec<u32>) {
+        let foot = |id: u32| -> Option<f64> {
+            let label = format!("tab-{id}");
+            let pid = self.on_main(move || crate::mac::names::test::web_pid(&label)).ok()??;
+            let mut info: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+            // SAFETY: a plain read into a struct of the asked flavor.
+            let r = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&mut info as *mut libc::rusage_info_v0).cast()) };
+            (r == 0).then_some(info.ri_phys_footprint as f64 / 1_048_576.0)
+        };
+        let mut deltas: [Vec<f64>; 2] = [vec![], vec![]];
+        for i in 0..12 {
+            let with = i % 2 == 0;
+            let Ok(id) = self.qold_tab(made, "to=qoldm") else { continue };
+            sleep(Duration::from_millis(1500));
+            let a = foot(id);
+            if with {
+                let _ = self.qold_rclick(id, 1);
+            } else {
+                sleep(Duration::from_millis(1500));
+            }
+            sleep(Duration::from_millis(1500));
+            if let (Some(a), Some(b)) = (a, foot(id)) {
+                deltas[usize::from(with)].push(b - a);
+            }
+            let _ = tabs::close(&self.app, id);
+            made.retain(|m| *m != id);
+        }
+        let mean = |v: &Vec<f64>| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        eprintln!("MEASURE footprint change MB, with a right click {:?} (mean {:.2}); without {:?} (mean {:.2})", deltas[1], mean(&deltas[1]), deltas[0], mean(&deltas[0]));
+    }
+
+    fn qold_ctl(name: &str) -> bool {
+        std::env::var("IRON_QOLD_CONTROL").is_ok_and(|v| v == name)
+    }
+
+    /// A shown tab on the QoL D page with the given query.
+    fn qold_tab(&self, made: &mut Vec<u32>, query: &str) -> Result<u32, String> {
+        let n = format!("qold{}", made.len());
+        let url = self.fx.url("127.0.0.1", &format!("/qoldpage?n={n}&{query}"));
+        let id = tabs::open(&self.app, Url::parse(&url).map_err(|e| e.to_string())?)?;
+        made.push(id);
+        if !wait(|| tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded)) {
+            return Err("the page did not load".into());
+        }
+        tabs::switch(&self.app, id)?;
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(id)).ok_or("the tab did not become active")?;
+        sleep(Duration::from_millis(700));
+        Ok(id)
+    }
+
+    /// A real right click in tab `id`; the menu is closed 600 ms later after `act` (mac/pagemenu.rs ACT).
+    /// Returns what the menu held and what it held after Iron changed it.
+    fn qold_rclick(&self, id: u32, act: u8) -> Result<(Vec<(String, String)>, bool, Vec<String>), String> {
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
+        crate::mac::pagemenu::SEEN.lock().unwrap().clear();
+        crate::mac::pagemenu::ACT.store(act, Ordering::SeqCst);
+        let w = self.app.get_webview(&format!("tab-{id}")).ok_or("no view")?;
+        w.with_webview(|pw| {
+            let Some(view) = (unsafe { pw.inner().cast::<NSView>().as_ref() }) else { return };
+            let Some(win) = view.window() else { return };
+            let p = view.convertPoint_toView(objc2_foundation::NSPoint::new(100.0, 100.0), None);
+            // SAFETY: main thread; a plain event for this window, sent to the view the way AppKit does.
+            let ev = { NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(NSEventType::RightMouseDown, p, NSEventModifierFlags::empty(), 0.0, win.windowNumber(), None, 1, 1, 1.0) };
+            if let Some(ev) = ev {
+                let () = unsafe { objc2::msg_send![view, rightMouseDown: &*ev] };
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        let seen = wait(|| !crate::mac::pagemenu::SEEN.lock().unwrap().is_empty());
+        let s = crate::mac::pagemenu::SEEN.lock().unwrap().first().cloned();
+        let s = s.filter(|_| seen).ok_or("WebKit never asked for the menu (willOpenMenu did not fire)")?;
+        // The menu closes itself 600 ms later; wait for the choice to have had its effect.
+        sleep(Duration::from_millis(900));
+        crate::mac::pagemenu::ACT.store(0, Ordering::SeqCst);
+        Ok(s)
+    }
+
+    fn qold_menu(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.qold_tab(made, if Self::qold_ctl("nolink") { "nolink=1" } else { "" })?;
+        let (before, changed, after) = self.qold_rclick(id, 1)?;
+        let has = |t: &str| after.iter().any(|x| x == t);
+        if !before.iter().any(|(_, i)| i == "WKMenuItemIdentifierOpenLinkInNewWindow") {
+            return Err(format!("WebKit's menu has no link items here: {before:?}"));
+        }
+        if !changed || !has("Open Link in New Tab") || !has("Open Link in Background Tab") || has("Open Link in New Window") || !has("Copy Link") || !has("Open Link") {
+            return Err(format!("changed {changed}, items now {after:?}"));
+        }
+        Ok(format!("items now {after:?}"))
+    }
+
+    fn qold_choose(&self, made: &mut Vec<u32>, background: bool) -> Result<String, String> {
+        let to = if background { "qoldbg" } else { "qoldfg" };
+        let first = self.qold_tab(made, &format!("to={to}{}", if background { "" } else { "&evil=1" }))?;
+        let before = self.tab_count();
+        self.qold_rclick(first, if background { 3 } else { 2 })?;
+        if !wait(|| self.fx.hits(to) >= 1 && self.tab_count() == before + 1) {
+            return Err(format!("the link was loaded {} times, tabs {} (wanted {})", self.fx.hits(to), self.tab_count(), before + 1));
+        }
+        let snap = tabs::snapshot(&self.app);
+        let new = snap.tabs.iter().find(|t| t.url.contains(&format!("n={to}")) || t.target.contains(&format!("n={to}"))).map(|t| t.id).ok_or("no tab shows the link")?;
+        made.push(new);
+        let shown = snap.active;
+        sleep(Duration::from_millis(400));
+        if self.fx.hits(to) != 1 || self.fx.hits("qoldevil") != 0 {
+            return Err(format!("the link was loaded {} times, the hostile page's own address {} times", self.fx.hits(to), self.fx.hits("qoldevil")));
+        }
+        match (background, shown) {
+            (false, s) if s != Some(new) => Err(format!("the new tab {new} is not the shown one ({s:?})")),
+            (true, s) if s != Some(first) => Err(format!("the page {first} lost the screen ({s:?})")),
+            _ => Ok(format!("one load, tab {new} {}", if background { "behind the page" } else { "shown" })),
+        }
+    }
+
+    fn qold_script(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.qold_tab(made, "to=qoldx")?;
+        let before = self.tab_count();
+        // A pick as if Ali had chosen the page's link a moment ago; the page then asks for a window on another address.
+        let view = self.app.get_webview(&format!("tab-{id}")).and_then(|w| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = w.with_webview(move |pw| {
+                let _ = tx.send(pw.inner() as usize);
+            });
+            rx.recv_timeout(Duration::from_secs(3)).ok()
+        });
+        tabs::arm_pick(view.ok_or("no view")?, false, Url::parse(&self.fx.url("127.0.0.1", "/page?n=qoldx")).map_err(|e| e.to_string())?);
+        let w = self.app.get_webview(&format!("tab-{id}")).ok_or("no view")?;
+        let url = self.fx.url("127.0.0.1", "/page?n=qoldscript");
+        w.eval(format!("window.open('{url}', '_blank'); document.body.click();")).map_err(|e| e.to_string())?;
+        sleep(Duration::from_millis(1500));
+        tabs::disarm_pick();
+        if self.fx.hits("qoldscript") != 0 || self.tab_count() != before {
+            return Err(format!("the script's window.open loaded {} times, tabs {} -> {}", self.fx.hits("qoldscript"), before, self.tab_count()));
+        }
+        Ok("window.open to another address, while a pick for the link was armed, opened nothing".into())
+    }
+
+    fn qold_app_link(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        use crate::applinks::test;
+        test::forget_quota();
+        test::ANSWERS.lock().unwrap().clear();
+        test::SHOWN.lock().unwrap().clear();
+        test::HANDED.lock().unwrap().clear();
+        let id = self.qold_tab(made, if Self::qold_ctl("weblink") { "to=qoldweb" } else { "app=1" })?;
+        let (before, asked) = (self.tab_count(), test::ATTEMPTS.load(Ordering::SeqCst));
+        self.qold_rclick(id, 2)?;
+        let went = wait(|| test::ATTEMPTS.load(Ordering::SeqCst) > asked);
+        sleep(Duration::from_millis(500));
+        let (tabs_now, handed) = (self.tab_count(), test::HANDED.lock().unwrap().len());
+        if let Some(t) = tabs::snapshot(&self.app).tabs.iter().find(|t| t.target.contains("n=qoldweb")) {
+            made.push(t.id);
+        }
+        if !went || tabs_now != before || handed != 0 {
+            return Err(format!("question asked {went}, tabs {before} -> {tabs_now}, handed over {handed}"));
+        }
+        Ok(format!("one app link question ({:?}), no tab, nothing handed over", test::SHOWN.lock().unwrap().last()))
+    }
+
+    /// Load a web archive in a bare view (no Iron tab: nothing of Iron's is in it) and return the page's text.
+    fn qold_read_archive(&self, file: &std::path::Path) -> Result<String, String> {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{MainThreadMarker, NSRect, NSString, NSURL};
+        use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+        let out = std::sync::Arc::new(Mutex::new(None::<String>));
+        let ptr = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (p, f) = (ptr.clone(), file.to_path_buf());
+        self.app
+            .run_on_main_thread(move || {
+                let Some(mtm) = MainThreadMarker::new() else { return };
+                // SAFETY: main thread; a plain view of our own, leaked so the load can finish.
+                let view = unsafe { WKWebView::initWithFrame_configuration(mtm.alloc(), NSRect::ZERO, &WKWebViewConfiguration::new(mtm)) };
+                // WebKit shows a web archive from its bytes (a file URL on a .webarchive stays blank).
+                let data = objc2_foundation::NSData::with_bytes(&std::fs::read(&f).unwrap_or_default());
+                let base = NSURL::URLWithString(&NSString::from_str("about:blank"));
+                if let Some(base) = base {
+                    unsafe { view.loadData_MIMEType_characterEncodingName_baseURL(&data, &NSString::from_str("application/x-webarchive"), &NSString::from_str("utf-8"), &base) };
+                }
+                p.store(objc2::rc::Retained::as_ptr(&view) as usize, Ordering::SeqCst);
+                std::mem::forget(view);
+            })
+            .map_err(|e| e.to_string())?;
+        // Ask for the text now and then until the page is there.
+        wait(|| {
+            if out.lock().unwrap().is_some() {
+                return true;
+            }
+            let (o, v) = (out.clone(), ptr.load(Ordering::SeqCst));
+            let _ = self.app.run_on_main_thread(move || {
+                if v == 0 {
+                    return;
+                }
+                // SAFETY: the leaked view is never freed.
+                let view = unsafe { &*(v as *const WKWebView) };
+                let block = block2::RcBlock::new(move |r: *mut AnyObject, e: *mut objc2_foundation::NSError| {
+                    let _ = e;
+                    // SAFETY: a JS string result is an NSString; anything else is ignored.
+                    if let Some(s) = unsafe { r.as_ref() }.and_then(|r| r.downcast_ref::<NSString>()) {
+                        let s = s.to_string();
+                        // "address | state | text": only the loaded archive counts, not the empty view before it.
+                        if let Some(text) = s.split_once(" | complete | ").filter(|(a, _)| !a.starts_with("about:")).map(|(_, t)| t.to_string()).filter(|t| !t.is_empty()) {
+                            *o.lock().unwrap() = Some(text);
+                        }
+                    }
+                });
+                unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str("location.href + ' | ' + document.readyState + ' | ' + (document.body ? document.body.innerText : 'nobody')"), Some(&block)) };
+            });
+            sleep(Duration::from_millis(300));
+            false
+        });
+        let text = out.lock().unwrap().clone();
+        text.ok_or_else(|| "the archive showed no text".into())
+    }
+
+    fn qold_save(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        use crate::mac::pagetools::TEST_PICK;
+        let id = self.qold_tab(made, "to=qoldsv")?;
+        let n = format!("qold{}", made.len() - 1);
+        let dir = std::env::temp_dir().join(format!("iron-qold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // Cancel first: no file anywhere.
+        let (cancelled, saved) = (dir.join("cancelled.webarchive"), dir.join("saved.webarchive"));
+        *TEST_PICK.lock().unwrap() = Some(None);
+        tabs::save_page(&self.app)?;
+        sleep(Duration::from_millis(1500));
+        let stray = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        *TEST_PICK.lock().unwrap() = Some(Some(if Self::qold_ctl("cancel") { dir.join("nothing-here").join("x.webarchive") } else { saved.clone() }));
+        // The real menu item, by its id (Cmd+S is the same item).
+        crate::menu::run(&self.app, "save_page")?;
+        let wrote = wait(|| std::fs::metadata(&saved).is_ok_and(|m| m.len() > 0));
+        *TEST_PICK.lock().unwrap() = None;
+        let _ = (cancelled, id);
+        if stray != 0 || !wrote {
+            return Err(format!("after Cancel {stray} files; after picking, file written {wrote}"));
+        }
+        let head = std::fs::read(&saved).map_err(|e| e.to_string())?;
+        let hits = self.fx.hits(&n);
+        let text = self.qold_read_archive(&saved)?;
+        sleep(Duration::from_millis(500));
+        if !head.starts_with(b"bplist00") || !text.contains("qoldword zebra link") || self.fx.hits(&n) != hits {
+            return Err(format!("archive starts {:?}, text {text:?}, server hits {hits} -> {}", &head[..head.len().min(8)], self.fx.hits(&n)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(format!("{} bytes; reloaded from the file alone, the page's text came back, the server saw no new request", head.len()))
+    }
+
+    fn qold_quarantine(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        use crate::mac::pagetools::{TEST_PICK, TEST_QUARANTINE_FAILS};
+        self.qold_tab(made, "to=qoldq")?;
+        let dir = std::env::temp_dir().join(format!("iron-qold-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join("q.webarchive");
+        *TEST_PICK.lock().unwrap() = Some(Some(file.clone()));
+        TEST_QUARANTINE_FAILS.store(!Self::qold_ctl("noquarfail"), Ordering::SeqCst);
+        crate::menu::run(&self.app, "save_page")?;
+        // The write happens after WebKit's archive answers; give it time to have happened either way.
+        sleep(Duration::from_millis(2500));
+        TEST_QUARANTINE_FAILS.store(false, Ordering::SeqCst);
+        *TEST_PICK.lock().unwrap() = None;
+        let left: Vec<String> = std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        if !left.is_empty() {
+            return Err(format!("files left in the folder: {left:?}"));
+        }
+        Ok("the mark failed; the folder is empty (no page file, no temporary file)".into())
+    }
+
+    fn qold_png_info(bytes: &[u8]) -> Result<(u32, u32), String> {
+        if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+            return Err("not a PNG".into());
+        }
+        let n = |o: usize| u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        Ok((n(16), n(20)))
+    }
+
+    fn qold_shot(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        use crate::mac::pagetools::TEST_PICK;
+        let id = self.qold_tab(made, "to=qolds")?;
+        let dir = std::env::temp_dir().join(format!("iron-qold-shot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join("shot.png");
+        *TEST_PICK.lock().unwrap() = Some(Some(file.clone()));
+        crate::menu::run(&self.app, "page_screenshot")?;
+        let wrote = wait(|| std::fs::metadata(&file).is_ok_and(|m| m.len() > 0));
+        *TEST_PICK.lock().unwrap() = None;
+        if !wrote {
+            return Err("no picture was written".into());
+        }
+        // The view's size in points and the screen's scale, read from the view itself.
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.app
+            .get_webview(&format!("tab-{id}"))
+            .ok_or("no view")?
+            .with_webview(move |pw| {
+                let v = unsafe { pw.inner().cast::<objc2_app_kit::NSView>().as_ref() };
+                let _ = tx.send(v.map(|v| (v.bounds().size.width, v.bounds().size.height, v.window().map_or(1.0, |w| w.backingScaleFactor()))));
+            })
+            .map_err(|e| e.to_string())?;
+        let (bw, bh, scale) = rx.recv_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?.ok_or("no view size")?;
+        let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+        let (w, h) = Self::qold_png_info(&bytes)?;
+        let skew = u32::from(Self::qold_ctl("wrongsize"));
+        let (want_w, want_h) = ((bw * scale).round() as u32 + skew, (bh * scale).round() as u32);
+        // The page is one orange block: the middle of the picture must be orange.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let data = bytes.clone();
+        self.app
+            .run_on_main_thread(move || {
+                use objc2_app_kit::NSBitmapImageRep;
+                let Some(mtm) = objc2_foundation::MainThreadMarker::new() else { return };
+                let d = objc2_foundation::NSData::with_bytes(&data);
+                let px = NSBitmapImageRep::initWithData(mtm.alloc::<NSBitmapImageRep>(), &d).and_then(|rep| {
+                    let (w, h, spp, bpr) = (rep.pixelsWide() as usize, rep.pixelsHigh() as usize, rep.bitsPerPixel() as usize / 8, rep.bytesPerRow() as usize);
+                    let p = rep.bitmapData();
+                    if p.is_null() || spp < 3 || rep.isPlanar() || rep.bitsPerSample() != 8 {
+                        return None;
+                    }
+                    // SAFETY: the rep owns bpr * h bytes at `bitmapData`, alive while `rep` is.
+                    let px = unsafe { std::slice::from_raw_parts(p, bpr * h) };
+                    let o = (h / 2) * bpr + (w / 2) * spp;
+                    Some((f64::from(px[o]) / 255.0, f64::from(px[o + 1]) / 255.0, f64::from(px[o + 2]) / 255.0))
+                });
+                let _ = tx.send(px);
+            })
+            .map_err(|e| e.to_string())?;
+        let mid = rx.recv_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        let orange = mid.is_some_and(|(r, g, b)| r > 0.9 && (0.7..0.9).contains(&g) && b < 0.55);
+        if (w, h) != (want_w, want_h) || !orange {
+            return Err(format!("picture {w}x{h} pixels, wanted view {bw}x{bh} points x scale {scale} = {want_w}x{want_h}; middle colour {mid:?}"));
+        }
+        Ok(format!("{w}x{h} pixels = the {bw}x{bh} point page view at scale {scale}; the middle is the page's orange"))
+    }
+
+    fn qold_spelling(&self) -> Result<String, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.app.run_on_main_thread(move || drop(tx.send(crate::mac::pagetools::spelling_items()))).map_err(|e| e.to_string())?;
+        let items = rx.recv_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?.ok_or("Edit has no Spelling and Grammar submenu")?;
+        let want = [("Show Spelling and Grammar", "showGuessPanel:"), ("Check Document Now", "checkSpelling:"), ("Check Spelling While Typing", "toggleContinuousSpellChecking:")];
+        if items.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect::<Vec<_>>() != want {
+            return Err(format!("items {items:?}"));
+        }
+        Ok(format!("{items:?}"))
+    }
+
+    fn qold_share_enabled(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let item = || {
+            self.app.menu().and_then(|m| m.items().ok()).and_then(|v| v.iter().find_map(|k| k.as_submenu()?.get(crate::menu::SHARE_PAGE)?.as_menuitem().cloned()))
+        };
+        let it = item().ok_or("no Share item in the menus")?;
+        self.qold_tab(made, "to=qoldsh")?;
+        if !wait(|| it.is_enabled().unwrap_or(false)) {
+            return Err("Share stayed off while a web page was shown".into());
+        }
+        if !Self::qold_ctl("stayweb") {
+            let home = tabs::open_home(&self.app)?;
+            made.push(home);
+        }
+        if !wait(|| !it.is_enabled().unwrap_or(true)) {
+            return Err("Share stayed on while the home screen was shown".into());
+        }
+        Ok("on for a web page, off for the home screen".into())
+    }
+
+    fn qold_share_items(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        use crate::mac::pagetools::TEST_SHARED;
+        let id = self.qold_tab(made, "to=qoldsi")?;
+        let snap = tabs::snapshot(&self.app);
+        let t = snap.tabs.iter().find(|t| t.id == id).ok_or("no tab")?;
+        let (url, title) = (t.url.clone(), if Self::qold_ctl("wrongtitle") { "other".to_string() } else { t.title.clone() });
+        *TEST_SHARED.lock().unwrap() = Some(vec![]);
+        crate::menu::run(&self.app, "share_page")?;
+        let got = wait_for(Duration::from_secs(3), || TEST_SHARED.lock().unwrap().as_ref().is_some_and(|v| !v.is_empty())).is_some();
+        let seen = TEST_SHARED.lock().unwrap().clone().unwrap_or_default();
+        // The home screen has no web page to share: the picker is not asked.
+        let home = tabs::open_home(&self.app)?;
+        made.push(home);
+        let refused = crate::menu::run(&self.app, "share_page").is_err();
+        sleep(Duration::from_millis(300));
+        let after = TEST_SHARED.lock().unwrap().clone().unwrap_or_default();
+        *TEST_SHARED.lock().unwrap() = None;
+        if !got || seen != [(url.clone(), title.clone())] || !refused || after.len() != 1 {
+            return Err(format!("the picker was given {seen:?}, wanted [({url:?}, {title:?})]; home refused {refused}, calls after home {}", after.len()));
+        }
+        Ok(format!("the picker got only {url} and {title:?}; the home screen is refused"))
     }
 }
 

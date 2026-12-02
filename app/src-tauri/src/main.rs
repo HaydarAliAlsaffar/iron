@@ -886,6 +886,7 @@ fn main() {
             // Tab sleeping: off unless Ali turned it on (View > Sleep Background Tabs).
             #[cfg(target_os = "macos")]
             sleep::start(app.handle(), &dir);
+            downloads::ask_start(&dir);
             // The user scripts and CSS folder (none installed: nothing is added to any tab).
             #[cfg(target_os = "macos")]
             userscripts::start(app.handle(), &dir);
@@ -946,6 +947,11 @@ fn main() {
             menu::sync_profiles(app.handle());
             #[cfg(target_os = "macos")]
             menu::sync_uploads(app.handle());
+            // Edit > Spelling and Grammar is native (AppKit), added to the menu bar once it exists.
+            #[cfg(target_os = "macos")]
+            if !mac::pagetools::install_spelling() {
+                eprintln!("Edit > Spelling and Grammar was not added: no menu bar yet");
+            }
             #[cfg(target_os = "macos")]
             menu::sync_app_links(app.handle());
             // A switch relaunches from the old Iron (`open -n`, profiles.rs `relaunch`): bring the window forward.
@@ -977,7 +983,10 @@ fn main() {
             std::thread::spawn(move || {
                 session::start(&handle, None);
                 #[cfg(target_os = "macos")]
-                menu::sync_sleep(&handle);
+                {
+                    menu::sync_sleep(&handle);
+                    menu::sync_ask(&handle);
+                }
                 // Links that came in before this point (a cold launch from Mail) open now, after the restore.
                 links::ready(&handle);
                 profiles::after_start(&handle);

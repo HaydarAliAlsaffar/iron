@@ -12,6 +12,9 @@
     running: 'Downloading',
     done: 'Done',
     failed: 'Failed',
+    waiting: 'Waiting for you to choose a folder',
+    recovered: 'Recovered after Iron closed (may be incomplete)',
+    kept: 'Not moved: the file is kept in Iron\'s private folder',
     blocked: 'Blocked: the file was changed',
     'no-quarantine': 'Not saved: the macOS safety flag could not be set',
   };

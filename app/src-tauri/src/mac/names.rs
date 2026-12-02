@@ -337,7 +337,7 @@ pub fn key() {
 
 /// Run `f` on the main queue: after the current event (the monitor and WebKit's own handling of
 /// it) is done, never inside it. `ms` 0: as soon as possible.
-pub(super) fn later(ms: u64, f: impl FnOnce() + 'static) {
+pub fn later(ms: u64, f: impl FnOnce() + 'static) {
     #[repr(C)]
     struct Queue([u8; 0]);
     extern "C" {

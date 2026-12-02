@@ -9,6 +9,8 @@ use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime, Url};
@@ -34,6 +36,20 @@ const MAX_CREDITS: usize = 32;
 const MAX_GHOSTS: u32 = 100;
 /// Rows the downloads view shows.
 const MAX_LIST: i64 = 500;
+
+/// "Ask where to save each file" (View menu). On unless this marker file is in the data folder.
+const ASK_OFF_MARKER: &str = "dl-ask-off";
+/// The folder Ali picked last (a text file in the data folder); the next panel starts there.
+const LAST_FOLDER_FILE: &str = "dl-last-folder";
+static ASK: AtomicBool = AtomicBool::new(true);
+static LAST_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Selftest only: answers the panel instead of showing it. Gets the suggested name and a reply.
+#[cfg(feature = "selftest")]
+pub type PanelReply = Box<dyn FnOnce(Option<PathBuf>) + Send>;
+#[cfg(feature = "selftest")]
+pub type PanelHook = std::sync::Arc<dyn Fn(&str, &Path, PanelReply) + Send + Sync>;
+#[cfg(feature = "selftest")]
+pub static PANEL_HOOK: Mutex<Option<PanelHook>> = Mutex::new(None);
 
 /// WebKit refuses to write a destination that already exists (checked by the selftest), so
 /// the reserved staging file is removed again just before WebKit gets the path. Staging is
@@ -187,11 +203,42 @@ impl Ledger {
 pub struct Downloads {
     dirs: Option<(PathBuf, PathBuf)>,
     inner: Mutex<Ledger>,
+    asks: Mutex<Asks>,
+}
+
+impl Asks {
+    /// The panel of `id` is over: free the queue, but only if it is the panel that holds it.
+    fn release(&mut self, id: i64) -> bool {
+        let mine = self.showing_id == Some(id);
+        if mine {
+            self.showing = false;
+            self.showing_id = None;
+        }
+        mine
+    }
+}
+
+/// What Ali answered at the Save panel for one download.
+enum Ask {
+    Waiting,
+    Cancelled,
+    Chosen(PathBuf),
+}
+
+/// The Save panels: queued one at a time, and the answers by download row id. A download that
+/// finishes before its answer waits for it (see `finished`).
+#[derive(Default)]
+struct Asks {
+    queue: VecDeque<(i64, String)>,
+    showing: bool,
+    /// The download whose panel is open now (a stale answer for another id must not free the queue).
+    showing_id: Option<i64>,
+    answers: HashMap<i64, Ask>,
 }
 
 impl Downloads {
     pub fn new(dir: Option<PathBuf>, staging: Option<PathBuf>) -> Self {
-        Self { dirs: dir.zip(staging), inner: Mutex::default() }
+        Self { dirs: dir.zip(staging), inner: Mutex::default(), asks: Mutex::default() }
     }
 
     #[cfg(feature = "selftest")]
@@ -212,6 +259,220 @@ impl Downloads {
     fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn asks(&self) -> std::sync::MutexGuard<'_, Asks> {
+        self.asks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Panels waiting or showing, and answers not yet used (selftest).
+    #[cfg(feature = "selftest")]
+    pub fn asks_open(&self) -> usize {
+        self.asks().answers.len()
+    }
+}
+
+/// Does each download ask where to save? Never on other systems (the panel is a Mac one).
+pub fn ask_on() -> bool {
+    cfg!(target_os = "macos") && ASK.load(Ordering::SeqCst)
+}
+
+/// Read the saved choice and the last folder. Call once at start, after the data folder is known.
+pub fn ask_start(dir: &Path) {
+    ASK.store(!dir.join(ASK_OFF_MARKER).is_file(), Ordering::SeqCst);
+    let last = std::fs::read_to_string(dir.join(LAST_FOLDER_FILE)).ok().map(|t| PathBuf::from(t.trim())).filter(|p| p.is_absolute());
+    *LAST_FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = last;
+}
+
+/// The menu click. The marker is written first, and the switch changes only if that worked.
+pub fn ask_set<R: Runtime>(app: &AppHandle<R>, on: bool) -> Result<(), String> {
+    let marker = app.state::<crate::db::DataDir>().0.join(ASK_OFF_MARKER);
+    if on {
+        if marker.exists() {
+            std::fs::remove_file(&marker).map_err(|e| e.to_string())?;
+        }
+    } else {
+        std::fs::write(&marker, b"off").map_err(|e| e.to_string())?;
+    }
+    ASK.store(on, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Selftest: flip the switch without saving it.
+#[cfg(feature = "selftest")]
+pub fn ask_set_for_tests(on: bool) {
+    ASK.store(on, Ordering::SeqCst);
+}
+
+/// Selftest: forget the last folder, so the next panel starts in the downloads folder.
+#[cfg(feature = "selftest")]
+pub fn ask_forget_folder_for_tests() {
+    *LAST_FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Selftest negative controls (IRON_DLASK_CONTROL=nopanel|keep|parallel|always|nofallback|cancelfail|holdqueue): each switches one
+/// guard off so its selftest line must fail. Never true in a normal build.
+fn control(_name: &str) -> bool {
+    #[cfg(feature = "selftest")]
+    return std::env::var("IRON_DLASK_CONTROL").is_ok_and(|v| v == _name);
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
+/// Queue the Save panel for download `id`. The panel opens after the current event (GCD), never
+/// inside WebKit's download callback.
+#[cfg(target_os = "macos")]
+fn ask_enqueue(app: &AppHandle, id: i64, name: &str) {
+    {
+        let state = app.state::<Downloads>();
+        let mut a = state.asks();
+        a.answers.insert(id, Ask::Waiting);
+        a.queue.push_back((id, name.to_string()));
+    }
+    let app = app.clone();
+    crate::mac::names::later(0, move || ask_pump(&app));
+}
+
+/// Show the next queued panel, if none is showing. Main thread.
+#[cfg(target_os = "macos")]
+fn ask_pump(app: &AppHandle) {
+    let state = app.state::<Downloads>();
+    let (id, name) = {
+        let mut a = state.asks();
+        if a.showing && !control("parallel") {
+            return;
+        }
+        // A download that failed while it waited has no answer slot any more: skip it.
+        let next = loop {
+            match a.queue.pop_front() {
+                Some((id, name)) if a.answers.contains_key(&id) => break Some((id, name)),
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        let Some(next) = next else { return };
+        a.showing = true;
+        a.showing_id = Some(next.0);
+        next
+    };
+    // The last-folder check reads the disk: off the main thread, then back to show the panel.
+    let last = LAST_FOLDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (handle, fallback) = (app.clone(), state.dirs.as_ref().map(|d| d.0.clone()));
+    std::thread::spawn(move || {
+        let start = last.filter(|p| p.is_dir()).or(fallback).unwrap_or_else(std::env::temp_dir);
+        let app = handle.clone();
+        crate::mac::names::later(0, move || ask_show(&app, id, name, start));
+    });
+}
+
+/// Open the panel for `id` (main thread), unless it was dismissed while the folder was checked.
+#[cfg(target_os = "macos")]
+fn ask_show(app: &AppHandle, id: i64, name: String, start: PathBuf) {
+    {
+        let state = app.state::<Downloads>();
+        let a = state.asks();
+        if (a.showing_id != Some(id) && !control("parallel")) || !a.answers.contains_key(&id) {
+            return;
+        }
+    }
+    let handle = app.clone();
+    let reply = move |p: Option<PathBuf>| ask_answered(&handle, id, p);
+    #[cfg(feature = "selftest")]
+    {
+        let hook = PANEL_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = hook {
+            h(&name, &start, Box::new(reply));
+            return;
+        }
+    }
+    crate::mac::dlpanel::ask(app, id, &name, &start, reply);
+}
+
+/// The panel for `id` ended: a path, or None for Cancel. Any thread.
+#[cfg(target_os = "macos")]
+fn ask_answered(app: &AppHandle, id: i64, path: Option<PathBuf>) {
+    if let Some(dir) = path.as_deref().and_then(Path::parent) {
+        *LAST_FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+        // Best effort: a lost write only means the next start opens in Downloads.
+        let _ = std::fs::write(app.state::<crate::db::DataDir>().0.join(LAST_FOLDER_FILE), dir.to_string_lossy().as_bytes());
+    }
+    let state = app.state::<Downloads>();
+    // Cancel is written to the row first: it is the only thing that lets a restart delete the file.
+    if path.is_none() && state.asks().answers.contains_key(&id) {
+        let _ = app.state::<crate::db::Db>().run(|c| c.execute("UPDATE downloads SET state = 'cancelled' WHERE id = ?1 AND state IN ('running', 'waiting')", [id]));
+    }
+    {
+        let mut a = state.asks();
+        if !a.release(id) && control("parallel") {
+            a.showing = false;
+            a.showing_id = None;
+        }
+        if let Some(slot) = a.answers.get_mut(&id) {
+            *slot = path.map_or(Ask::Cancelled, Ask::Chosen);
+        }
+    }
+    let app = app.clone();
+    crate::mac::names::later(0, move || ask_pump(&app));
+}
+
+/// The download of `id` failed while its panel was queued or open: close that panel (by id) and show the
+/// next. The queue stays held until the panel has really ended, so no other panel can open under the
+/// cancel, and the cancel can never reach another download's panel.
+#[cfg(target_os = "macos")]
+fn ask_dismiss(app: &AppHandle, id: i64) {
+    if control("holdqueue") || app.state::<Downloads>().asks().showing_id != Some(id) {
+        return;
+    }
+    let app = app.clone();
+    crate::mac::names::later(0, move || {
+        #[cfg(feature = "selftest")]
+        let hooked = PANEL_HOOK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        #[cfg(not(feature = "selftest"))]
+        let hooked = false;
+        // The sheet's own end (its answer for `id` is ignored: the slot is gone) frees the queue through
+        // `ask_answered`. With no sheet to end (not shown yet, or a test hook) free it here.
+        if hooked || !crate::mac::dlpanel::cancel_for(id) {
+            app.state::<Downloads>().asks().release(id);
+            ask_pump(&app);
+        }
+    });
+}
+
+/// The answer for download `id`, waiting for it if Ali has not answered yet. None if this download
+/// never asked. If it failed before an answer, its slot is dropped and its panel closed. A Cancel
+/// that came before the failure is kept: Cancel always wins.
+fn ask_take(app: &AppHandle, id: i64, success: bool) -> Option<Ask> {
+    let state = app.state::<Downloads>();
+    loop {
+        let waiting_failed = {
+            let mut a = state.asks();
+            match a.answers.get(&id) {
+                None => return None,
+                Some(Ask::Waiting) if success => false,
+                Some(Ask::Waiting) => {
+                    a.answers.remove(&id);
+                    true
+                }
+                Some(Ask::Cancelled) if !success && control("cancelfail") => {
+                    a.answers.remove(&id);
+                    return None;
+                }
+                Some(_) => return a.answers.remove(&id),
+            }
+        };
+        if waiting_failed {
+            #[cfg(target_os = "macos")]
+            ask_dismiss(app, id);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The folder and clean name for a path from the Save panel. The panel is Ali's choice, not the
+/// page's, but the same checks still run: a real folder, and a name that passes `clean_name`.
+fn chosen_target(path: &Path) -> Option<(PathBuf, String)> {
+    let dir = path.parent()?.canonicalize().ok().filter(|d| d.is_dir())?;
+    Some((dir, clean_name(&path.file_name()?.to_string_lossy())))
 }
 
 /// Is a download running? A sleeping tab would cancel it, so no tab sleeps meanwhile.
@@ -284,12 +545,10 @@ pub fn recover(app: &AppHandle) {
             eprintln!("downloads: no chrome webview, clicks never count");
         });
     }
-    let _ = app.state::<crate::db::Db>().run(|c| c.execute("UPDATE downloads SET state = 'failed' WHERE state = 'running'", []));
-    let Some((_, staging)) = &app.state::<Downloads>().dirs else { return };
-    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_file()) {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    let Some((dir, staging)) = &app.state::<Downloads>().dirs else { return };
+    // No staging wipe any more: only a Cancel in a row deletes a file (see `recover_files`).
+    if let Err(e) = app.state::<crate::db::Db>().run(|c| recover_files(c, dir, staging)) {
+        eprintln!("downloads: recovery skipped, nothing deleted: {e}");
     }
 }
 
@@ -350,6 +609,22 @@ pub fn clean_name(raw: &str) -> String {
         name.insert(0, '_');
     }
     name
+}
+
+/// A staging file name no other download ever had: "<time and counter in hex>-<name>". A stale row can
+/// then never name the staging file of a later download, whatever happened to the row.
+fn staging_name(name: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst) & 0xff_ffff;
+    format!("{:012x}{:06x}-{name}", crate::db::now_ms().max(0), n)
+}
+
+/// The site's name back out of a staging name (a name without the token is left as it is).
+fn unstaged_name(file: &str) -> &str {
+    match file.split_at_checked(19) {
+        Some((t, rest)) if t.ends_with('-') && t[..18].bytes().all(|b| b.is_ascii_hexdigit()) => rest,
+        _ => file,
+    }
 }
 
 /// "a.txt" -> "a (2).txt", "a" -> "a (2)". 1 is the name itself.
@@ -481,10 +756,10 @@ pub struct Download {
 
 /// Newest first, at most 500.
 pub fn list(c: &Connection) -> rusqlite::Result<Vec<Download>> {
-    let mut stmt = c.prepare("SELECT id, url, path, state, bytes, started_ms, finished_ms FROM downloads ORDER BY started_ms DESC, id DESC LIMIT ?1")?;
+    let mut stmt = c.prepare("SELECT id, url, path, state, bytes, started_ms, finished_ms FROM downloads WHERE state != 'cancelled' ORDER BY started_ms DESC, id DESC LIMIT ?1")?;
     let rows = stmt.query_map([MAX_LIST], |r| {
         let path: String = r.get(2)?;
-        let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = Path::new(&path).file_name().map(|n| unstaged_name(&n.to_string_lossy()).to_string()).unwrap_or_default();
         Ok(Download { id: r.get(0)?, url: r.get(1)?, name, state: r.get(3)?, bytes: r.get(4)?, started_ms: r.get(5)?, finished_ms: r.get(6)? })
     })?;
     rows.collect()
@@ -551,7 +826,7 @@ fn start(app: &AppHandle, label: &str, url: &Url, destination: &Path) -> Result<
     if inner.running.len() + staged_files >= MAX_FILES {
         return Err("too many downloads".into());
     }
-    let (path, file) = reserve(staging, &name, |p| inner.holds(p)).map_err(|e| e.to_string())?;
+    let (path, file) = reserve(staging, &staging_name(&name), |p| inner.holds(p)).map_err(|e| e.to_string())?;
     drop(file);
     if !keep_placeholder() {
         // Only our own empty file is removed; anything else stays and the download is refused.
@@ -566,6 +841,10 @@ fn start(app: &AppHandle, label: &str, url: &Url, destination: &Path) -> Result<
             return Err(e);
         }
     };
+    #[cfg(target_os = "macos")]
+    if (ask_on() || control("always")) && !control("nopanel") {
+        ask_enqueue(app, id, &name);
+    }
     inner.begin(Running { url: url.as_str().to_string(), id, staged: path.clone(), name });
     Ok(path)
 }
@@ -580,21 +859,91 @@ fn keep_placeholder() -> bool {
 
 /// A download ended. wry gives only the URL (no path on the Mac); `Ledger` says which
 /// running download, if any, this report belongs to.
-pub fn finished<R: Runtime>(app: &AppHandle<R>, url: &Url, success: bool) {
+pub fn finished(app: &AppHandle, url: &Url, success: bool) {
     let state = app.state::<Downloads>();
     let running = state.ledger().finish(url.as_str(), success);
     let (Some(r), Some((dir, staging))) = (running, state.dirs.clone()) else { return };
+    // A finished file that has an open question is marked in its row at once (before any thread
+    // starts), so a quit now does not lose it: the next start publishes it (`recover_files`).
+    if success && state.asks().answers.contains_key(&r.id) {
+        let _ = app.state::<crate::db::Db>().run(|c| c.execute("UPDATE downloads SET state = 'waiting' WHERE id = ?1 AND state = 'running'", [r.id]));
+        changed(app);
+    }
     let app = app.clone();
     // File checks, quarantine and the move happen off the main thread.
     std::thread::spawn(move || {
-        let (state, path, bytes) = settle(&dir, &staging, &r, success);
+        let ask = ask_take(&app, r.id, success);
+        // Cancel always removes the row and the staging file, in whatever order the events came.
+        if matches!(ask, Some(Ask::Cancelled)) && !control("keep") {
+            let _ = settle(&dir, &staging, &r, false, &r.name);
+            let _ = app.state::<crate::db::Db>().run(|c| c.execute("DELETE FROM downloads WHERE id = ?1", [r.id]));
+            changed(&app);
+            return;
+        }
+        // Where the file may go, in order: the folder Ali chose, then the downloads folder. A finished
+        // file is never deleted for want of a place.
+        let mut targets = vec![];
+        if let Some(t) = if let Some(Ask::Chosen(p)) = &ask { chosen_target(p) } else { None } {
+            targets.push(t);
+        }
+        if !control("nofallback") {
+            targets.push((dir.clone(), r.name.clone()));
+        }
+        let mut out = ("kept", r.staged.clone(), 0);
+        if !success {
+            out = settle(&dir, &staging, &r, false, &r.name);
+        } else {
+            for (d, n) in &targets {
+                out = settle(d, &staging, &r, true, n);
+                if out.0 != "kept" {
+                    break;
+                }
+            }
+        }
+        let (state, path, bytes) = out;
         let _ = app.state::<crate::db::Db>().run(|c| finish_row(c, r.id, state, &path, bytes, crate::db::now_ms()));
         changed(&app);
     });
 }
 
-// What a finished download ends as, where its file is, and its size.
-fn settle(dir: &Path, staging: &Path, r: &Running, success: bool) -> (&'static str, PathBuf, u64) {
+/// At start. The one rule: a staged file is deleted only when its row says Ali pressed Cancel
+/// (`cancelled`). Everything else keeps its bytes: rows `running` (Iron quit mid-download: the file may
+/// be partial), `waiting` and `kept` are published into the downloads folder with the usual checks;
+/// `blocked`, `no-quarantine` and `failed` rows, and files with no row, are not touched. Any database
+/// error returns Err and nothing is deleted.
+fn recover_files(c: &Connection, dir: &Path, staging: &Path) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, String, String)> =
+        c.prepare("SELECT id, path, state FROM downloads WHERE state IN ('cancelled', 'running', 'waiting', 'kept')")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (id, path, was) in rows {
+        let staged = PathBuf::from(path);
+        let there = std::fs::symlink_metadata(&staged).is_ok();
+        if was == "cancelled" {
+            // Only the exact path of this row, and never one that another row also names.
+            let shared: i64 = c.query_row("SELECT count(*) FROM downloads WHERE path = ?1 AND id != ?2", params![staged.to_string_lossy(), id], |r| r.get(0))?;
+            if shared == 0 && verify(staging, &staged).is_ok() {
+                let _ = std::fs::remove_file(&staged);
+            }
+            c.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
+            continue;
+        }
+        if !there {
+            finish_row(c, id, "failed", &staged, 0, crate::db::now_ms())?;
+            continue;
+        }
+        let name = clean_name(unstaged_name(&staged.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+        let r = Running { url: String::new(), id, staged, name: name.clone() };
+        let (state, path, bytes) = settle(dir, staging, &r, true, &name);
+        // A file from a download that never reported its end may be cut short: say so.
+        let state = if was == "running" && state == "done" { "recovered" } else { state };
+        finish_row(c, id, state, &path, bytes, crate::db::now_ms())?;
+    }
+    Ok(())
+}
+
+// What a finished download ends as, where its file is, and its size. It is published into `dir`
+// as `name` (the downloads folder and the site's name, or what Ali picked at the Save panel).
+// "kept": the file is good but could not be moved; it stays in staging (never deleted for that).
+fn settle(dir: &Path, staging: &Path, r: &Running, success: bool, name: &str) -> (&'static str, PathBuf, u64) {
     let staged = r.staged.clone();
     let checked = verify(staging, &staged);
     if !success {
@@ -615,12 +964,11 @@ fn settle(dir: &Path, staging: &Path, r: &Running, success: bool) -> (&'static s
         eprintln!("download: quarantine not set: {e}");
         return ("no-quarantine", staged, bytes);
     }
-    match publish(&staged, dir, &r.name, true) {
+    match publish(&staged, dir, name, true) {
         Ok(path) => ("done", path, bytes),
         Err(e) => {
-            eprintln!("download: could not move into the downloads folder: {e}");
-            let _ = std::fs::remove_file(&staged);
-            ("failed", staged, 0)
+            eprintln!("download: could not move into {}: {e}", dir.display());
+            ("kept", staged, bytes)
         }
     }
 }
@@ -691,6 +1039,131 @@ mod tests {
 
     fn free(_: &Path) -> bool {
         false
+    }
+
+    fn recovery_db(t: &TempDir) -> (Connection, PathBuf, PathBuf) {
+        let (dir, staging) = (t.0.join("dl"), t.0.join("st"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE downloads (id INTEGER PRIMARY KEY, url TEXT NOT NULL, path TEXT NOT NULL, state TEXT NOT NULL, bytes INTEGER NOT NULL, started_ms INTEGER NOT NULL, finished_ms INTEGER);").unwrap();
+        (c, dir.canonicalize().unwrap(), staging.canonicalize().unwrap())
+    }
+
+    // A staged file with a row in `state`.
+    fn staged_row(c: &Connection, staging: &Path, name: &str, state: &str) -> (i64, PathBuf) {
+        let p = staging.join(name);
+        std::fs::write(&p, b"body").unwrap();
+        let id = insert(c, "http://x/", &p, 1).unwrap();
+        c.execute("UPDATE downloads SET state = ?2 WHERE id = ?1", params![id, state]).unwrap();
+        (id, p)
+    }
+
+    fn state_of(c: &Connection, id: i64) -> Option<String> {
+        c.query_row("SELECT state FROM downloads WHERE id = ?1", [id], |r| r.get(0)).ok()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn recovery_publishes_waiting_kept_and_running_files() {
+        let t = TempDir::new();
+        let (c, dir, staging) = recovery_db(&t);
+        let (w, wp) = staged_row(&c, &staging, "w.bin", "waiting");
+        let (k, kp) = staged_row(&c, &staging, "k.bin", "kept");
+        let (r, rp) = staged_row(&c, &staging, "r.bin", "running");
+        recover_files(&c, &dir, &staging).unwrap();
+        for n in ["w.bin", "k.bin", "r.bin"] {
+            assert_eq!(std::fs::read(dir.join(n)).unwrap(), b"body");
+        }
+        assert!(!wp.exists() && !kp.exists() && !rp.exists());
+        assert_eq!(state_of(&c, w).as_deref(), Some("done"));
+        assert_eq!(state_of(&c, k).as_deref(), Some("done"));
+        assert_eq!(state_of(&c, r).as_deref(), Some("recovered"));
+    }
+
+    #[test]
+    fn recovery_keeps_blocked_failed_and_unknown_files_untouched() {
+        let t = TempDir::new();
+        let (c, dir, staging) = recovery_db(&t);
+        let kept: Vec<_> = ["blocked", "no-quarantine", "failed"].iter().map(|s| (staged_row(&c, &staging, &format!("{s}.bin"), s), *s)).collect();
+        let unknown = staging.join("unknown.bin");
+        std::fs::write(&unknown, b"body").unwrap();
+        recover_files(&c, &dir, &staging).unwrap();
+        for ((id, p), s) in kept {
+            assert!(p.exists(), "{s} file was deleted");
+            assert_eq!(state_of(&c, id).as_deref(), Some(s));
+        }
+        assert!(unknown.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_a_cancelled_row_deletes() {
+        let t = TempDir::new();
+        let (c, dir, staging) = recovery_db(&t);
+        let (id, p) = staged_row(&c, &staging, "c.bin", "cancelled");
+        recover_files(&c, &dir, &staging).unwrap();
+        assert!(!p.exists());
+        assert_eq!(state_of(&c, id), None);
+    }
+
+    // A stale cancelled row (its delete failed) and a newer waiting row name the same staging path:
+    // the newer download's bytes are kept and published.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_stale_cancelled_row_never_deletes_a_later_downloads_file() {
+        let t = TempDir::new();
+        let (c, dir, staging) = recovery_db(&t);
+        let (_, p) = staged_row(&c, &staging, "same.bin", "cancelled");
+        let b = insert(&c, "http://y/", &p, 2).unwrap();
+        c.execute("UPDATE downloads SET state = 'waiting' WHERE id = ?1", [b]).unwrap();
+        recover_files(&c, &dir, &staging).unwrap();
+        assert_eq!(std::fs::read(dir.join("same.bin")).unwrap(), b"body");
+        assert_eq!(state_of(&c, b).as_deref(), Some("done"));
+    }
+
+    // The control: names that are reused would fail this. Each staging name is new for life, even
+    // when the earlier file is gone, and the site's name comes back out of it.
+    #[test]
+    fn staging_names_are_never_reused() {
+        let t = TempDir::new();
+        let a = staging_name("x.bin");
+        std::fs::write(t.0.join(&a), b"1").unwrap();
+        std::fs::remove_file(t.0.join(&a)).unwrap();
+        let b = staging_name("x.bin");
+        assert_ne!(a, b);
+        assert_eq!(unstaged_name(&a), "x.bin");
+        assert_eq!(unstaged_name("plain.bin"), "plain.bin");
+        assert_eq!(unstaged_name("short"), "short");
+    }
+
+    #[test]
+    fn a_database_error_keeps_every_file() {
+        let t = TempDir::new();
+        let (c, dir, staging) = recovery_db(&t);
+        let (_, p) = staged_row(&c, &staging, "x.bin", "cancelled");
+        c.execute_batch("DROP TABLE downloads;").unwrap();
+        assert!(recover_files(&c, &dir, &staging).is_err());
+        assert!(p.exists());
+    }
+
+    // The queue is freed only by the panel that holds it: another download's end never frees it.
+    #[test]
+    fn a_dismiss_of_one_panel_leaves_the_other_held() {
+        let mut a = Asks { showing: true, showing_id: Some(2), ..Asks::default() };
+        assert!(!a.release(1));
+        assert!(a.showing && a.showing_id == Some(2));
+        assert!(a.release(2));
+        assert!(!a.showing && a.showing_id.is_none());
+    }
+
+    #[test]
+    fn chosen_target_needs_a_real_folder_and_cleans_the_name() {
+        let t = TempDir::new();
+        assert_eq!(chosen_target(&t.0.join("a.txt")), Some((t.0.clone(), "a.txt".into())));
+        assert_eq!(chosen_target(&t.0.join(".hidden")).map(|x| x.1), Some("hidden".into()));
+        assert_eq!(chosen_target(&t.0.join("nope").join("a.txt")), None);
+        assert_eq!(chosen_target(Path::new("/")), None);
     }
 
     // The path of a new reservation.

@@ -1,5 +1,13 @@
 # Handoff
 
+## QoL page tools: link in new tab, save page, spelling, share, screenshot (02/12/26)
+- Done: D1 (Open Link in New Tab and in Background Tab in the page's right-click menu), D5 (File > Save Page As, Cmd+S, a .webarchive), E8 (Edit > Spelling and Grammar with three items), E10 (File > Share, picker for the page title and address), E12 (File > Take Screenshot, PNG of the visible page). See MODULES "Page tools D1, D5, E8, E10, E12", DECISIONS 02/12/26 and SPIKES 21.
+- No chrome command and no toolbar Share button (File menu only), so no build.rs, capability or ATTACKED change. New shortcut `save_page` is in `menu::SHORTCUTS` and the STUDY list.
+- Selftest: `IRON_ONLY_QOLD=1`, 11 lines (real right click and real WebKit menu for the link lines). Each control fails only its own line.
+- For Ali by hand: right-click a link: "Open Link in New Tab" and "Open Link in Background Tab" (try both; a mailto: link should ask its question). Cmd+S: pick a place, open the .webarchive in Safari. File > Take Screenshot: the PNG shows the page area only. File > Share: the picker opens (try Messages or Notes); it is greyed on the home screen. Edit > Spelling and Grammar: click in a text box with a misspelled word, try the three items.
+- Fix round 1 (Codex): the pick is bound to the exact link read at menu time (named content world), top frame only; saves are temp file, then quarantine, then rename, failing closed. Selftest now 11 lines (new: fail-closed save); `IRON_QOLD_MEASURE=1` runs the one-off world memory measure.
+- Known gap: the menu text for a chosen app link says "You typed ..." (applinks.rs).
+
 ## QoL batch C part 2: pin, tab menu actions, tab search (02/12/26)
 - Done: C4 pin (flag, session count, front chip with no close button, move_tab keeps the groups apart), C5 Duplicate (copies the back list), Close Other Tabs, Close Tabs to the Right, Reload All Tabs in the native tab menu, C7 tab search (Cmd+Shift+A). Details in MODULES.md "Pin, tab menu actions and tab search".
 - No new chrome command, so no build.rs, capability or ATTACKED change. New menu shortcut `tab_search` is in `menu::SHORTCUTS` and the STUDY list.
@@ -614,3 +622,9 @@ After Ali's 2a feedback and "go": 2b = bridge (11), rule log (13), YouTube watch
 - Redesign `49e1c21`: 52pt toolbar with pill capsules, centered address pill, tab bar only with 2+ tabs, hidden 240px sidebar for Bookmarks, History, Downloads. `set_overlay` now also takes `left` and `top`. Fix `57713f8`: tabs never start above the toolbar.
 - Checks: npm run check 0 errors, cargo test 76 pass, hidden selftest ALL PASS, plain app built.
 - Next: Ali tries the new look. Still open: Cmd+Shift+L for the sidebar, Cmd+[ / Cmd+] and Cmd+D / Cmd+Y questions.
+
+## 02/12/26: Ask where to save, fix rounds 1 and 2
+- Feature in `downloads.rs`, `mac/dlpanel.rs`, View menu "Ask Where to Save Each File". Selftest lines and controls in `selftest_dl.rs` (`IRON_ONLY_DOWNLOADS=1`, `IRON_DLASK_CONTROL=nopanel|keep|parallel|always|nofallback|cancelfail|holdqueue`).
+- Rule: a finished download is deleted only after Ali pressed Cancel (row `cancelled`). Recovery keeps everything else (see MODULES.md "Startup recovery").
+- Not measured: the real NSSavePanel (sheet, Cancel, `cancel_for`) cannot run in a hidden selftest; the hook covers queue logic only. Ali should hand-check: download two files at once, cancel one, quit with a panel open and reopen.
+- Open: orphan files in staging (no row) are never cleaned and count toward the 100-file cap.

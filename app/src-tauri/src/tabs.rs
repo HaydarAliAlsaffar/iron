@@ -2075,6 +2075,16 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             let _ = w.with_webview(|pw| crate::mac::allow_gestures(pw.inner()));
         }
     }
+    // The page menu's link items (mac/pagemenu.rs); added once, to the class every tab shares.
+    #[cfg(target_os = "macos")]
+    if hidden.is_none() {
+        if let Some(w) = app.get_webview(&label(id)) {
+            let app = app.clone();
+            let _ = w.with_webview(move |pw| {
+                crate::mac::pagemenu::ensure_hook(&app, pw.inner().cast());
+            });
+        }
+    }
     // A popover that is open stays above the new page.
     crate::overlay::raise(app);
     // A hidden page's view goes out of sight in the same step it was made (it never takes focus).
@@ -2533,6 +2543,11 @@ type Parked = Option<(u64, bool, u64)>;
 /// POST body, the window name and window.opener are kept. Every refusal leaves no tab and no view,
 /// and the page gets null.
 fn popup(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::NewWindowFeatures) {
+    // Ali chose "Open Link in New Tab" in the page menu a moment ago: this request is that choice.
+    if let Some(opened) = link_pick(app, opener, &url) {
+        (if opened { &TAB_POPUPS_OPENED } else { &TAB_POPUPS_REFUSED }).fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     let opened = popup_try(app, opener, url, features);
     (if opened { &TAB_POPUPS_OPENED } else { &TAB_POPUPS_REFUSED }).fetch_add(1, Ordering::SeqCst);
 }
@@ -2647,6 +2662,99 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
 #[cfg(not(target_os = "macos"))]
 fn popup_try(_: &AppHandle, _: u32, _: Url, _: tauri::webview::NewWindowFeatures) -> bool {
     false
+}
+
+// Ali's own choice of "Open Link in New Tab" or "Open Link in Background Tab" in a page's menu
+// (mac/pagemenu.rs): (when, the tab's view, background?, the exact link address under his click, read
+// at menu time in a private content world). Only a new-window request from the top frame of that
+// view for exactly that address, within PICK_LIFE, is the choice, once. Only a native menu click
+// arms it, never a page. A request for any other address does nothing and leaves the pick as it is
+// (the exact address is what binds it; a page can at most ask for the link Ali picked anyway).
+static PICK: Mutex<Option<(Instant, usize, bool, Url)>> = Mutex::new(None);
+const PICK_LIFE: Duration = Duration::from_secs(3);
+
+pub fn arm_pick(view: usize, background: bool, link: Url) {
+    *PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), view, background, link));
+}
+
+pub fn disarm_pick() {
+    *PICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[cfg(feature = "selftest")]
+pub fn pick_control(name: &str) -> bool {
+    std::env::var("IRON_QOLD_CONTROL").is_ok_and(|v| v == name)
+}
+#[cfg(not(feature = "selftest"))]
+pub fn pick_control(_: &str) -> bool {
+    false
+}
+
+/// The tab a page menu may be changed for: an ordinary shown web tab (not Claude's, hidden, asleep
+/// or the home screen) whose live view is `view`. Main thread.
+#[cfg(target_os = "macos")]
+pub fn menu_tab(app: &AppHandle, view: usize) -> Option<u32> {
+    let ids: Vec<u32> = with(app, |i| i.tabs.iter().filter(|t| !t.agent && !t.hidden && !t.lazy && !t.home).map(|t| t.id).collect());
+    ids.into_iter().find(|&id| app.get_webview(&label(id)).is_some_and(|w| view_ptr(&w) == Some(view)))
+}
+
+/// A new-window request from tab `opener`: if a pick is armed for its view, spend it and open the
+/// link. None when there is no pick (the normal popup rules apply); Some(opened) when there was.
+/// Main thread.
+#[cfg(target_os = "macos")]
+fn link_pick(app: &AppHandle, opener: u32, url: &Url) -> Option<bool> {
+    let armed = PICK.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let (at, view, background, want) = armed;
+    if at.elapsed() > PICK_LIFE {
+        disarm_pick();
+        return None;
+    }
+    let mine = app.get_webview(&label(opener)).is_some_and(|w| view_ptr(&w) == Some(view));
+    let top = tauri_runtime_wry::wry::new_window_source().is_some_and(|s| s.main_frame && s.same_view);
+    if !mine || !top || (want != *url && !pick_control("anyurl")) {
+        return None;
+    }
+    disarm_pick();
+    // An app link (mailto:, zoommtg:) goes through the app link question like a typed one, never straight to an app.
+    if crate::applinks::is_app_link(url) {
+        return Some(crate::applinks::typed(app, opener, url.as_str()).is_some_and(|r| r.is_ok()));
+    }
+    Some(open_link(app, opener, url, background))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn link_pick(_: &AppHandle, _: u32, _: &Url) -> Option<bool> {
+    None
+}
+
+/// Open `url` as a new tab next to the page it came from: shown, or behind it. A normal tab: no
+/// capabilities, and the opener's sealed chain carries over. Never waits for the tab lock (this runs
+/// on the main thread). Main thread.
+#[cfg(target_os = "macos")]
+fn open_link(app: &AppHandle, opener: u32, url: &Url, background: bool) -> bool {
+    if check_target(app, url).is_err() || url.as_str().len() > MAX_URL || active(app) != Some(opener) {
+        return false;
+    }
+    let Some(_op) = try_op_lock(app) else { return false };
+    if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
+        return false;
+    }
+    let id = with(app, |i| reserve(i, url, Some(opener), vec![], false));
+    let undo = || {
+        crate::shield::forget(app, &label(id));
+        with(app, |i| i.tabs.retain(|t| t.id != id));
+        push(app);
+        false
+    };
+    let Ok(watch) = build(app, id, url.clone(), None, None) else { return undo() };
+    if show_only(app, if background { opener } else { id }).is_err() {
+        if let Some(w) = app.get_webview(&label(id)) {
+            let _ = w.close();
+        }
+        return undo();
+    }
+    watch.run(app, id);
+    true
 }
 
 /// WebKit's window.close() for a view (mac/popup.rs, main thread). Only a tab Iron opened as a popup
@@ -3768,6 +3876,52 @@ pub fn print(app: &AppHandle) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn print(_: &AppHandle) -> Result<(), String> {
+    Err("Not available on Windows yet.".into())
+}
+
+/// The shown page's view, title and committed address.
+#[cfg(target_os = "macos")]
+fn shown_page(app: &AppHandle) -> Result<(Webview, String, String), String> {
+    let w = page_view(app)?;
+    let id = active(app).ok_or("no page")?;
+    let (title, url) = with(app, |i| i.tabs.iter().find(|t| t.id == id).map(|t| (t.title.clone(), t.url.clone()))).ok_or("no page")?;
+    Ok((w, title, url))
+}
+
+/// File > Save Page As: the shown page as a web archive, saved where Ali picks (mac/pagetools.rs).
+#[cfg(target_os = "macos")]
+pub fn save_page(app: &AppHandle) -> Result<(), String> {
+    let (w, title, _) = shown_page(app)?;
+    w.with_webview(move |pw| crate::mac::pagetools::save_page(pw.inner(), title)).map_err(|e| e.to_string())
+}
+
+/// File > Take Screenshot: the visible page as a PNG, saved where Ali picks.
+#[cfg(target_os = "macos")]
+pub fn page_screenshot(app: &AppHandle) -> Result<(), String> {
+    let (w, title, _) = shown_page(app)?;
+    w.with_webview(move |pw| crate::mac::pagetools::screenshot(pw.inner(), title)).map_err(|e| e.to_string())
+}
+
+/// File > Share: the system share picker for the shown web page: its address and title only.
+#[cfg(target_os = "macos")]
+pub fn share_page(app: &AppHandle) -> Result<(), String> {
+    let (w, title, url) = shown_page(app)?;
+    if !Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+        return Err("Share needs a web page.".into());
+    }
+    w.with_webview(move |pw| crate::mac::pagetools::share(pw.inner(), &url, &title)).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn save_page(_: &AppHandle) -> Result<(), String> {
+    Err("Not available on Windows yet.".into())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn page_screenshot(_: &AppHandle) -> Result<(), String> {
+    Err("Not available on Windows yet.".into())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn share_page(_: &AppHandle) -> Result<(), String> {
     Err("Not available on Windows yet.".into())
 }
 

@@ -11,12 +11,15 @@ pub mod fill;
 // shortcut: `Verified::describe` and `Unpacked::files` are used only by the selftest; drop the allow when they get a normal caller.
 #[allow(dead_code)]
 pub mod crx;
+pub mod dlpanel;
 pub mod input;
 // Names at the login field (Phase 6 step 1): a real click on a login field, the native menu.
 pub mod names;
 pub mod pagefs;
 // File > Sign In with Passkey: a visible Chrome for the passkey, then that site's cookies only.
 pub mod passkey;
+pub mod pagemenu;
+pub mod pagetools;
 pub mod popup;
 // Save and update logins (Phase 6 step 2): a real Enter or submit press, then Iron's Save bar.
 pub mod save;

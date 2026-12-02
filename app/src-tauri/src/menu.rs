@@ -59,6 +59,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("find_next", "Find Next", "CmdOrCtrl+G", true),
     ("find_prev", "Find Previous", "CmdOrCtrl+Shift+G", true),
     ("print", "Print\u{2026}", "CmdOrCtrl+P", true),
+    ("save_page", "Save Page As\u{2026}", "CmdOrCtrl+S", true),
     ("bookmark", "Bookmark This Page", "CmdOrCtrl+D", true),
     ("history", "Show History", "CmdOrCtrl+Y", true),
     ("sidebar", "Toggle Sidebar", "CmdOrCtrl+Shift+L", true),
@@ -72,9 +73,17 @@ const CLEAR_SITE: &str = "clear_site";
 /// View > Sleep Background Tabs (sleep.rs). Off by default.
 #[cfg(target_os = "macos")]
 pub const SLEEP_TABS: &str = "sleep_tabs";
+/// View > Ask Where to Save Each File (downloads.rs). On by default.
+#[cfg(target_os = "macos")]
+pub const ASK_SAVE: &str = "ask_save";
 /// The Edit menu's password items.
 const PW_FILL: &str = "pw_fill";
 const PW_LOCK: &str = "pw_lock_all";
+/// File > Share and File > Take Screenshot (mac/pagetools.rs). No shortcut. Share is enabled only while a web page is shown.
+#[cfg(target_os = "macos")]
+pub const SHARE_PAGE: &str = "share_page";
+#[cfg(target_os = "macos")]
+const SHOT_PAGE: &str = "page_screenshot";
 /// The File menu's user script items (userscripts.rs).
 #[cfg(target_os = "macos")]
 const USER_RELOAD: &str = "user_reload";
@@ -161,6 +170,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         view.append(&sep()?)?;
         view.append(&CheckMenuItem::with_id(app, DARK_PAGES, "Dark Pages", true, crate::dark::is_on(), None::<&str>)?)?;
         view.append(&CheckMenuItem::with_id(app, SLEEP_TABS, "Sleep Background Tabs", true, crate::sleep::is_on(), None::<&str>)?)?;
+        view.append(&CheckMenuItem::with_id(app, ASK_SAVE, "Ask Where to Save Each File", true, crate::downloads::ask_on(), None::<&str>)?)?;
     }
     // Off at every launch. "Stop Claude" is the kill switch.
     let agent = Submenu::with_items(
@@ -193,7 +203,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &PredefinedMenuItem::bring_all_to_front(app, None)?,
         ],
     )?;
-    let file = submenu(app, "File", &["new_window", "new_tab", "reopen_tab", "close_tab", "close_window", "focus_address", "bookmark", "print"])?;
+    let file = submenu(app, "File", &["new_window", "new_tab", "reopen_tab", "close_tab", "close_window", "focus_address", "bookmark", "print", "save_page"])?;
+    #[cfg(target_os = "macos")]
+    {
+        file.append(&MenuItem::with_id(app, SHOT_PAGE, "Take Screenshot\u{2026}", true, None::<&str>)?)?;
+        // Disabled until a web page is shown (`sync_clear_site` turns it on and off).
+        file.append(&MenuItem::with_id(app, SHARE_PAGE, "Share\u{2026}", false, None::<&str>)?)?;
+    }
     // Only Ali's own click reaches this item: no command or agent tool can start an import.
     #[cfg(target_os = "macos")]
     {
@@ -355,6 +371,17 @@ pub fn sync_clear_site(app: &AppHandle, snap: &crate::tabs::Snapshot) {
     }
     if let Some(i) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(CLEAR_SITE)?.as_menuitem().cloned())) {
         let _ = i.set_enabled(on);
+    }
+    if let Some(i) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(SHARE_PAGE)?.as_menuitem().cloned())) {
+        let _ = i.set_enabled(on);
+    }
+}
+
+/// Put the Ask Where to Save check mark in step with the saved choice.
+#[cfg(target_os = "macos")]
+pub fn sync_ask(app: &AppHandle) {
+    if let Some(c) = check_item(app, ASK_SAVE) {
+        let _ = c.set_checked(crate::downloads::ask_on());
     }
 }
 
@@ -948,6 +975,12 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             sync_sleep(app);
             r
         }
+        #[cfg(target_os = "macos")]
+        ASK_SAVE => {
+            let r = crate::downloads::ask_set(app, !crate::downloads::ask_on());
+            sync_ask(app);
+            r
+        }
         // One window in Iron: show it (it may have been closed, which only hides it), or bring it forward.
         "new_window" => {
             #[cfg(target_os = "macos")]
@@ -984,6 +1017,11 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             app.emit_to(CHROME, "find-result", found).map_err(|e| e.to_string())
         }
         "print" => tabs::print(app),
+        "save_page" => tabs::save_page(app),
+        #[cfg(target_os = "macos")]
+        SHOT_PAGE => tabs::page_screenshot(app),
+        #[cfg(target_os = "macos")]
+        SHARE_PAGE => tabs::share_page(app),
         "reload" => tabs::on_active(app, tabs::reload),
         "zoom_in" => tabs::on_active(app, tabs::zoom_in),
         "zoom_out" => tabs::on_active(app, tabs::zoom_out),
