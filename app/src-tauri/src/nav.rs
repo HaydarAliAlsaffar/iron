@@ -78,7 +78,14 @@ fn looks_like_host(url: &Url) -> bool {
     }
 }
 
-fn search(q: &str) -> Url {
+/// Is this one word plain search text (no address in it)? Used before anything is sent to a search engine.
+/// A dot anywhere means "maybe an address" (example.com, example.com., .example.com, 1.5), so it is refused.
+pub fn is_plain_search_word(w: &str) -> bool {
+    !w.contains(['/', '\\', ':', '.']) && parse_input(w).is_ok_and(|u| u.as_str().starts_with(SEARCH))
+}
+
+/// The search page for a text (the encoding is the one `parse_input` uses).
+pub fn search(q: &str) -> Url {
     let mut url = Url::parse(SEARCH).expect("static url");
     url.query_pairs_mut().append_pair("q", q);
     url

@@ -94,6 +94,19 @@
   // Set when the database could not be opened: history and bookmarks are not saved.
   let storageError = $state('');
   let suggestSeq = 0;
+  // Never decided about Google suggestions, and what is typed is plain search words: show the one-line question.
+  let webAsk = $state(false);
+  let webChosen = false;
+  // A tab switch ends whatever was being typed: older answers, local or web, must not show in the new tab.
+  let lastActive: number | null = null;
+  $effect(() => {
+    const a = snap.active;
+    if (a === lastActive) return;
+    lastActive = a;
+    suggestions = [];
+    sel = -1;
+    dropWeb();
+  });
 
   // Sizes in px. Rust places the tab webviews from these (left and top inset).
   const ROW = 36; // suggestion row
@@ -256,7 +269,24 @@
     else call('navigate', { id: snap.active, input: url });
   }
 
+  // The list is closed or the text is gone: an answer still on its way is dropped here, and in Rust (an empty ask).
+  function dropWeb() {
+    suggestSeq++;
+    webAsk = false;
+    invoke('web_suggest', { query: '' }).catch(() => {});
+  }
+
+  async function webChoice(on: boolean) {
+    webChosen = true; // the saved choice is final: no older answer may bring the question back
+    dropWeb();
+    try {
+      await invoke('web_suggest_setting', { choice: on });
+    } catch {}
+    input?.focus();
+  }
+
   function pick(s: Suggestion) {
+    dropWeb();
     suggestions = [];
     sel = -1;
     submitted = true;
@@ -267,6 +297,7 @@
   function submit(e: SubmitEvent) {
     e.preventDefault();
     if (sel >= 0 && suggestions[sel]) return pick(suggestions[sel]);
+    dropWeb();
     suggestions = [];
     submitted = true;
     open(addr);
@@ -285,21 +316,37 @@
     } catch {}
   }
 
+  // Search suggestions from the engine (Rust decides if the text may be sent, waits 150 ms, drops stale
+  // answers). They go under the local rows; a late answer for an older query is ignored here too.
+  async function webRows(query: string, mine: number, tab: number | null) {
+    try {
+      const a = await invoke<{ rows: Suggestion[]; ask: boolean }>('web_suggest', { query, tab });
+      if (mine !== suggestSeq || snap.active !== tab) return;
+      webAsk = a.ask && !webChosen;
+      const have = new Set(suggestions.map((x) => x.url));
+      const extra = a.rows.filter((x) => !have.has(x.url));
+      if (extra.length) suggestions = [...suggestions, ...extra];
+    } catch {}
+  }
+
   async function typed(e: Event) {
     editing = true;
     const query = addr.trim();
     const mine = ++suggestSeq;
+    const tab = snap.active; // the tab this text belongs to, taken before any await
     if (!query) {
       suggestions = [];
+      dropWeb();
       return;
     }
     const ie = e as InputEvent;
     if (addr === query && !ie.isComposing && !ie.inputType?.startsWith('delete')) fill(query, mine);
     try {
       const r = await invoke<Suggestion[]>('suggest', { query });
-      if (mine === suggestSeq) {
+      if (mine === suggestSeq && snap.active === tab) {
         suggestions = r;
         sel = -1;
+        webRows(query, mine, tab);
       }
     } catch {
       if (mine === suggestSeq) suggestions = [];
@@ -333,7 +380,7 @@
       e.preventDefault();
       const text = sel >= 0 && suggestions[sel] ? suggestions[sel].url : e.metaKey ? dotCom(addr.trim()) : addr;
       suggestions = [];
-      suggestSeq++;
+      dropWeb();
       sel = -1;
       if (e.altKey) {
         editing = false;
@@ -355,7 +402,7 @@
       editing = false;
       addr = current?.url ?? '';
       suggestions = [];
-      suggestSeq++;
+      dropWeb();
     } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && suggestions.length) {
       e.preventDefault();
       const n = suggestions.length;
@@ -480,7 +527,7 @@
   const slim = $derived((confirm ? agentRows : 0) + (storageError ? 1 : 0) + (offer > 0 ? 1 : 0) + (stuck ? 1 : 0) + (findOpen ? 1 : 0) + (note ? 1 : 0) + (error ? 1 : 0));
   const topInset = $derived(TABSTRIP + TOOLBAR + slim * SLIM);
   const leftInset = $derived(sidebar ? SIDEBAR_W : 0);
-  const popH = $derived(suggestions.length ? suggestions.length * ROW + POP_PAD : 0);
+  const popH = $derived(suggestions.length || webAsk ? (suggestions.length + (webAsk ? 1 : 0)) * ROW + POP_PAD : 0);
   // Room for the suggestion list (the page is pushed down; popovers float and need none).
   // Whole pixels: set_overlay takes a u32.
   const overlay = $derived(Math.ceil(Math.max(0, popH ? POP_TOP + popH - topInset : 0, searchH ? POP_TOP + searchH - topInset : 0)));
@@ -775,7 +822,7 @@
           onblur={() => {
             focused = false;
             suggestions = [];
-            suggestSeq++;
+            dropWeb();
           }}
           oninput={typed}
           onkeydown={keys}
@@ -800,8 +847,16 @@
       <button class="ib in star" class:marked class:keep={marked} title={marked ? 'Remove bookmark' : 'Bookmark this page'} aria-label={marked ? 'Remove bookmark' : 'Bookmark this page'} disabled={!current?.url} onclick={toggleBookmark}>{@render icon('M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z', !!marked)}</button>
       {#if loading}<span class="load" transition:fade={{ duration: T(150) }}></span>{/if}
 
-      {#if suggestions.length}
+      {#if suggestions.length || webAsk}
         <ul class="pop suggest" role="listbox" aria-label="Suggestions" in:scale={{ start: 0.97, duration: T(250), easing: quintOut }} out:scale={{ start: 0.99, duration: T(150), easing: quintOut }}>
+          {#if webAsk}
+            <li role="presentation" class="ask" style:height="{ROW}px">
+              <span class="t">Show suggestions from Google? What you type is sent to Google.</span>
+              <!-- mousedown only holds the bar's focus; the choice is made on click (left button or keyboard) -->
+              <button onmousedown={(e) => e.preventDefault()} onclick={() => webChoice(true)}>Turn on</button>
+              <button onmousedown={(e) => e.preventDefault()} onclick={() => webChoice(false)}>No thanks</button>
+            </li>
+          {/if}
           {#each suggestions as s, i (s.kind + s.url)}
             <li role="option" aria-selected={i === sel} class:sel={i === sel} style:height="{ROW}px">
               <!-- mousedown, not click: the address bar must not lose focus first -->
@@ -984,6 +1039,9 @@
   .pop li.sel { background: color-mix(in srgb, var(--accent) 15%, transparent); border-radius: 6px; }
   .pop .k { flex: none; display: grid; color: var(--text-2); }
   .pop .t { flex: 0 1 auto; max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pop li.ask { align-items: center; gap: 8px; padding: 0 8px; }
+  .pop li.ask .t { flex: 1; max-width: none; }
+  .pop li.ask button { flex: none; height: 26px; padding: 0 10px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 15%, transparent); }
   .pop .u { flex: 1; min-width: 0; font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   .tab { position: relative; flex: 0 1 220px; min-width: 90px; height: 30px; display: flex; align-items: center; border-radius: 8px; transition: background-color 0.25s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.25s cubic-bezier(0.22, 1, 0.36, 1); }

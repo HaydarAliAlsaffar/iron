@@ -78,6 +78,9 @@ pub const SLEEP_TABS: &str = "sleep_tabs";
 /// View > Ask Where to Save Each File (downloads.rs). On by default.
 #[cfg(target_os = "macos")]
 pub const ASK_SAVE: &str = "ask_save";
+/// View > Search Suggestions (websuggest.rs). On by default.
+#[cfg(target_os = "macos")]
+pub const WEB_SUGGEST: &str = "web_suggest";
 /// The Edit menu's password items.
 const PW_FILL: &str = "pw_fill";
 const PW_LOCK: &str = "pw_lock_all";
@@ -181,6 +184,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         view.append(&CheckMenuItem::with_id(app, DARK_PAGES, "Dark Pages", true, crate::dark::is_on(), None::<&str>)?)?;
         view.append(&CheckMenuItem::with_id(app, SLEEP_TABS, "Sleep Background Tabs", true, crate::sleep::is_on(), None::<&str>)?)?;
         view.append(&CheckMenuItem::with_id(app, ASK_SAVE, "Ask Where to Save Each File", true, crate::downloads::ask_on(), None::<&str>)?)?;
+        view.append(&CheckMenuItem::with_id(app, WEB_SUGGEST, "Search Suggestions", true, crate::websuggest::is_on(), None::<&str>)?)?;
     }
     // Off at every launch. "Stop Claude" is the kill switch.
     let agent = Submenu::with_items(
@@ -422,6 +426,14 @@ pub fn sync_site_perms(app: &AppHandle) {
 pub fn sync_ask(app: &AppHandle) {
     if let Some(c) = check_item(app, ASK_SAVE) {
         let _ = c.set_checked(crate::downloads::ask_on());
+    }
+}
+
+/// Put the Search Suggestions check mark in step with the saved choice.
+#[cfg(target_os = "macos")]
+pub fn sync_suggest(app: &AppHandle) {
+    if let Some(c) = check_item(app, WEB_SUGGEST) {
+        let _ = c.set_checked(crate::websuggest::is_on());
     }
 }
 
@@ -1063,6 +1075,12 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             let r = crate::sleep::set(app, !crate::sleep::is_on());
             // The native item flips itself on click: put it back in step with the real state.
             sync_sleep(app);
+            r
+        }
+        #[cfg(target_os = "macos")]
+        WEB_SUGGEST => {
+            let r = crate::websuggest::set(app, !crate::websuggest::is_on());
+            sync_suggest(app);
             r
         }
         #[cfg(target_os = "macos")]

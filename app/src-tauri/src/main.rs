@@ -54,6 +54,7 @@ mod sitezoom;
 mod favicon;
 mod sleep;
 mod suggest;
+mod websuggest;
 mod sync;
 mod sync_app;
 mod tabs;
@@ -244,6 +245,29 @@ async fn suggest(webview: Webview, query: String) -> Result<Vec<suggest::Suggest
     ipc_guard::guard(&webview)?;
     check_query(&query)?;
     suggest::run(webview.app_handle(), &query)
+}
+
+/// Search suggestions from the search engine (websuggest.rs). Chrome only. `tab` is the tab the chrome
+/// saw when the key was pressed: Rust refuses if it is no longer the tab you look at. The policy
+/// (setting, what may be sent) is all in Rust; this just runs it off the main thread.
+#[tauri::command]
+async fn web_suggest(webview: Webview, query: String, tab: Option<u32>) -> Result<websuggest::Answer, String> {
+    ipc_guard::guard(&webview)?;
+    let app = webview.app_handle().clone();
+    // The query is never checked for length here: `answer` refuses what is too long (nothing is sent).
+    tauri::async_runtime::spawn_blocking(move || websuggest::answer(&app, tab, &query)).await.map_err(|e| e.to_string())
+}
+
+/// The one-time question's answer (Some) or the saved state "ask", "on" or "off" (None). Chrome only.
+#[tauri::command]
+async fn web_suggest_setting(webview: Webview, choice: Option<bool>) -> Result<&'static str, String> {
+    ipc_guard::guard(&webview)?;
+    if let Some(on) = choice {
+        websuggest::set(webview.app_handle(), on)?;
+        #[cfg(target_os = "macos")]
+        menu::sync_suggest(webview.app_handle());
+    }
+    Ok(websuggest::state_name())
 }
 
 #[tauri::command]
@@ -876,7 +900,7 @@ fn main() {
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
-            suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
+            suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data,
@@ -969,6 +993,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             sleep::start(app.handle(), &dir);
             downloads::ask_start(&dir);
+            websuggest::start(&dir);
             // The user scripts and CSS folder (none installed: nothing is added to any tab).
             #[cfg(target_os = "macos")]
             userscripts::start(app.handle(), &dir);
@@ -1078,6 +1103,7 @@ fn main() {
                 {
                     menu::sync_sleep(&handle);
                     menu::sync_ask(&handle);
+                    menu::sync_suggest(&handle);
                 }
                 // Links that came in before this point (a cold launch from Mail) open now, after the restore.
                 links::ready(&handle);

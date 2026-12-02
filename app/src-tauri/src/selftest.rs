@@ -238,6 +238,33 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         sleep(Duration::from_millis(3000));
         return s.write_all(&body[body.len() / 2..]);
     }
+    // B2: a stand-in search engine. `mode` picks the answer: ok, stale (slow only for a query holding
+    // "slowq"), slow (nothing for 3 s), slowbody (half the answer, then 3 s), huge (over 64 KB), bad (not the shape).
+    if path == "/wsuggest" {
+        let q = query.split('&').find_map(|kv| kv.strip_prefix("q=")).unwrap_or("").to_string();
+        let mode = param(query, "mode").unwrap_or_default();
+        let extra = !header(&head, "cookie").is_empty() || !header(&head, "referer").is_empty();
+        WS_LOG.lock().unwrap().push((q.clone(), extra));
+        let said = q.replace('+', " ");
+        let ok = format!("[\"{said}\",[\"{said} one\",\"{said} two\",\"{said} three\",\"{said} four\",\"{said} five\"],[],{{\"google:suggestsubtypes\":[[512]]}}]");
+        let body = match mode.as_str() {
+            "huge" => format!("[\"{said}\",[\"{}\"]]", "a".repeat(70_000)),
+            "bad" => "{\"nope\":1}".to_string(),
+            _ => ok,
+        };
+        if mode == "slow" || (mode == "stale" && q.contains("slowq")) {
+            sleep(Duration::from_millis(if mode == "slow" { 3000 } else { 700 }));
+        }
+        let head = format!("HTTP/1.1 200 X\r\nContent-Type: text/javascript; charset=UTF-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
+        s.write_all(head.as_bytes())?;
+        if mode == "slowbody" {
+            s.write_all(&body.as_bytes()[..body.len() / 2])?;
+            s.flush()?;
+            sleep(Duration::from_millis(3000));
+            return s.write_all(&body.as_bytes()[body.len() / 2..]);
+        }
+        return s.write_all(body.as_bytes());
+    }
     // QoL batch C1: site icons. `kind` picks what comes back; the default is a good PNG (404 under the
     // `noicon` control). Raw bytes, so it answers before the text routes.
     if path == "/favicon.ico" {
@@ -769,6 +796,8 @@ const ATTACK_JS: &str = r#"
     ["reset_zoom", { id: victim }],
     ["reopen_closed_tab", {}],
     ["suggest", { query: "a" }],
+    ["web_suggest", { query: "cats", tab: null }],
+    ["web_suggest_setting", { choice: true }],
     ["list_history", { query: null }],
     ["delete_history", { id: 1 }],
     ["clear_history", {}],
@@ -1127,6 +1156,8 @@ const ATTACKED: &[&str] = &[
     "stop_load",
     "reset_zoom",
     "suggest",
+    "web_suggest",
+    "web_suggest_setting",
     "addr_menu",
     "list_history",
     "delete_history",
@@ -4799,6 +4830,8 @@ static ICON_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 const TEST_PNG: [u8; 82] = [
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0xF3, 0xFF, 0x61, 0x00, 0x00, 0x00, 0x19, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x9F, 0x12, 0xCC, 0x30, 0x6A, 0xC0, 0xA8, 0x01, 0xA3, 0x06, 0x0C, 0x17, 0x03, 0x00, 0x30, 0xC4, 0xFE, 0x10, 0x1C, 0x27, 0xE4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
+/// B2: what the fixture's /wsuggest was asked: (the q value as sent, whether a Cookie or Referer header came with it).
+static WS_LOG: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 static ROOT_REDIR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // CiC round 4: javascript_tool and the console and request recorder. `pw=1` fills the password
@@ -12766,6 +12799,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOLD").is_some() {
             run.qol_d();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the search suggestion tests (IRON_ONLY_SUGGEST=1; IRON_SUGGEST_CONTROL=nofilter, nostale or notimeout fails one line).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_SUGGEST").is_some() {
+            run.web_suggest();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -26895,5 +26937,274 @@ mod acl_text_tests {
         assert!(!acl_refused("list_tabs", "error: new_tab not allowed on window \"main\", webview \"t\""));
         assert!(!acl_refused("list_tabs", "error: list_tabs not allowed on window"));
         assert!(!acl_refused("list_tabs", "list_tabs not allowed on window \"main\", webview \"t\""));
+    }
+}
+
+// B2 (02/12/26): search suggestions from the engine, against the fixture's /wsuggest (the real engines are
+// never asked: with no override a selftest build sends nothing). Controls in IRON_SUGGEST_CONTROL.
+#[cfg(target_os = "macos")]
+impl Run {
+    fn ws_base(&self, mode: &str) {
+        *crate::websuggest::OVERRIDE.lock().unwrap() = Some(self.fx.url("127.0.0.1", &format!("/wsuggest?mode={mode}")));
+    }
+
+    fn ws_sent(&self) -> usize {
+        crate::websuggest::SENT.load(Ordering::SeqCst)
+    }
+
+    fn web_suggest(&mut self) {
+        let mut made: Vec<u32> = vec![];
+        // Off until Ali says yes: the group turns it on first (through the function, not the menu).
+        if let Err(e) = crate::websuggest::set(&self.app, true) {
+            println!("FAIL search suggestions: could not turn the setting on: {e}");
+        }
+        let r = self.ws_rows(&mut made);
+        self.report("search suggestions: plain words get up to 4 rows marked as searches, built as Google search addresses; no cookie or referrer is sent", r);
+        let r = self.ws_refused();
+        self.report("search suggestions: a URL, IP, localhost, path, keyword, @text, an account name or text over 120 characters sends no request (IRON_SUGGEST_CONTROL=nofilter fails it)", r);
+        let r = self.ws_off();
+        self.report("search suggestions: with the setting off no request goes out, and the choice is saved and restored", r);
+        let r = self.ws_ask();
+        self.report("search suggestions: never decided means nothing is sent and the chrome is told to ask (only for plain words); No thanks and Turn on are saved (IRON_SUGGEST_CONTROL=nofilter fails it)", r);
+        let r = self.ws_claude(&mut made);
+        self.report("search suggestions: a tab Claude uses sends nothing", r);
+        let r = self.ws_tab(&mut made);
+        self.report("search suggestions: text typed in one tab is not sent, and its answer is not shown, once another tab is active (IRON_SUGGEST_CONTROL=notab fails it)", r);
+        let r = self.ws_race(&mut made);
+        self.report("search suggestions: the last check is under the setting's lock: turning it off, or switching tab, after the ask passed its earlier checks and before the request still sends 0 requests (IRON_SUGGEST_CONTROL=noauth fails it)", r);
+        let r = self.ws_stale();
+        self.report("search suggestions: an answer for an older query is dropped, the newer one shows, one request at a time (IRON_SUGGEST_CONTROL=nostale fails it)", r);
+        let r = self.ws_slow();
+        self.report("search suggestions: a slow answer and a slow body both give up at 1.5 s (IRON_SUGGEST_CONTROL=notimeout fails it)", r);
+        let r = self.ws_hostile();
+        self.report("search suggestions: an answer over 64 KB or of the wrong shape gives no rows", r);
+        let r = self.ws_bar(&mut made);
+        self.report("search suggestions: typing words in the address bar adds the engine's rows under the local ones; typing an address sends nothing", r);
+        let r = self.ws_late(&mut made);
+        self.report("search suggestions: an answer that arrives after Esc does not bring the list back", r);
+        *crate::websuggest::OVERRIDE.lock().unwrap() = None;
+        crate::websuggest::reset_for_test(&self.app);
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+    }
+
+    fn ws_rows(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        self.qolb_tab("ws-a", made)?;
+        self.ws_base("ok");
+        let (n0, l0) = (self.ws_sent(), WS_LOG.lock().unwrap().len());
+        let rows = crate::websuggest::run(&self.app, "rust lang");
+        let titles: Vec<&str> = rows.iter().map(|s| s.title.as_str()).collect();
+        if titles != ["rust lang one", "rust lang two", "rust lang three", "rust lang four"] || rows.iter().any(|s| s.kind != "search" || s.url != format!("https://www.google.com/search?q={}", s.title.replace(' ', "+"))) {
+            return Err(format!("rows {titles:?}"));
+        }
+        let log = WS_LOG.lock().unwrap().clone();
+        let new = &log[l0..];
+        if self.ws_sent() - n0 != 1 || new.len() != 1 || new[0].0 != "rust+lang" || new[0].1 {
+            return Err(format!("{} requests, fixture saw {new:?} (want one, q=rust+lang, no cookie or referrer)", self.ws_sent() - n0));
+        }
+        Ok("four rows, one request, q=rust+lang".into())
+    }
+
+    fn ws_refused(&self) -> Result<String, String> {
+        self.ws_base("ok");
+        let (n0, l0) = (self.ws_sent(), WS_LOG.lock().unwrap().len());
+        let long = "a ".repeat(61);
+        let bad = ["example.com", "https://example.com/a", "192.168.1.1", "localhost", "localhost:3000", "/Users/ali/x.txt", "~/x", "a@b.c", "@tabs", "yt cats", "yt", "site:example.com", "cats\nrust", "a\u{202E}b", &long];
+        let mut leaked = vec![];
+        for q in bad {
+            if !crate::websuggest::run(&self.app, q).is_empty() {
+                leaked.push(q);
+            }
+        }
+        let (sent, seen) = (self.ws_sent() - n0, WS_LOG.lock().unwrap().len() - l0);
+        if !leaked.is_empty() || sent != 0 || seen != 0 {
+            return Err(format!("rows for {leaked:?}; {sent} requests, the fixture saw {seen}"));
+        }
+        Ok(format!("{} refused, 0 requests", bad.len()))
+    }
+
+    fn ws_off(&self) -> Result<String, String> {
+        self.ws_base("ok");
+        let marker = self.app.state::<crate::db::DataDir>().0.join("suggest-off");
+        crate::websuggest::set(&self.app, false)?;
+        let (n0, saved) = (self.ws_sent(), marker.is_file());
+        let off = crate::websuggest::run(&self.app, "rust lang");
+        let off_sent = self.ws_sent() - n0;
+        crate::websuggest::set(&self.app, true)?;
+        let (gone, back) = (!marker.is_file(), crate::websuggest::run(&self.app, "rust lang"));
+        if !off.is_empty() || off_sent != 0 || !saved || !gone || back.len() != 4 {
+            return Err(format!("off gave {} rows and {off_sent} requests, marker saved {saved}, removed {gone}, on again {} rows", off.len(), back.len()));
+        }
+        Ok("off: no rows, no request, marker written; on again: marker gone, rows back".into())
+    }
+
+    fn ws_ask(&self) -> Result<String, String> {
+        self.ws_base("ok");
+        crate::websuggest::reset_for_test(&self.app);
+        let tab = tabs::active_id(&self.app);
+        let n0 = self.ws_sent();
+        let plain = crate::websuggest::answer(&self.app, tab, "rust lang");
+        let url = crate::websuggest::answer(&self.app, tab, "example.com");
+        let undecided_sent = self.ws_sent() - n0;
+        if !plain.rows.is_empty() || !plain.ask || url.ask || !url.rows.is_empty() || undecided_sent != 0 || crate::websuggest::state_name() != "ask" {
+            return Err(format!("plain: {} rows, ask {}; address: ask {}; {undecided_sent} requests while undecided", plain.rows.len(), plain.ask, url.ask));
+        }
+        let dir = self.app.state::<crate::db::DataDir>().0.clone();
+        crate::websuggest::set(&self.app, false)?;
+        let no = crate::websuggest::answer(&self.app, tab, "rust lang");
+        let saved_off = dir.join("suggest-off").is_file() && !dir.join("suggest-on").is_file() && crate::websuggest::state_name() == "off";
+        crate::websuggest::set(&self.app, true)?;
+        let saved_on = dir.join("suggest-on").is_file() && !dir.join("suggest-off").is_file() && crate::websuggest::state_name() == "on";
+        let yes = crate::websuggest::answer(&self.app, tab, "rust lang");
+        if !no.rows.is_empty() || no.ask || self.ws_sent() - n0 != 1 || !saved_off || !saved_on || yes.rows.len() != 4 {
+            return Err(format!("No thanks: {} rows, ask {}, saved {saved_off}; Turn on: saved {saved_on}, {} rows; {} requests (want 1)", no.rows.len(), no.ask, yes.rows.len(), self.ws_sent() - n0));
+        }
+        Ok("undecided: 0 requests, ask only for plain words; No thanks and Turn on saved as files".into())
+    }
+
+    fn ws_tab(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        self.ws_base("stale");
+        let a = self.qolb_tab("ws-e", made)?;
+        let b = self.qolb_tab("ws-f", made)?;
+        tabs::switch(&self.app, a)?;
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(a)).ok_or("tab a did not become active")?;
+        sleep(Duration::from_millis(800)); // the chrome's own empty ask after a switch must land first
+        let (app, n0) = (self.app.clone(), self.ws_sent());
+        let first = std::thread::spawn(move || crate::websuggest::answer(&app, Some(a), "slowq one"));
+        wait(|| self.ws_sent() > n0); sleep(Duration::from_millis(100)); // the request is out, the answer takes 700 ms
+        tabs::switch(&self.app, b)?;
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(b)).ok_or("tab b did not become active")?;
+        let first = first.join().map_err(|_| "thread panicked".to_string())?;
+        // Text from tab a asked while b is active: refused before any request.
+        let n1 = self.ws_sent();
+        sleep(Duration::from_millis(800)); // the chrome's own empty ask after the switch has landed by now
+        let late = crate::websuggest::answer(&self.app, Some(a), "rust lang");
+        if !first.rows.is_empty() || !late.rows.is_empty() || self.ws_sent() != n1 {
+            return Err(format!("answer shown after the switch: {} rows; a later ask for the old tab: {} rows, {} requests; {} sent in all", first.rows.len(), late.rows.len(), self.ws_sent() - n1, self.ws_sent() - n0));
+        }
+        Ok("the old tab's answer was dropped; asking for the old tab sent nothing".into())
+    }
+
+    /// Pause an ask just before its last check, change the world, let it go: nothing may be sent.
+    fn ws_race(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        use crate::websuggest::{PAUSE, PAUSED};
+        self.ws_base("ok");
+        crate::websuggest::set(&self.app, true)?;
+        let a = self.qolb_tab("ws-g", made)?;
+        let b = self.qolb_tab("ws-h", made)?;
+        let mut sent = vec![];
+        for phase in ["setting", "tab"] {
+            tabs::switch(&self.app, a)?;
+            wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(a)).ok_or("tab a did not become active")?;
+            sleep(Duration::from_millis(800)); // the chrome's own empty ask after a switch must land first
+            let (app, n0) = (self.app.clone(), self.ws_sent());
+            PAUSED.store(false, Ordering::SeqCst);
+            PAUSE.store(true, Ordering::SeqCst);
+            let ask = std::thread::spawn(move || crate::websuggest::answer(&app, Some(a), "rust lang"));
+            let got = wait(|| PAUSED.load(Ordering::SeqCst));
+            if phase == "setting" {
+                crate::websuggest::set(&self.app, false)?;
+            } else {
+                tabs::switch(&self.app, b)?;
+                wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(b)).ok_or("tab b did not become active")?;
+            }
+            PAUSE.store(false, Ordering::SeqCst);
+            let r = ask.join().map_err(|_| "thread panicked".to_string())?;
+            let n = self.ws_sent() - n0;
+            crate::websuggest::set(&self.app, true)?;
+            if !got || n != 0 || !r.rows.is_empty() {
+                return Err(format!("{phase}: paused {got}, {n} requests, {} rows (want paused, 0, 0)", r.rows.len()));
+            }
+            sent.push(n);
+        }
+        Ok(format!("setting off and tab switch after the earlier checks: {sent:?} requests"))
+    }
+
+    fn ws_claude(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        self.ws_base("ok");
+        let id = self.qolb_tab("ws-b", made)?;
+        tabs::share(&self.app, id, true)?;
+        let n0 = self.ws_sent();
+        let shared = crate::websuggest::run(&self.app, "rust lang");
+        let shared_sent = self.ws_sent() - n0;
+        tabs::share(&self.app, id, false)?;
+        let plain = crate::websuggest::run(&self.app, "rust lang");
+        if !shared.is_empty() || shared_sent != 0 || plain.len() != 4 {
+            return Err(format!("shared tab: {} rows and {shared_sent} requests; unshared: {} rows", shared.len(), plain.len()));
+        }
+        Ok("shared tab: nothing sent; unshared: sent".into())
+    }
+
+    fn ws_stale(&self) -> Result<String, String> {
+        self.ws_base("stale");
+        sleep(Duration::from_millis(800)); // the chrome's own empty ask after the last tab switch must land first
+        let (app, n0) = (self.app.clone(), self.ws_sent());
+        let first = std::thread::spawn(move || crate::websuggest::run(&app, "slowq one"));
+        wait(|| self.ws_sent() > n0); sleep(Duration::from_millis(100)); // the first request is out, its answer takes 700 ms
+        let second = crate::websuggest::run(&self.app, "rust lang two");
+        let first = first.join().map_err(|_| "thread panicked".to_string())?;
+        if !first.is_empty() || second.len() != 4 || self.ws_sent() != n0 + 2 {
+            return Err(format!("the old query gave {} rows (want 0), the new one {} (want 4), {} requests (want 2)", first.len(), second.len(), self.ws_sent() - n0));
+        }
+        Ok("old answer dropped, new one shown, the second request waited for the first".into())
+    }
+
+    fn ws_slow(&self) -> Result<String, String> {
+        let mut times = vec![];
+        for mode in ["slow", "slowbody"] {
+            self.ws_base(mode);
+            let t = Instant::now();
+            let rows = crate::websuggest::run(&self.app, "rust lang");
+            let ms = t.elapsed().as_millis();
+            if !rows.is_empty() || !(1400..2300).contains(&ms) {
+                return Err(format!("{mode}: {} rows after {ms} ms (want none, 1.4 to 2.3 s)", rows.len()));
+            }
+            times.push(ms);
+        }
+        Ok(format!("gave up after {times:?} ms"))
+    }
+
+    fn ws_hostile(&self) -> Result<String, String> {
+        for mode in ["huge", "bad"] {
+            self.ws_base(mode);
+            let rows = crate::websuggest::run(&self.app, "rust lang");
+            if !rows.is_empty() {
+                return Err(format!("{mode}: {} rows", rows.len()));
+            }
+        }
+        Ok("huge and bad: no rows".into())
+    }
+
+    fn ws_late(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        self.qolb_tab("ws-d", made)?;
+        self.ws_base("stale");
+        self.qolb_type("slowq one")?;
+        sleep(Duration::from_millis(400)); // the request is out (150 ms wait), the answer takes 700 ms
+        self.qolb_key("Escape", "")?;
+        sleep(Duration::from_millis(1200));
+        let empty = self.qolc_probe("wslate", "document.querySelector('input[aria-label=\"Address\"]').dataset.rows === '0'")?;
+        self.chrome_eval("document.querySelector('input[aria-label=\"Address\"]').blur()")?;
+        if !empty {
+            return Err("rows came back after Esc".into());
+        }
+        Ok("no rows after the late answer".into())
+    }
+
+    fn ws_bar(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        self.qolb_tab("ws-c", made)?;
+        self.ws_base("ok");
+        self.qolb_type("rust lang")?;
+        let rows = "[...document.querySelectorAll('ul.suggest li')].filter((li) => li.textContent.includes('rust lang one') || li.textContent.includes('rust lang four')).length === 2";
+        let shown = self.qolc_probe("wsrow", rows)?;
+        let n0 = self.ws_sent();
+        self.qolb_type("example.com")?;
+        sleep(Duration::from_millis(700));
+        let url_sent = self.ws_sent() - n0;
+        self.chrome_eval("document.querySelector('input[aria-label=\"Address\"]').blur()")?;
+        if !shown || url_sent != 0 {
+            return Err(format!("the engine's rows showed {shown}; typing an address sent {url_sent} requests"));
+        }
+        Ok("rows showed in the list; an address sent nothing".into())
     }
 }

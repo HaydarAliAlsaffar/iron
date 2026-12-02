@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-web-suggest-setting"
+description = "Enables the web_suggest_setting command without any pre-configured scope."
+commands.allow = ["web_suggest_setting"]
+
+[[permission]]
+identifier = "deny-web-suggest-setting"
+description = "Denies the web_suggest_setting command without any pre-configured scope."
+commands.deny = ["web_suggest_setting"]

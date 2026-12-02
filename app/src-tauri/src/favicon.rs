@@ -155,7 +155,7 @@ pub fn public_ip(ip: IpAddr) -> bool {
 /// addresses ureq will really use, so a name that answers with 127.0.0.1 (or changes its answer later)
 /// is never connected to. The name stays the original one, so TLS still checks the right certificate.
 #[derive(Debug)]
-struct PublicOnly;
+pub(crate) struct PublicOnly;
 
 impl Resolver for PublicOnly {
     fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {

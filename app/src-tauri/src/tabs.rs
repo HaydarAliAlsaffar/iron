@@ -782,6 +782,18 @@ pub fn is_agent(app: &AppHandle, id: u32) -> bool {
     with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent))
 }
 
+/// Is the tab you are looking at one Claude uses or has touched (shared, opened by a job, a sidebar tab, a
+/// hidden page, a page with a filled password or a hidden store)? Typing in the address bar then sends
+/// nothing to a search engine.
+pub fn claude_active(app: &AppHandle) -> bool {
+    with(app, |i| i.tabs.iter().any(|t| Some(t.id) == i.active && (t.agent || t.opened || t.side != 0 || t.job != 0 || t.hidden || t.sealed || t.store != 0)))
+}
+
+/// `tab` is the tab you look at and Claude has not touched it (one read of the tab list).
+pub fn active_ok(app: &AppHandle, tab: Option<u32>) -> bool {
+    with(app, |i| i.active == tab && !i.tabs.iter().any(|t| Some(t.id) == i.active && (t.agent || t.opened || t.side != 0 || t.job != 0 || t.hidden || t.sealed || t.store != 0)))
+}
+
 // ---- passwords (Phase 5 step 4) ----
 
 /// What a password fill recorded about its tab at Ali's click, checked again before every step.

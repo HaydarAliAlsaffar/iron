@@ -17,6 +17,8 @@ const COMMANDS: &[&str] = &[
     "stop_load",
     "reset_zoom",
     "suggest",
+    "web_suggest",
+    "web_suggest_setting",
     "autofill",
     "addr_menu",
     "list_history",

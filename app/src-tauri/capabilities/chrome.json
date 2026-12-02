@@ -20,6 +20,8 @@
     "allow-stop-load",
     "allow-reset-zoom",
     "allow-suggest",
+    "allow-web-suggest",
+    "allow-web-suggest-setting",
     "allow-autofill",
     "allow-addr-menu",
     "allow-list-history",
