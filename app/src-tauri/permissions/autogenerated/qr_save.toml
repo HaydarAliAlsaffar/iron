@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-qr-save"
+description = "Enables the qr_save command without any pre-configured scope."
+commands.allow = ["qr_save"]
+
+[[permission]]
+identifier = "deny-qr-save"
+description = "Denies the qr_save command without any pre-configured scope."
+commands.deny = ["qr_save"]

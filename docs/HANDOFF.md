@@ -1,5 +1,13 @@
 # Handoff
 
+## Site permissions and QR code (02/12/26)
+- Done: info button in the address bar opens a site panel (Camera and Microphone: Ask, Allow, Block; Reset permissions; All sites with Remove); History > Site Permissions; File > Create QR Code (popover with Copy image and Save). Details in MODULES "Site permissions and QR code".
+- Ambiguity decided: no site permissions were stored before, so a store was added (permissions table, new kinds, no schema change). Allow is not used in Claude tabs.
+- Checks: cargo test 496 pass; cargo check --features selftest clean; npm run check 0 errors; IRON_ONLY_SITEPERMS 6/6 three runs in a row, IRON_ONLY_ATTACK passes.
+- Fix round 1 (security review): frame origin decides Allow (wry patch), Block and Reset stop capture and reload, one lock for Set and Reset. IRON_ONLY_SITEPERMS now 9 lines, 3 runs in a row; IRON_ONLY_ATTACK passes. A real cross-origin iframe asking WebKit for the camera was not run (it would open the camera); the frame rule is tested on the same function the delegate feeds.
+- Fix round 2: frame origin read from `frame.securityOrigin` (the delegate's `origin` is the page's); revoke reaches frames; share drops grants; NOTED under the lock, per tab, capped. IRON_ONLY_SITEPERMS 11 lines, 3 runs in a row, ATTACK passes. The share path is tested on `drop_grants` with real tabs, not through a real share (that raises the confirm bar).
+- Not tested by a machine: the real camera with an Allow in place, the panel's look, scanning the code with a phone (NEEDS ALI line).
+
 ## Tab audio: speaker on tabs and Mute Tab (02/12/26)
 - Done: a speaker on a tab that plays sound (click to mute or unmute), "Mute Tab" and "Unmute Tab" in the tab menu, mute kept while a tab sleeps and wakes, not saved across a restart. Private WebKit calls `_isPlayingAudio` (KVO) and `_setPageMuted:`, probed like `_clearBackForwardCache`; if missing, no speaker and no menu item. Details in MODULES.md "mac/audio.rs and tab sound", DECISIONS last row.
 - Every tab view close now goes through `tabs::close_view` (removes the KVO observer first). A new close site must use it.

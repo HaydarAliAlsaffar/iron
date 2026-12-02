@@ -112,6 +112,18 @@ thread_local! {
   pub(crate) static NEW_WINDOW_SOURCE: RefCell<Option<crate::NewWindowSource>> = const { RefCell::new(None) };
 }
 
+// Iron patch: the camera or microphone request being handled (main thread), or None.
+thread_local! {
+  pub(crate) static MEDIA_SOURCE: RefCell<Option<crate::MediaSource>> = const { RefCell::new(None) };
+}
+
+/// Iron patch: inside a permission handler called for a camera or microphone request (macOS, main
+/// thread), who asked: the requesting frame's own security origin (`frame.securityOrigin`) and the
+/// page's origin (the delegate's `origin` argument), never the page's address. None anywhere else.
+pub fn media_source() -> Option<crate::MediaSource> {
+  MEDIA_SOURCE.with(|s| s.borrow().clone())
+}
+
 /// Iron patch: inside a new-window handler (macOS, main thread), the frame that asked for the new
 /// window. None anywhere else, or when WebKit gives no source frame.
 pub fn new_window_source() -> Option<crate::NewWindowSource> {

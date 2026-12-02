@@ -84,6 +84,12 @@ const PW_LOCK: &str = "pw_lock_all";
 pub const SHARE_PAGE: &str = "share_page";
 #[cfg(target_os = "macos")]
 const SHOT_PAGE: &str = "page_screenshot";
+/// File > Create QR Code (a web page only; the chrome shows the popover).
+const QR_PAGE: &str = "qr_page";
+/// History > Site Permissions (permissions.rs): one item per site with a stored camera or microphone choice. Filled by `sync_site_perms`.
+#[cfg(target_os = "macos")]
+const SITEPERM_MENU: &str = "siteperm_menu";
+pub const SITEPERM_REMOVE: &str = "siteperm_rm:";
 /// The File menu's user script items (userscripts.rs).
 #[cfg(target_os = "macos")]
 const USER_RELOAD: &str = "user_reload";
@@ -209,6 +215,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         file.append(&MenuItem::with_id(app, SHOT_PAGE, "Take Screenshot\u{2026}", true, None::<&str>)?)?;
         // Disabled until a web page is shown (`sync_clear_site` turns it on and off).
         file.append(&MenuItem::with_id(app, SHARE_PAGE, "Share\u{2026}", false, None::<&str>)?)?;
+        file.append(&MenuItem::with_id(app, QR_PAGE, "Create QR Code", false, None::<&str>)?)?;
     }
     // Only Ali's own click reaches this item: no command or agent tool can start an import.
     #[cfg(target_os = "macos")]
@@ -235,6 +242,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         history.append(&Submenu::with_id(app, HIST_CLOSED, "Recently Closed", false)?)?;
         history.append(&sep()?)?;
         history.append(&Submenu::with_id(app, APPLINK_MENU, "Allowed App Links", true)?)?;
+        history.append(&Submenu::with_id(app, SITEPERM_MENU, "Site Permissions", true)?)?;
     }
     Menu::with_items(
         app,
@@ -372,8 +380,35 @@ pub fn sync_clear_site(app: &AppHandle, snap: &crate::tabs::Snapshot) {
     if let Some(i) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(CLEAR_SITE)?.as_menuitem().cloned())) {
         let _ = i.set_enabled(on);
     }
-    if let Some(i) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(SHARE_PAGE)?.as_menuitem().cloned())) {
-        let _ = i.set_enabled(on);
+    for id in [SHARE_PAGE, QR_PAGE] {
+        if let Some(i) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(id)?.as_menuitem().cloned())) {
+            let _ = i.set_enabled(on);
+        }
+    }
+}
+
+/// Fill History > Site Permissions: one item per site with stored choices; a click resets that site.
+#[cfg(target_os = "macos")]
+pub fn sync_site_perms(app: &AppHandle) {
+    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(SITEPERM_MENU)?.as_submenu().cloned())) else { return };
+    let fill = || -> tauri::Result<()> {
+        for old in sub.items()? {
+            sub.remove(&old)?;
+        }
+        let list = crate::permissions::list(app);
+        if list.is_empty() {
+            sub.append(&MenuItem::new(app, "None yet", false, None::<&str>)?)?;
+        }
+        let mut sites: Vec<&str> = list.iter().map(|e| e.site.as_str()).collect();
+        sites.dedup();
+        for site in sites {
+            let what: Vec<String> = list.iter().filter(|e| e.site == site).map(|e| format!("{} {}", e.perm, if e.decision == "allow" { "allowed" } else { "blocked" })).collect();
+            sub.append(&MenuItem::with_id(app, format!("{SITEPERM_REMOVE}{site}"), format!("Reset {site} ({})", what.join(", ")), true, None::<&str>)?)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        eprintln!("menu: site permissions: {e}");
     }
 }
 
@@ -632,6 +667,16 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     if id.starts_with(APPLINK_REMOVE) {
         let (app, id) = (app.clone(), id.to_string());
         std::thread::spawn(move || crate::applinks::on_menu(&app, &id));
+        return true;
+    }
+    // History > Site Permissions: a database write, off the main thread. The site is checked there.
+    #[cfg(target_os = "macos")]
+    if let Some(site) = id.strip_prefix(SITEPERM_REMOVE) {
+        let (app, site) = (app.clone(), site.to_string());
+        std::thread::spawn(move || {
+            let _ = crate::permissions::reset(&app, &site);
+            sync_site_perms(&app);
+        });
         return true;
     }
     // File > Sync: alerts and an open panel that wait for Ali, so a thread of its own.
@@ -1012,6 +1057,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "close_window" => app.get_window("main").map_or(Ok(()), |w| w.close().map_err(|e| e.to_string())),
         "focus_address" => focus_address(app),
         "downloads" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
+        QR_PAGE => app.emit_to(CHROME, "show-qr", ()).map_err(|e| e.to_string()),
         // These four are only asks to the chrome, which owns the sidebar, the bookmark star and the find bar.
         "bookmark" => app.emit_to(CHROME, "toggle-bookmark", ()).map_err(|e| e.to_string()),
         "history" => app.emit_to(CHROME, "show-history", ()).map_err(|e| e.to_string()),

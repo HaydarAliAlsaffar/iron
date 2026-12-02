@@ -1,12 +1,12 @@
 diff -ru a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -386,7 +386,22 @@
+@@ -386,7 +386,43 @@
  #[cfg(any(target_os = "macos", target_os = "ios"))]
  use wkwebview::*;
  #[cfg(any(target_os = "macos", target_os = "ios"))]
 -pub use wkwebview::{PrintMargin, PrintOptions, WryWebView};
-+pub use wkwebview::{adopt_download, current_download, live_downloads, release_download, set_download_redirect_check, committing_navigation, navigation_history, navigation_main_frame, navigation_link_activated, navigation_resubmits, navigation_source, new_window_source, PrintMargin, PrintOptions, WryWebView};
++pub use wkwebview::{adopt_download, current_download, live_downloads, release_download, set_download_redirect_check, committing_navigation, navigation_history, navigation_main_frame, navigation_link_activated, navigation_resubmits, navigation_source, new_window_source, media_source, PrintMargin, PrintOptions, WryWebView};
 +
 +/// Iron patch: the frame that asked for a new window (see `new_window_source`).
 +#[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -21,6 +21,27 @@ diff -ru a/src/lib.rs b/src/lib.rs
 +  pub port: isize,
 +  /// That frame belongs to this view (not, say, an opener in another view).
 +  pub same_view: bool,
++}
++
++/// Iron patch: a security origin as WebKit gives it (port 0 for the scheme's own).
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[derive(Debug, Clone)]
++pub struct SecOrigin {
++  pub scheme: String,
++  pub host: String,
++  pub port: isize,
++}
++
++/// Iron patch: who asked for the camera or microphone (see `media_source`).
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[derive(Debug, Clone)]
++pub struct MediaSource {
++  /// The request came from the top frame.
++  pub main_frame: bool,
++  /// The requesting frame's own origin (`WKFrameInfo.securityOrigin`).
++  pub frame: SecOrigin,
++  /// The page's origin (the delegate's `origin` argument; for a framed request this is the top page's).
++  pub page: SecOrigin,
 +}
  
  #[cfg(target_os = "windows")]
@@ -79,7 +100,35 @@ diff -ru a/src/wkwebview/class/wry_download_delegate.rs b/src/wkwebview/class/wr
 diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class/wry_web_view_ui_delegate.rs
 --- a/src/wkwebview/class/wry_web_view_ui_delegate.rs
 +++ b/src/wkwebview/class/wry_web_view_ui_delegate.rs
-@@ -186,6 +186,18 @@
+@@ -139,11 +139,17 @@
+     fn request_media_capture_permission(
+       &self,
+       _webview: &WryWebView,
+-      _origin: &WKSecurityOrigin,
+-      _frame: &WKFrameInfo,
++      origin: &WKSecurityOrigin,
++      frame: &WKFrameInfo,
+       capture_type: WKMediaCaptureType,
+       decision_handler: &Block<dyn Fn(WKPermissionDecision)>,
+     ) {
++      // Iron patch: who asked (the frame's own origin and the page's), readable by the handler (`crate::media_source`).
++      crate::wkwebview::MEDIA_SOURCE.with(|s| {
++        let sec = |o: &WKSecurityOrigin| crate::SecOrigin { scheme: unsafe { o.protocol() }.to_string(), host: unsafe { o.host() }.to_string(), port: unsafe { o.port() } };
++        let fo = unsafe { frame.securityOrigin() };
++        *s.borrow_mut() = Some(crate::MediaSource { main_frame: unsafe { frame.isMainFrame() }, frame: sec(&fo), page: sec(origin) })
++      });
+       // Call user's permission handler if set
+       let decision = if let Some(handler) = &self.ivars().permission_handler {
+         let translate_response = |res: PermissionResponse| match res {
+@@ -173,6 +179,7 @@
+         WKPermissionDecision::Grant
+       };
+ 
++      crate::wkwebview::MEDIA_SOURCE.with(|s| s.borrow_mut().take());
+       (*decision_handler).call((decision,));
+     }
+ 
+@@ -186,6 +193,18 @@
        window_features: &objc2_web_kit::WKWindowFeatures,
      ) -> Option<Retained<objc2_web_kit::WKWebView>> {
        if let Some(new_window_req_handler) = &self.ivars().new_window_req_handler {
@@ -98,7 +147,7 @@ diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class
          let request = unsafe { action.request() };
          let url = request.URL().unwrap().absoluteString().unwrap();
  
-@@ -193,7 +205,7 @@
+@@ -193,7 +212,7 @@
          let screen = current_window.screen().unwrap();
          let screen_frame = screen.frame();
  
@@ -107,7 +156,7 @@ diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class
            url.to_string(),
            NewWindowFeatures {
              size: if let (Some(width), Some(height)) =
-@@ -294,7 +306,9 @@
+@@ -294,7 +313,9 @@
            }
            NewWindowResponse::Create { webview } => Some(webview),
            NewWindowResponse::Deny => None,
@@ -284,7 +333,7 @@ diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
  #[cfg(target_os = "macos")]
  mod drag_drop;
  mod navigation;
-@@ -105,6 +106,82 @@
+@@ -105,6 +106,94 @@
  use crate::util::Counter;
  
  static COUNTER: Counter = Counter::new();
@@ -292,6 +341,18 @@ diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 +// Iron patch: the frame of the new-window request being handled (main thread), or None.
 +thread_local! {
 +  pub(crate) static NEW_WINDOW_SOURCE: RefCell<Option<crate::NewWindowSource>> = const { RefCell::new(None) };
++}
++
++// Iron patch: the camera or microphone request being handled (main thread), or None.
++thread_local! {
++  pub(crate) static MEDIA_SOURCE: RefCell<Option<crate::MediaSource>> = const { RefCell::new(None) };
++}
++
++/// Iron patch: inside a permission handler called for a camera or microphone request (macOS, main
++/// thread), who asked: the requesting frame's own security origin (`frame.securityOrigin`) and the
++/// page's origin (the delegate's `origin` argument), never the page's address. None anywhere else.
++pub fn media_source() -> Option<crate::MediaSource> {
++  MEDIA_SOURCE.with(|s| s.borrow().clone())
 +}
 +
 +/// Iron patch: inside a new-window handler (macOS, main thread), the frame that asked for the new

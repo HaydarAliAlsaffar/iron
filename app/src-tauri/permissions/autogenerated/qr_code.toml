@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-qr-code"
+description = "Enables the qr_code command without any pre-configured scope."
+commands.allow = ["qr_code"]
+
+[[permission]]
+identifier = "deny-qr-code"
+description = "Denies the qr_code command without any pre-configured scope."
+commands.deny = ["qr_code"]

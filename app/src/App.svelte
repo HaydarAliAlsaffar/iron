@@ -72,12 +72,13 @@
   // Popovers hang from a toolbar button and are drawn by the popover webview (Overlay.svelte, placed
   // by overlay.rs), so they float over the page and the page does not move. Rust-driven password ones (pairing code, login picker, fill
   // note) hang from the key and win; Ali's own (rule log from the shield menu, downloads) come after.
-  type PopKind = 'pair' | 'pick' | 'save' | 'note' | 'rulelog' | 'downloads';
+  type PopKind = 'pair' | 'pick' | 'save' | 'note' | 'rulelog' | 'downloads' | 'siteinfo' | 'qr';
   let userPop = $state<PopKind | null>(null);
   const popKind = $derived<PopKind | null>(pair ? 'pair' : pwPick ? 'pick' : pwSave ? 'save' : pwNote ? 'note' : userPop);
   let shieldBtn: HTMLElement | undefined = $state();
   let keyBtn: HTMLElement | undefined = $state();
   let dlBtn: HTMLElement | undefined = $state();
+  let infoBtn: HTMLElement | undefined = $state();
   // Running downloads' bytes (Rust sends them with downloads-changed, about 4 times a second at most).
   type DlProgress = { id: number; done: number; total: number };
   let dlProg: DlProgress[] = $state([]);
@@ -105,7 +106,7 @@
   const T = (ms: number) => (still ? 0 : ms);
   const marked = $derived(bookmarks.find((b) => b.url === (snap.tabs.find((t) => t.id === snap.active)?.url ?? '\0')));
 
-  const popAnchor = $derived(popKind === 'rulelog' ? shieldBtn : popKind === 'downloads' ? dlBtn : keyBtn);
+  const popAnchor = $derived(popKind === 'rulelog' ? shieldBtn : popKind === 'downloads' ? dlBtn : popKind === 'siteinfo' || popKind === 'qr' ? infoBtn : keyBtn);
   const current = $derived(snap.tabs.find((t) => t.id === snap.active));
   const zoomPct = $derived(Math.round((current?.zoom ?? 1) * 100));
   const loading = $derived(!!current && !current.loaded && !current.lazy && !current.failed);
@@ -559,6 +560,7 @@
     });
     const offOffer = listen<number>('session-offer', (e) => (offer = e.payload));
     const offDownloads = listen('show-downloads', () => (userPop = 'downloads'));
+    const offQr = listen('show-qr', () => (userPop = 'qr'));
     const offDlProg = listen<{ progress?: DlProgress[] } | null>('downloads-changed', (e) => (dlProg = e.payload?.progress ?? []));
     // Menu shortcuts (Rust sends them): the chrome owns the star, the sidebar and the find bar.
     const offFind = listen('show-find', showFind);
@@ -617,6 +619,7 @@
       offFocus.then((f) => f());
       offOffer.then((f) => f());
       offDownloads.then((f) => f());
+      offQr.then((f) => f());
       offDlProg.then((f) => f());
       offLog.then((f) => f());
       offOverlay.then((f) => f());
@@ -774,6 +777,9 @@
       </form>
       {#if !focused && shown}
         <span class="host">{#if insecure}<span class="ns">Not Secure</span> {/if}{shown}</span>
+      {/if}
+      {#if siteHost}
+        <button class="ib in info" title="Site permissions" aria-label="Site permissions" aria-haspopup="dialog" aria-expanded={popKind === 'siteinfo'} bind:this={infoBtn} onclick={() => (userPop = userPop === 'siteinfo' ? null : 'siteinfo')}>{@render icon('M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 7.2V11M8 5v.2')}</button>
       {/if}
       {#if secure || pair || pwPick || pwSave || pwNote}
         <button class="ib in key" title="Passwords" aria-label="Passwords" aria-haspopup="menu" bind:this={keyBtn} onclick={keyMenu}>{@render icon('M5 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM7.5 8H14M12 8v2.5M10 8v2')}{#if pwPaired}<span class="kd" aria-hidden="true"></span>{/if}</button>

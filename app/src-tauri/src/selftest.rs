@@ -822,6 +822,12 @@ const ATTACK_JS: &str = r#"
     ["pw_status", {}],
     ["find", { text: "x", backwards: false }],
     ["find_close", {}],
+    ["site_perms", { tab: victim }],
+    ["site_perm_set", { site: "https://example.com", perm: "camera", decision: "allow" }],
+    ["site_perm_reset", { site: "https://example.com" }],
+    ["qr_code", { tab: victim }],
+    ["qr_copy", { tab: victim }],
+    ["qr_save", { tab: victim }],
     ["overlay_show", { spec: { kind: "note", left: 10, top: 10, arrow: 10, tab: null, pair: null, pick: null, note: "x" } }],
     ["overlay_hide", {}],
     ["overlay_state", {}],
@@ -1165,6 +1171,12 @@ const ATTACKED: &[&str] = &[
     "pw_pair_code",
     "pw_pair_cancel",
     "pw_lock",
+    "site_perms",
+    "site_perm_set",
+    "site_perm_reset",
+    "qr_code",
+    "qr_copy",
+    "qr_save",
     "overlay_show",
     "overlay_hide",
     "overlay_state",
@@ -12594,6 +12606,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_MUTE").is_some() {
             run.mute_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the site permission and QR code lines (IRON_ONLY_SITEPERMS=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_SITEPERMS").is_some() {
+            run.siteperms_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24228,6 +24249,10 @@ mod passkey_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_mute.rs"]
 mod mute_group;
+// ---- Site permissions and the QR code (IRON_ONLY_SITEPERMS), in selftest_siteperms.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_siteperms.rs"]
+mod siteperms_group;
 // ---- Downloads and Ask Where to Save Each File (IRON_ONLY_DOWNLOADS), in selftest_dl.rs ----
 #[path = "selftest_dl.rs"]
 mod dl;

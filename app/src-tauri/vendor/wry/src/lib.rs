@@ -386,7 +386,7 @@ pub(crate) mod wkwebview;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use wkwebview::*;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use wkwebview::{adopt_download, current_download, live_downloads, release_download, set_download_redirect_check, committing_navigation, navigation_history, navigation_main_frame, navigation_link_activated, navigation_resubmits, navigation_source, new_window_source, PrintMargin, PrintOptions, WryWebView};
+pub use wkwebview::{adopt_download, current_download, live_downloads, release_download, set_download_redirect_check, committing_navigation, navigation_history, navigation_main_frame, navigation_link_activated, navigation_resubmits, navigation_source, new_window_source, media_source, PrintMargin, PrintOptions, WryWebView};
 
 /// Iron patch: the frame that asked for a new window (see `new_window_source`).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -401,6 +401,27 @@ pub struct NewWindowSource {
   pub port: isize,
   /// That frame belongs to this view (not, say, an opener in another view).
   pub same_view: bool,
+}
+
+/// Iron patch: a security origin as WebKit gives it (port 0 for the scheme's own).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[derive(Debug, Clone)]
+pub struct SecOrigin {
+  pub scheme: String,
+  pub host: String,
+  pub port: isize,
+}
+
+/// Iron patch: who asked for the camera or microphone (see `media_source`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[derive(Debug, Clone)]
+pub struct MediaSource {
+  /// The request came from the top frame.
+  pub main_frame: bool,
+  /// The requesting frame's own origin (`WKFrameInfo.securityOrigin`).
+  pub frame: SecOrigin,
+  /// The page's origin (the delegate's `origin` argument; for a framed request this is the top page's).
+  pub page: SecOrigin,
 }
 
 #[cfg(target_os = "windows")]

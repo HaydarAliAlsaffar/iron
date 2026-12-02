@@ -84,6 +84,12 @@ const COMMANDS: &[&str] = &[
     "overlay_state",
     "overlay_size",
     "overlay_close",
+    "site_perms",
+    "site_perm_set",
+    "site_perm_reset",
+    "qr_code",
+    "qr_copy",
+    "qr_save",
     "title_double_click",
 ];
 

@@ -9,10 +9,12 @@
   import PairBar, { type Pair } from './PairBar.svelte';
   import RuleLogPanel from './RuleLogPanel.svelte';
   import DownloadsView from './DownloadsView.svelte';
+  import SiteInfoView from './SiteInfoView.svelte';
+  import QrView from './QrView.svelte';
   import type { Dismiss } from './dismiss';
 
   type Spec = {
-    kind: 'pair' | 'pick' | 'save' | 'note' | 'rulelog' | 'downloads';
+    kind: 'pair' | 'pick' | 'save' | 'note' | 'rulelog' | 'downloads' | 'siteinfo' | 'qr';
     gen: number;
     arrow: number;
     tab: number | null;
@@ -21,7 +23,7 @@
     save: { id: number; host: string; update: boolean; name: string } | null;
     note: string | null;
   };
-  const LABEL = { pair: 'Pair Iron with Passwords', pick: 'Pick a login', save: 'Save login', note: 'Passwords', rulelog: 'What Iron did on this page', downloads: 'Downloads' };
+  const LABEL = { pair: 'Pair Iron with Passwords', pick: 'Pick a login', save: 'Save login', note: 'Passwords', rulelog: 'What Iron did on this page', downloads: 'Downloads', siteinfo: 'Site permissions', qr: 'QR code for this page' };
   let spec = $state<Spec | null>(null);
   let pop: { measure(): number } | undefined = $state();
   let height = $state(0);
@@ -90,6 +92,10 @@
       <RuleLogPanel tab={spec.tab} />
     {:else if spec.kind === 'downloads'}
       <DownloadsView />
+    {:else if spec.kind === 'siteinfo'}
+      <SiteInfoView tab={spec.tab} />
+    {:else if spec.kind === 'qr'}
+      <QrView tab={spec.tab} />
     {/if}
   </Popover>
 {/if}

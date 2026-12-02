@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-qr-copy"
+description = "Enables the qr_copy command without any pre-configured scope."
+commands.allow = ["qr_copy"]
+
+[[permission]]
+identifier = "deny-qr-copy"
+description = "Denies the qr_copy command without any pre-configured scope."
+commands.deny = ["qr_copy"]

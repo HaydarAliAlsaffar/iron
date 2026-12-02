@@ -139,11 +139,17 @@ define_class!(
     fn request_media_capture_permission(
       &self,
       _webview: &WryWebView,
-      _origin: &WKSecurityOrigin,
-      _frame: &WKFrameInfo,
+      origin: &WKSecurityOrigin,
+      frame: &WKFrameInfo,
       capture_type: WKMediaCaptureType,
       decision_handler: &Block<dyn Fn(WKPermissionDecision)>,
     ) {
+      // Iron patch: who asked (the frame's own origin and the page's), readable by the handler (`crate::media_source`).
+      crate::wkwebview::MEDIA_SOURCE.with(|s| {
+        let sec = |o: &WKSecurityOrigin| crate::SecOrigin { scheme: unsafe { o.protocol() }.to_string(), host: unsafe { o.host() }.to_string(), port: unsafe { o.port() } };
+        let fo = unsafe { frame.securityOrigin() };
+        *s.borrow_mut() = Some(crate::MediaSource { main_frame: unsafe { frame.isMainFrame() }, frame: sec(&fo), page: sec(origin) })
+      });
       // Call user's permission handler if set
       let decision = if let Some(handler) = &self.ivars().permission_handler {
         let translate_response = |res: PermissionResponse| match res {
@@ -173,6 +179,7 @@ define_class!(
         WKPermissionDecision::Grant
       };
 
+      crate::wkwebview::MEDIA_SOURCE.with(|s| s.borrow_mut().take());
       (*decision_handler).call((decision,));
     }
 

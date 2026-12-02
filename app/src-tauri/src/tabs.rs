@@ -414,6 +414,9 @@ pub(crate) fn close_view(w: &Webview) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     let _ = w.with_webview(|pw| crate::mac::audio::detach(pw.inner()));
     let r = close_or_fail(w);
+    if r.is_ok() {
+        crate::permissions::forget_tab(w.label());
+    }
     #[cfg(target_os = "macos")]
     if r.is_err() {
         if let Some(id) = w.label().strip_prefix("tab-").and_then(|n| n.parse::<u32>().ok()) {
@@ -429,6 +432,9 @@ pub(crate) fn close_view(w: &Webview) -> tauri::Result<()> {
 fn close_view_now(w: &Webview, ptr: *mut std::ffi::c_void) -> tauri::Result<()> {
     crate::mac::audio::detach(ptr);
     let r = close_or_fail(w);
+    if r.is_ok() {
+        crate::permissions::forget_tab(w.label());
+    }
     if r.is_err() {
         if let Some(id) = w.label().strip_prefix("tab-").and_then(|n| n.parse::<u32>().ok()) {
             rewatch(w.app_handle(), id, ptr);
@@ -986,6 +992,10 @@ fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(
         }
         Ok((true, freeze.then(|| (t.url.clone(), t.commits, t.freeze))))
     })?;
+    // Shared with Claude: any camera or microphone grant the page holds ends (permissions.rs).
+    if changed && on {
+        crate::permissions::drop_grants(app, id);
+    }
     if sidebar {
         // The tab is the job's now. An outside click or typing already past its owner check (under
         // the input lock) finishes first; none starts after this.
@@ -1892,6 +1902,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
     let watch = Watch::start(app, id);
     let new_window_app = app.clone();
     let nav_app = app.clone();
+    let perm_app = app.clone();
     let origins = ipc_guard::app_origins(app);
     let is_hidden = hidden.is_some();
     // A borrowed sign-in's page (Phase 4 step 3): the exact host it may load, taken once here.
@@ -2007,7 +2018,26 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             }
             allowed
         })
-        .on_permission_request(move |_, kind| if hidden.is_some() { crate::permissions::decide_hidden(kind) } else { crate::permissions::decide(kind) })
+        .on_permission_request(move |wv, kind| {
+            if hidden.is_some() {
+                return crate::permissions::decide_hidden(kind);
+            }
+            // Ali's saved camera and microphone choice, decided from the requesting frame's own origin as
+            // WebKit gave it (wry patch `media_source`), never from the page's address. Only the top
+            // frame can be allowed; a Claude tab never gets an Allow.
+            #[cfg(target_os = "macos")]
+            let src = tauri_runtime_wry::wry::media_source();
+            #[cfg(target_os = "macos")]
+            let src = src.as_ref().map(|s| crate::permissions::Req {
+                main: s.main_frame,
+                frame: (s.frame.scheme.as_str(), s.frame.host.as_str(), s.frame.port),
+                page: (s.page.scheme.as_str(), s.page.host.as_str(), s.page.port),
+            });
+            #[cfg(not(target_os = "macos"))]
+            let src = None;
+            // Whether this is a Claude tab is read inside the store's lock (permissions.rs), not before it.
+            crate::permissions::decide_for(&perm_app, wv.label(), src, &|| with(&perm_app, |i| i.tabs.iter().any(|t| t.id == id && t.agent)), kind)
+        })
         // Downloads land only in the downloads folder, under a cleaned name (downloads.rs).
         .on_download(|wv, event| match event {
             DownloadEvent::Requested { url, destination } => crate::downloads::requested(wv.app_handle(), wv.label(), &url, destination),
@@ -2039,6 +2069,10 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 if let Some(n) = wv.label().strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) {
                     crate::fullscreen::tab_gone(wv.app_handle(), n);
                 }
+            }
+            // A new page: grants noted for another origin belonged to the old document (permissions.rs).
+            if !done {
+                crate::permissions::tab_moved(wv.label(), &url);
             }
             let hidden = is_hidden;
             update(wv.app_handle(), wv.label(), |t| {

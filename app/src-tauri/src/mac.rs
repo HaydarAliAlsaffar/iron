@@ -5,6 +5,7 @@ pub mod audio;
 pub mod auth;
 pub mod apw;
 pub mod blocker;
+pub mod capture;
 pub mod channel;
 pub mod cookies;
 // The password fill (Phase 5 step 4): Ali's click, Touch ID, the helper, the seal.
@@ -23,6 +24,7 @@ pub mod passkey;
 pub mod pagemenu;
 pub mod pagetools;
 pub mod popup;
+pub mod qr;
 // Save and update logins (Phase 6 step 2): a real Enter or submit press, then Iron's Save bar.
 pub mod save;
 pub mod shot;

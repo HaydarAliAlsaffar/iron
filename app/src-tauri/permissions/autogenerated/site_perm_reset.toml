@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-site-perm-reset"
+description = "Enables the site_perm_reset command without any pre-configured scope."
+commands.allow = ["site_perm_reset"]
+
+[[permission]]
+identifier = "deny-site-perm-reset"
+description = "Denies the site_perm_reset command without any pre-configured scope."
+commands.deny = ["site_perm_reset"]
