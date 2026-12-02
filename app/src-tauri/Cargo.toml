@@ -43,7 +43,8 @@ regex = "=1.13.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKUserContentController", "WKUserScript", "WKContentRuleList", "WKContentRuleListStore", "objc2-app-kit", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKFrameInfo", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKHTTPCookieStore", "WKPreferences", "WKFindConfiguration", "WKFindResult", "WKBackForwardList", "WKBackForwardListItem", "WKNavigation", "block2"] }
 # Both already in the tree through wry. For "was this a real click" (mac.rs user_gesture_now). NSGraphicsContext: the event constructors of mac/input.rs (step 5).
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSWorkspace", "NSView", "NSWindow", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAlert", "NSPrintInfo", "NSPrintOperation", "NSButton", "NSTextField", "NSControl", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSMenu", "NSMenuItem", "block2"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSWorkspace", "NSView", "NSWindow", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAlert", "NSPrintInfo", "NSPrintOperation", "NSButton", "NSTextField", "NSControl", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSMenu", "NSMenuItem", "NSRunningApplication", "block2"] }
+# NSRunningApplication: openURLs:withApplicationAtURL: needs it (app links open with the exact app shown). Feature only.
 # NSMenu, NSMenuItem: the field menu Iron owns, so it can close it (mac/names.rs). Features only; muda builds them already.
 # NSTextField: the name box of File > Profile > New Profile (mac/cookies.rs ask_text). Feature only, no new crate.
 # NSURL, NSDictionary, NSArray, NSError: quarantine and "show in Finder" for downloads (step 8).
@@ -67,7 +68,8 @@ tauri-runtime-wry = { path = "vendor/tauri-runtime-wry" }
 # One small patch (vendor/wry.patch): the new-window handler can read which frame asked (main
 # frame or its origin), so a cross-site frame cannot spend the page's click; the navigation handler
 # can read whether a form is sent again, whether the navigation is the top frame's and a Back or
-# Forward, and the page-load handler which WKNavigation commits. Same version.
+# Forward, which frame asked for it with its origin and view and whether it is a followed link (app links),
+# and the page-load handler which WKNavigation commits. Same version.
 wry = { path = "vendor/wry" }
 
 [features]

@@ -1,5 +1,6 @@
 // All the Objective-C (unsafe) code lives here. Callers reach a tab's WKWebView through
 // Tauri's `with_webview`, which runs the closure on the main thread, as AppKit requires.
+pub mod applinks;
 pub mod auth;
 pub mod apw;
 pub mod blocker;

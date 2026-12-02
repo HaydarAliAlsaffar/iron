@@ -498,6 +498,14 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             fx.echo.lock().unwrap().push((n.clone(), method.clone(), body.clone()));
             (200, POPOPEN_HTML.replace("__N__", &format!("echo-{n}")))
         }
+        ("GET", "/applink") => (200, applink_page(&param(query, "k").unwrap_or_default())),
+        // An answer with no page: the load that asked for it never commits.
+        ("GET", "/r204") => (204, String::new()),
+        // A server redirect straight to an app link (app links fix round 3).
+        ("GET", "/r302") => {
+            extra = format!("Location: {}://open?n=r302\r\n", crate::applinks::test::SCHEME);
+            (302, String::new())
+        }
         ("GET", "/fstest") => (200, FSTEST_HTML.to_string()),
         ("GET", "/fsframe") => (200, FSFRAME_HTML.to_string()),
         ("GET", "/navtest") => (200, NAVTEST_HTML.replace("__KIND__", &param(query, "kind").unwrap_or_default()).replace("__VICTIM__", &param(query, "victim").unwrap_or_else(|| "0".into()))),
@@ -817,6 +825,40 @@ try {
   document.getElementById("fv").requestFullscreen().then(() => rep({ n: "fs-frame-req", r: "resolved" }), (e) => rep({ n: "fs-frame-req", r: "rejected " + e.name }));
 } catch (e) { rep({ n: "fs-frame-req", r: "threw " + e.name }); }
 </script>"#;
+
+// App links (IRON_ONLY_APPLINKS): one link and one window.open button to an app link of kind `k`
+// (the selftest's fake app, a blocked kind, or a kind no app opens). The page reports ready-<k>;
+// "redirect" and "iframe" then go there by themselves 300 ms later, with no click. "xframe" holds a
+// frame of another site ("inner" on localhost) and reports ready once it loaded; a message makes that
+// frame click its target=_blank app link. `k` is a checked query value ([A-Za-z0-9._-]), so it needs
+// no escaping.
+fn applink_page(k: &str) -> String {
+    let href = match k {
+        "blocked" => "x-man-page://ls".to_string(),
+        "noapp" => "ironselftest-noapp://x".to_string(),
+        "other" => format!("{}://open?n={k}", crate::applinks::test::OTHER_SCHEME),
+        "term" => format!("{}://open?n={k}", crate::applinks::test::TERM_SCHEME),
+        _ => format!("{}://open?n={k}", crate::applinks::test::SCHEME),
+    };
+    let ready = format!("navigator.sendBeacon('/report',JSON.stringify({{n:'ready-{k}'}}))");
+    let (now, auto) = match k {
+        "redirect" | "redirectq" => (ready, format!("location.href='{href}'")),
+        // Starts a load of another site that never commits (a 204), then sends itself to the app.
+        "spoof" => (ready, format!("location.href='http://localhost:'+location.port+'/r204';setTimeout(function(){{location.href='{href}'}},500)")),
+        "redirect2" => (ready, format!("location.href='{href}';setTimeout(function(){{location.href='{href}'}},600)")),
+        "iframe" => (ready, format!("var f=document.createElement('iframe');f.src='{href}';document.body.appendChild(f)")),
+        "xframe" => (format!("var f=document.createElement('iframe');f.onload=function(){{{ready}}};f.src='http://localhost:'+location.port+'/applink?k=inner';document.body.appendChild(f)"), String::new()),
+        // The same frame, sandboxed: an opaque origin, so no site Iron can name.
+        // The link goes to another site (localhost) that answers with a server redirect to the app.
+        "r302link" => (format!("document.getElementById('a').href='http://localhost:'+location.port+'/r302';{ready}"), String::new()),
+        // This page opens a popup with Ali's click, then drives it to the app link 1.5 s later.
+        "opener" => (format!("window.go=function(){{var w=window.open('/applink?k=popped');setTimeout(function(){{w.location.href='{href}'}},1500)}};{ready}"), String::new()),
+        "sframe" => (format!("var f=document.createElement('iframe');f.sandbox='allow-scripts allow-popups';f.onload=function(){{{ready}}};f.src='http://localhost:'+location.port+'/applink?k=inner';document.body.appendChild(f)"), String::new()),
+        "inner" => (format!("{ready};addEventListener('message',function(){{var a=document.getElementById('a');a.target='_blank';a.click()}})"), String::new()),
+        _ => (ready, String::new()),
+    };
+    format!("<!doctype html><title>applink</title><a id=a href=\"{href}\">Open app</a> <button id=w onclick=\"window.open('{href}')\">Open window</button> <button id=n>Nothing</button><script>{now};setTimeout(function(){{{auto}}},300)</script>")
+}
 
 const NAVTEST_HTML: &str = r#"<!doctype html><meta charset="utf-8"><title>navtest</title><script>
 const kind = "__KIND__";
@@ -12333,6 +12375,16 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_PROFILES").is_some() {
             run.profiles();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the app link tests (IRON_ONLY_APPLINKS=1; IRON_APPLINK_CONTROL=<name> fails one line).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_APPLINKS").is_some() {
+            sleep(Duration::from_secs(2));
+            run.applink_lines();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24457,5 +24509,383 @@ impl Run {
             let _ = tabs::close(&self.app, id);
         }
         println!("INFO cost: {url} DOMContentLoaded/load per load: {}", seen.join(", "));
+    }
+}
+
+// App links (applinks.rs, 02/12/26): IRON_ONLY_APPLINKS=1. IRON_APPLINK_CONTROL=<name> turns one
+// check off and fails its line: twice, cancelopens, noalways, nogesture, noblock, nolookup, agent.
+// No app is ever opened: a selftest build only records the hand-off (applinks.rs `hand`).
+#[cfg(target_os = "macos")]
+impl Run {
+    /// Opens /applink?k=K, waits for its ready report, then counts a real click (`mint`, what mac.rs's
+    /// event monitor calls) and runs `js` in it. Waits for the app link attempt and its answer.
+    /// Returns (questions shown, addresses handed over).
+    fn al_case(&self, k: &str, mint: bool, js: &str, answers: &[(bool, bool)]) -> Result<(Vec<String>, Vec<String>), String> {
+        self.al_case_at(k, mint, Duration::ZERO, js, answers)
+    }
+
+    /// `al_case`, with `js` run `late` after the click.
+    fn al_case_at(&self, k: &str, mint: bool, late: Duration, js: &str, answers: &[(bool, bool)]) -> Result<(Vec<String>, Vec<String>), String> {
+        use crate::applinks::test;
+        test::SHOWN.lock().unwrap().clear();
+        test::HANDED.lock().unwrap().clear();
+        test::HANDED_APPS.lock().unwrap().clear();
+        test::ENDS.store(0, Ordering::SeqCst);
+        if k != "redirectq" {
+            test::forget_quota(); // only the limit line counts across cases
+        }
+        *test::ANSWERS.lock().unwrap() = answers.iter().copied().collect();
+        let (before, ready) = (test::ATTEMPTS.load(Ordering::SeqCst), format!("ready-{k}"));
+        let n0 = self.fx.count(&ready);
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", &format!("/applink?k={k}"))).unwrap())?;
+        let res = (|| {
+            if !wait(|| self.fx.count(&ready) > n0) {
+                return Err("the page never reported ready".to_string());
+            }
+            if mint {
+                tabs::gestured(&self.app);
+            }
+            sleep(late);
+            if !js.is_empty() {
+                self.app.get_webview(&format!("tab-{id}")).ok_or("no view")?.eval(js).map_err(|e| e.to_string())?;
+            }
+            let want = if k == "redirect2" { 2 } else { 1 };
+            if k == "redirect2" {
+                // Ali's click elsewhere between the two tries: the one-question rule is reset, so only
+                // the once-per-page rule can stop the second.
+                if wait_for(Duration::from_secs(10), || !test::SHOWN.lock().unwrap().is_empty()).is_none() {
+                    return Err("the page's first try never asked".into());
+                }
+                crate::applinks::real_input();
+            }
+            if wait_for(Duration::from_secs(10), || test::ATTEMPTS.load(Ordering::SeqCst) >= before + want).is_none() {
+                return Err("the page never tried the app link".into());
+            }
+            sleep(Duration::from_millis(800 + test::ASK_DELAY_MS.load(Ordering::SeqCst))); // the question's own thread
+            Ok((test::SHOWN.lock().unwrap().clone(), test::HANDED.lock().unwrap().clone()))
+        })();
+        let _ = tabs::close(&self.app, id);
+        test::ANSWERS.lock().unwrap().clear();
+        sleep(Duration::from_millis(300));
+        res
+    }
+
+    fn applink_lines(&mut self) {
+        use crate::applinks::test::{APP, SCHEME};
+        let url = |k: &str| format!("{SCHEME}://open?n={k}");
+        let click = "document.getElementById('a').click()";
+        let site = format!("http://127.0.0.1:{}", self.fx.port);
+        let said = |s: &[String], h: &[String]| format!("shown {s:?}, handed {h:?}");
+        let r = self.al_case("click", true, click, &[(true, false)]).and_then(|(s, h)| {
+            let want = format!("Open {APP}? | {site} wants to open {SCHEME}://open | Always allow {site} to open {SCHEME} links");
+            let apps = crate::applinks::test::HANDED_APPS.lock().unwrap().clone();
+            let msg = format!("{}, apps {apps:?}", said(&s, &h));
+            if s == [want] && h == [url("click")] && apps == [crate::applinks::test::APP_PATH] { Ok(msg) } else { Err(msg) }
+        });
+        self.report("app link: a click on a link asks, naming the app, the site and the link, and Open hands it to that app exactly once (IRON_APPLINK_CONTROL=twice fails it)", r);
+        let r = self.al_case("click", true, click, &[]).and_then(|(s, h)| if s.len() == 1 && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: Cancel hands nothing over (IRON_APPLINK_CONTROL=cancelopens fails it)", r);
+        let r = self.applink_always(click, &url("click"));
+        self.report("app link: Always allow, then a second click hands it over with no question; the History menu item removes it (IRON_APPLINK_CONTROL=noalways fails it)", r);
+        let r = self.applink_frames(click);
+        self.report("app link: a frame of another site, with the top site always allowed, asks with no Always allow checkbox right after a click and hands nothing; 2 s after the click it asks nothing and hands nothing (IRON_APPLINK_CONTROL=framemain fails it)", r);
+        let no_box = |s: &[String]| s.len() == 1 && s[0].ends_with(" | ");
+        let r = self.al_case("redirect", false, "", &[]).and_then(|(s, h)| if no_box(&s) && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: a launch page that sends itself to the app with no click asks once, with no Always allow checkbox; Cancel hands nothing (IRON_APPLINK_CONTROL=clickonly fails it)", r);
+        let r = self.al_case("redirect2", false, "", &[]).and_then(|(s, h)| if no_box(&s) && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: a second try with no click on the same page load asks nothing (IRON_APPLINK_CONTROL=noclickrepeat fails it)", r);
+        let r = self.applink_noclick_always(click);
+        self.report("app link: on an always-allowed site a launch page with no click still asks, with no checkbox, and does not open by itself (IRON_APPLINK_CONTROL=noclickalways fails it)", r);
+        let r = self.al_case("iframe", false, "", &[(true, false)]).and_then(|(s, h)| if s.is_empty() && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: a frame sent there with no click asks nothing and hands nothing (IRON_APPLINK_CONTROL=nogesture fails it)", r);
+        let r = self.with_always(click, || self.al_case("click", true, "location.href=document.getElementById('a').href", &[])).and_then(|(s, h)| if no_box(&s) && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: on an always-allowed site, a script sending the page to the app right after a click (not a followed link) asks with no checkbox and does not open by itself (IRON_APPLINK_CONTROL=anyclick fails it)", r);
+        let r = self.al_case("other", true, click, &[]).and_then(|(s, h)| if no_box(&s) && s[0].contains("ironselftest-other://open?n=other |") && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: a kind not on the Always allow list, after a click on its link, asks with no checkbox and shows the query (IRON_APPLINK_CONTROL=anybox fails it)", r);
+        let r = self.applink_quota();
+        self.report("app link: a site whose launch page is cancelled twice with no click, with Ali's clicks between, gets no third no-click question (IRON_APPLINK_CONTROL=noquota fails it)", r);
+        let r = self.applink_global();
+        self.report("app link: after one no-click question, a second launch page asks nothing until Ali's next click or key press (IRON_APPLINK_CONTROL=noglobal fails it)", r);
+        let r = self.al_case("term", true, click, &[(true, false)]).and_then(|(s, h)| if s.is_empty() && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: a kind whose app is Terminal (blocked by bundle id), after a click, asks nothing and hands nothing (IRON_APPLINK_CONTROL=noappblock fails it)", r);
+        let r = self.applink_opener();
+        self.report("app link: an opener page driving its popup to an app link is not the popup's own page: no click on the popup, no question (IRON_APPLINK_CONTROL=anyview fails it)", r);
+        let r = self.applink_redirect(click);
+        self.report("app link: on an always-allowed site, a click on a link to another site that answers with a server redirect to the app asks, naming that site (from the page), with no checkbox (IRON_APPLINK_CONTROL=nopending and nofrom fail it)", r);
+        let want = format!("| http://localhost:{0} (from http://127.0.0.1:{0}) wants to open ", self.fx.port);
+        let r = self.al_case("spoof", false, "", &[]).and_then(|(s, h)| if s.len() == 1 && s[0].contains(&want) && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: a page that starts a load of another site that never commits (a 204) and then sends itself to the app is named too: \"<that site> (from <page>)\" (IRON_APPLINK_CONTROL=nofrom fails it)", r);
+        let r = self.applink_fresh_redirect();
+        self.report("app link: a new tab whose first answer is a server redirect to the app asks once with no click, naming the redirecting site (IRON_APPLINK_CONTROL=nopending fails it)", r);
+        let r = self.applink_end(click);
+        self.report("app link: when the page commits a new page while the question is up, the question ends with nothing handed (IRON_APPLINK_CONTROL=noend fails it)", r);
+        let r = self.applink_other_app(click);
+        self.report("app link: Always allow is kept for the app shown; when another app owns the kind, a click asks again and Open hands it to the app now shown (IRON_APPLINK_CONTROL=anyapp fails it)", r);
+        let r = self.al_case("sframe", true, "frames[0].postMessage('go','*')", &[(true, false)]).and_then(|(s, h)| if s.is_empty() && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+        self.report("app link: a sandboxed frame (no site to name) right after a click asks nothing and hands nothing (IRON_APPLINK_CONTROL=anyframe fails it)", r);
+        let r = self.applink_still(click);
+        self.report("app link: when the page moves on while the question is up, Open hands nothing (IRON_APPLINK_CONTROL=nostill fails it)", r);
+        let r = self.applink_typed();
+        self.report("app link: an app link typed in the address bar asks (You typed and the link, no checkbox) and Open hands it over once; a typed blocked kind is refused with no question (IRON_APPLINK_CONTROL=notyped fails it)", r);
+        for (k, line) in [
+            ("blocked", "app link: a blocked kind (x-man-page) after a click asks nothing and hands nothing (IRON_APPLINK_CONTROL=noblock, which also lets blocked apps through since x-man-page opens Terminal, fails it)"),
+            ("noapp", "app link: a kind no app opens, after a click, asks nothing and hands nothing (IRON_APPLINK_CONTROL=nolookup fails it)"),
+        ] {
+            let r = self.al_case(k, true, click, &[(true, false)]).and_then(|(s, h)| if s.is_empty() && h.is_empty() { Ok(said(&s, &h)) } else { Err(said(&s, &h)) });
+            self.report(line, r);
+        }
+        let n0 = tabs::snapshot(&self.app).tabs.len();
+        let r = self.al_case("win", true, "document.getElementById('w').click()", &[(true, false)]).and_then(|(s, h)| {
+            let n = tabs::snapshot(&self.app).tabs.len();
+            let msg = format!("{}, tabs {n0} then {n}", said(&s, &h));
+            if s.len() == 1 && h == [url("win")] && n == n0 { Ok(msg) } else { Err(msg) }
+        });
+        self.report("app link: window.open after a click asks too and opens no tab; Open hands it over once (IRON_APPLINK_CONTROL=twice fails it)", r);
+        let r = self.applink_agent();
+        self.report("app link: in Claude's tab a click on an app link asks nothing, hands nothing, and the click result says app links are not allowed (IRON_APPLINK_CONTROL=agent fails it); a try by the page before a later click is not in that click's result (IRON_APPLINK_CONTROL=stalenote fails it)", r);
+    }
+
+    fn applink_always(&self, click: &str, url: &str) -> Result<String, String> {
+        let (s1, h1) = self.al_case("click", true, click, &[(true, true)])?;
+        let rows = crate::applinks::allowed(&self.app);
+        let (s2, h2) = self.al_case("click", true, click, &[])?;
+        for (scheme, key) in &rows {
+            crate::applinks::on_menu(&self.app, &crate::applinks::menu_id(scheme, key));
+        }
+        let left = crate::applinks::allowed(&self.app);
+        let msg = format!("first: shown {} handed {h1:?}; rows {rows:?}; second: shown {s2:?} handed {h2:?}; after removal {left:?}", s1.len());
+        let ok = s1.len() == 1 && h1 == [url] && rows.len() == 1 && rows[0].0 == crate::applinks::test::SCHEME && s2.is_empty() && h2 == [url] && left.is_empty();
+        if ok { Ok(msg) } else { Err(msg) }
+    }
+
+    /// The top site is always allowed first; its frame of another site (localhost) then clicks a
+    /// target=_blank app link, right after Ali's click and 2 s after it. The row is removed at the end.
+    fn applink_frames(&self, click: &str) -> Result<String, String> {
+        let go = "frames[0].postMessage('go','*')";
+        let asker = format!("| http://localhost:{0} (inside http://127.0.0.1:{0}) wants to open", self.fx.port);
+        let saved = self.al_case("click", true, click, &[(true, true)]);
+        let soon = self.al_case("xframe", true, go, &[]);
+        let late = self.al_case_at("xframe", true, Duration::from_secs(2), go, &[(true, false)]);
+        let rows = crate::applinks::allowed(&self.app);
+        for (scheme, key) in &rows {
+            crate::applinks::on_menu(&self.app, &crate::applinks::menu_id(scheme, key));
+        }
+        let msg = format!("saved {saved:?}, rows {rows:?}; right after {soon:?}; 2 s after {late:?}");
+        let ok = matches!(&saved, Ok((_, h)) if h.len() == 1)
+            && rows.len() == 1
+            && matches!(&soon, Ok((s, h)) if s.len() == 1 && s[0].contains(&asker) && s[0].ends_with(" | ") && h.is_empty())
+            && matches!(&late, Ok((s, h)) if s.is_empty() && h.is_empty());
+        if ok { Ok(msg) } else { Err(msg) }
+    }
+
+    /// The top site is always allowed first, then its launch page tries with no click. Row removed after.
+    fn applink_noclick_always(&self, click: &str) -> Result<String, String> {
+        let saved = self.al_case("click", true, click, &[(true, true)]);
+        let rows = crate::applinks::allowed(&self.app);
+        let launch = self.al_case("redirect", false, "", &[]);
+        for (scheme, key) in &rows {
+            crate::applinks::on_menu(&self.app, &crate::applinks::menu_id(scheme, key));
+        }
+        let msg = format!("saved {saved:?}, rows {rows:?}; launch page {launch:?}");
+        let ok = matches!(&saved, Ok((_, h)) if h.len() == 1) && rows.len() == 1 && matches!(&launch, Ok((s, h)) if s.len() == 1 && s[0].ends_with(" | ") && h.is_empty());
+        if ok { Ok(msg) } else { Err(msg) }
+    }
+
+    /// Run `f` with the top site always allowed for the test kind (saved by a click, removed after).
+    fn with_always(&self, click: &str, f: impl FnOnce() -> Result<(Vec<String>, Vec<String>), String>) -> Result<(Vec<String>, Vec<String>), String> {
+        let saved = self.al_case("click", true, click, &[(true, true)]);
+        let rows = crate::applinks::allowed(&self.app);
+        let res = f();
+        for (scheme, key) in &rows {
+            crate::applinks::on_menu(&self.app, &crate::applinks::menu_id(scheme, key));
+        }
+        match saved {
+            Ok((_, h)) if h.len() == 1 && rows.len() == 1 => res,
+            _ => Err(format!("the Always allow was not saved: {saved:?}, rows {rows:?}")),
+        }
+    }
+
+    /// The launch page with no click, cancelled, on three fresh loads of one site, Ali clicking
+    /// elsewhere before each (so the one-question rule does not decide it).
+    fn applink_quota(&self) -> Result<String, String> {
+        crate::applinks::test::forget_quota();
+        let mut n = Vec::new();
+        for _ in 0..3 {
+            tabs::gestured(&self.app);
+            let (s, h) = self.al_case("redirectq", false, "", &[])?;
+            n.push((s.len(), h.len()));
+        }
+        crate::applinks::test::forget_quota();
+        let msg = format!("(shown, handed) per load {n:?}");
+        if n == [(1, 0), (1, 0), (0, 0)] { Ok(msg) } else { Err(msg) }
+    }
+
+    /// Two launch pages with no click between them (the first answered Open, so the per-site memory
+    /// has no Cancel), then Ali clicks and a third asks again.
+    fn applink_global(&self) -> Result<String, String> {
+        crate::applinks::test::forget_quota();
+        let a = self.al_case("redirectq", false, "", &[(true, false)])?;
+        let b = self.al_case("redirectq", false, "", &[(true, false)])?;
+        tabs::gestured(&self.app);
+        let c = self.al_case("redirectq", false, "", &[(true, false)])?;
+        crate::applinks::test::forget_quota();
+        let n = [a.0.len(), b.0.len(), c.0.len()];
+        let msg = format!("shown per load {n:?}");
+        if n == [1, 0, 1] { Ok(msg) } else { Err(msg) }
+    }
+
+    /// The opener's click opens a popup (a tab of its own); 1.5 s later the opener sends the popup to
+    /// the app link. Nobody clicked the popup. Every new tab is closed after.
+    fn applink_opener(&self) -> Result<String, String> {
+        let before: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).collect();
+        let r = self.al_case("opener", true, "go()", &[(true, false)]);
+        let new: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).filter(|i| !before.contains(i)).collect();
+        for t in &new {
+            let _ = tabs::close(&self.app, *t);
+        }
+        let (s, h) = r?;
+        let msg = format!("popups {}, shown {s:?}, handed {h:?}", new.len());
+        if new.len() == 1 && s.is_empty() && h.is_empty() { Ok(msg) } else { Err(msg) }
+    }
+
+    /// 127.0.0.1 is always allowed; its link goes to localhost, which redirects to the app link.
+    fn applink_redirect(&self, click: &str) -> Result<String, String> {
+        let (s, h) = self.with_always(click, || self.al_case("r302link", true, click, &[]))?;
+        let want = format!("| http://localhost:{0} (from http://127.0.0.1:{0}) wants to open ", self.fx.port);
+        let msg = format!("shown {s:?}, handed {h:?}");
+        if s.len() == 1 && s[0].contains(&want) && s[0].ends_with(" | ") && h.is_empty() { Ok(msg) } else { Err(msg) }
+    }
+
+    /// A tab opened straight on localhost/r302: nothing committed, no click.
+    fn applink_fresh_redirect(&self) -> Result<String, String> {
+        use crate::applinks::test;
+        test::forget_quota();
+        test::SHOWN.lock().unwrap().clear();
+        test::HANDED.lock().unwrap().clear();
+        let before = test::ATTEMPTS.load(Ordering::SeqCst);
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url("localhost", "/r302")).unwrap())?;
+        let tried = wait_for(Duration::from_secs(10), || test::ATTEMPTS.load(Ordering::SeqCst) > before).is_some();
+        sleep(Duration::from_millis(800));
+        let (s, h) = (test::SHOWN.lock().unwrap().clone(), test::HANDED.lock().unwrap().clone());
+        let _ = tabs::close(&self.app, id);
+        sleep(Duration::from_millis(300));
+        let want = format!("| http://localhost:{} wants to open ", self.fx.port);
+        let msg = format!("tried {tried}, shown {s:?}, handed {h:?}");
+        if tried && s.len() == 1 && s[0].contains(&want) && s[0].ends_with(" | ") && h.is_empty() { Ok(msg) } else { Err(msg) }
+    }
+
+    /// The question waits 3 s; the page goes elsewhere 0.3 s after the click and commits.
+    fn applink_end(&self, click: &str) -> Result<String, String> {
+        use crate::applinks::test;
+        test::ASK_DELAY_MS.store(3000, Ordering::SeqCst);
+        let js = format!("{click};setTimeout(function(){{location.href='/applink?k=moved'}},300)");
+        let r = self.al_case("click", true, &js, &[(true, false)]);
+        test::ASK_DELAY_MS.store(0, Ordering::SeqCst);
+        let (s, h) = r?;
+        let ends = test::ENDS.load(Ordering::SeqCst);
+        let msg = format!("shown {}, ended {ends}, handed {h:?}", s.len());
+        if s.len() == 1 && ends == 1 && h.is_empty() { Ok(msg) } else { Err(msg) }
+    }
+
+    /// Always allowed with the test app; then the kind belongs to another app.
+    fn applink_other_app(&self, click: &str) -> Result<String, String> {
+        use crate::applinks::test;
+        let res = self.with_always(click, || {
+            test::OTHER_APP.store(true, Ordering::SeqCst);
+            let r = self.al_case("click", true, click, &[(true, false)]);
+            test::OTHER_APP.store(false, Ordering::SeqCst);
+            r
+        });
+        let apps = test::HANDED_APPS.lock().unwrap().clone();
+        let msg = format!("{res:?}, apps {apps:?}");
+        match &res {
+            Ok((s, h)) if s.len() == 1 && s[0].starts_with("Open Other Test App?") && h.len() == 1 && apps == [test::OTHER_PATH] => Ok(msg),
+            _ => Err(msg),
+        }
+    }
+
+    /// The question waits 1.5 s, Ali says Open, but the page went elsewhere 0.3 s after his click.
+    fn applink_still(&self, click: &str) -> Result<String, String> {
+        use crate::applinks::test;
+        test::ASK_DELAY_MS.store(1500, Ordering::SeqCst);
+        test::NO_END.store(true, Ordering::SeqCst); // the question stays up, so the last look decides
+        let js = format!("{click};setTimeout(function(){{location.href='/applink?k=moved'}},300)");
+        let r = self.al_case("click", true, &js, &[(true, false)]);
+        test::NO_END.store(false, Ordering::SeqCst);
+        test::ASK_DELAY_MS.store(0, Ordering::SeqCst);
+        let (s, h) = r?;
+        let msg = format!("shown {}, handed {h:?}", s.len());
+        if s.len() == 1 && h.is_empty() { Ok(msg) } else { Err(msg) }
+    }
+
+    /// The address bar's path (main.rs `navigate` calls `applinks::typed` first) on a plain tab.
+    fn applink_typed(&self) -> Result<String, String> {
+        use crate::applinks::test;
+        let n0 = self.fx.count("ready-typed");
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", "/applink?k=typed")).unwrap())?;
+        let res = (|| {
+            if !wait(|| self.fx.count("ready-typed") > n0) {
+                return Err("the page never reported ready".to_string());
+            }
+            test::SHOWN.lock().unwrap().clear();
+            test::HANDED.lock().unwrap().clear();
+            *test::ANSWERS.lock().unwrap() = [(true, false)].into_iter().collect();
+            let link = format!("{}://open?n=typed", test::SCHEME);
+            let r = crate::applinks::typed(&self.app, id, &format!(" {link} "));
+            sleep(Duration::from_millis(800));
+            let (s, h) = (test::SHOWN.lock().unwrap().clone(), test::HANDED.lock().unwrap().clone());
+            let blocked = crate::applinks::typed(&self.app, id, "x-man-page://ls");
+            sleep(Duration::from_millis(300));
+            let s2 = test::SHOWN.lock().unwrap().len();
+            let msg = format!("typed {r:?}: shown {s:?}, handed {h:?}; blocked {blocked:?}, shown after {s2}");
+            let want = format!("Open {}? | You typed {}://open | ", test::APP, test::SCHEME);
+            let ok = matches!(r, Some(Ok(()))) && s == [want] && h == [link] && matches!(blocked, Some(Err(_))) && s2 == 1;
+            if ok { Ok(msg) } else { Err(msg) }
+        })();
+        let _ = tabs::close(&self.app, id);
+        test::ANSWERS.lock().unwrap().clear();
+        res
+    }
+
+    fn applink_agent(&self) -> Result<String, String> {
+        use crate::applinks::test;
+        let dir = self.app.state::<crate::db::DataDir>().0.clone();
+        agent::start(&dir)?;
+        let origin = grants::origin_key(&Url::parse(&self.fx.url("localhost", "/")).unwrap()).unwrap_or_default();
+        grants::TEST_LEVELS.lock().unwrap().push((origin, grants::Level::Act));
+        test::SHOWN.lock().unwrap().clear();
+        test::HANDED.lock().unwrap().clear();
+        let before = test::ATTEMPTS.load(Ordering::SeqCst);
+        let tab = self.agent_page("localhost", "/applink?k=agent");
+        let res = tab.clone().and_then(|tab| {
+            let (e, t) = self.act_free(tab, "Open app", "click", serde_json::json!({}))?;
+            sleep(Duration::from_millis(500));
+            let field = Self::data(&t)["app_link"].clone();
+            let (s, h, n) = (test::SHOWN.lock().unwrap().clone(), test::HANDED.lock().unwrap().clone(), test::ATTEMPTS.load(Ordering::SeqCst) - before);
+            let msg = format!("error {e}, app_link {field}, attempts {n}, shown {s:?}, handed {h:?}");
+            if !e && n >= 1 && field == crate::applinks::AGENT_REFUSED && s.is_empty() && h.is_empty() { Ok(msg) } else { Err(msg) }
+        });
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        // The page tries by itself at load (refused); Claude's later click on a plain button must not report it.
+        let before = test::ATTEMPTS.load(Ordering::SeqCst);
+        let tab = self.agent_page("localhost", "/applink?k=redirect");
+        let res = res.and_then(|m| {
+            let tab = tab.clone()?;
+            if wait_for(Duration::from_secs(10), || test::ATTEMPTS.load(Ordering::SeqCst) > before).is_none() {
+                return Err(format!("{m}; the page never tried"));
+            }
+            let (e, t) = self.act_free(tab, "Nothing", "click", serde_json::json!({}))?;
+            let field = Self::data(&t)["app_link"].clone();
+            let msg = format!("{m}; later click: error {e}, app_link {field}");
+            if !e && field.is_null() { Ok(msg) } else { Err(msg) }
+        });
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        grants::TEST_LEVELS.lock().unwrap().clear();
+        agent::stop();
+        res
     }
 }

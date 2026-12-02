@@ -5,6 +5,7 @@
 mod agent;
 mod agent_dev;
 mod agent_tools;
+mod applinks;
 mod bookmarks;
 mod borrow;
 #[cfg(target_os = "macos")]
@@ -91,7 +92,10 @@ async fn list_tabs(webview: Webview) -> Result<tabs::Snapshot, String> {
 async fn new_tab(webview: Webview, url: Option<String>) -> Result<u32, String> {
     ipc_guard::guard(&webview)?;
     match url {
-        Some(s) => tabs::open(webview.app_handle(), nav::parse_input(&s)?),
+        Some(s) => {
+            applinks::real_input(); // Ali opened it (a tile, a bookmark): it may ask once with no click
+            tabs::open(webview.app_handle(), nav::parse_input(&s)?)
+        }
         None => tabs::open_home(webview.app_handle()),
     }
 }
@@ -145,6 +149,12 @@ async fn switch_tab(webview: Webview, id: u32) -> Result<(), String> {
 #[tauri::command]
 async fn navigate(webview: Webview, id: u32, input: String) -> Result<(), String> {
     tab_guard(&webview, id)?;
+    // Ali's typing is his own input: the page it loads may ask about an app link once with no click.
+    applinks::real_input();
+    // A typed app link (discord://...) asks Ali and goes to its app, never loads in the tab.
+    if let Some(r) = applinks::typed(webview.app_handle(), id, &input) {
+        return r;
+    }
     tabs::navigate(webview.app_handle(), id, nav::parse_input(&input)?)
 }
 
@@ -900,6 +910,8 @@ fn main() {
             menu::sync_profiles(app.handle());
             #[cfg(target_os = "macos")]
             menu::sync_uploads(app.handle());
+            #[cfg(target_os = "macos")]
+            menu::sync_app_links(app.handle());
             // A switch relaunches from the old Iron (`open -n`, profiles.rs `relaunch`): bring the window forward.
             if picked.switched && !hidden {
                 let _ = win.set_focus();

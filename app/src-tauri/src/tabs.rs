@@ -259,11 +259,23 @@ pub struct Tab {
     /// session and does not go on the closed stack.
     #[serde(skip)]
     file: Option<std::path::PathBuf>,
+    /// An app link question is up for this tab (applinks.rs): a second app link waits for nothing, it is dropped.
+    #[serde(skip)]
+    app_asking: bool,
+    /// Claude's tab tried an app link since its last click result (taken by agent_tools.rs `finish`).
+    #[serde(skip)]
+    app_refused: bool,
+    /// The page (commit count) that already asked about an app link with no click: one such question per page.
+    #[serde(skip)]
+    app_noclick: Option<u32>,
+    /// The last top-frame web address let through and not yet committed (a server redirect's start).
+    #[serde(skip)]
+    app_pending: Option<String>,
 }
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -1353,8 +1365,14 @@ fn owned_by_caller(tab_job: u64, seen: u64) -> bool {
 
 /// May the call with mark `seen` act on agent tab `id` now (shared, and its owner)? Quick, memory
 /// only: the main thread asks it right before Claude's native input.
+/// Also drops the tab's app link note (`take_app_refused`): it is called right before each action is
+/// sent, so only an app link tried during that action reaches its result.
 pub fn may_act(app: &AppHandle, id: u32, seen: u64) -> bool {
-    with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)))
+    let keep = crate::applinks::control("stalenote");
+    with(app, |i| {
+        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store));
+        t.map(|t| t.app_refused &= keep).is_some()
+    })
 }
 
 /// Iron is about to send Claude's checked click, Enter or Space to agent tab `id` (main thread,
@@ -1544,6 +1562,36 @@ fn main_frame() -> bool {
     return tauri_runtime_wry::wry::navigation_main_frame() || popup_control("framenav");
     #[cfg(not(target_os = "macos"))]
     true
+}
+
+/// Inside on_navigation: what the app link rules need (vendored wry, Mac only). "Which frame asked" is
+/// WebKit's source frame, not the frame being navigated: a frame's target=_blank link or its move of
+/// the top is the frame's. No source given counts as a frame with no known site.
+fn app_nav() -> crate::applinks::Nav {
+    #[cfg(target_os = "macos")]
+    {
+        let src = tauri_runtime_wry::wry::navigation_source();
+        let main = if crate::applinks::control("framemain") { main_frame() } else { src.as_ref().is_some_and(source_is_top) };
+        let link = tauri_runtime_wry::wry::navigation_link_activated() || crate::applinks::control("anyclick");
+        crate::applinks::Nav { main, top_load: main_frame(), link, source: src.as_ref().and_then(frame_origin) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    crate::applinks::Nav { main: true, top_load: true, link: false, source: None }
+}
+
+/// The source frame is this view's own top frame (an opener in another view drives a popup with its
+/// own frame, which is not this page's).
+#[cfg(target_os = "macos")]
+fn source_is_top(s: &tauri_runtime_wry::wry::NewWindowSource) -> bool {
+    s.main_frame && (s.same_view || crate::applinks::control("anyview"))
+}
+
+/// A frame's web origin as an address ("https://ads.example:8443/"), or None: no host (an opaque
+/// origin, a sandboxed frame) or not http or https.
+#[cfg(target_os = "macos")]
+fn frame_origin(s: &tauri_runtime_wry::wry::NewWindowSource) -> Option<Url> {
+    let port = if s.port > 0 { format!(":{}", s.port) } else { String::new() };
+    Url::parse(&format!("{}://{}{port}/", s.scheme, s.host)).ok().filter(|u| !s.host.is_empty() && matches!(u.scheme(), "http" | "https"))
 }
 
 /// Fix round 2: a top-frame navigation, to a web origin it was not let into, of a Claude popup (never
@@ -1756,6 +1804,12 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
     let b = b.user_agent(SAFARI_UA);
     let b = b
         .on_navigation(move |u| {
+            // An app link (mailto:, discord:, a page, frame or redirect) never loads in WebKit: Iron
+            // may ask Ali and hand it to its app (applinks.rs), never waiting here.
+            if crate::applinks::is_app_link(u) {
+                crate::applinks::request(&nav_app, id, u, &app_nav());
+                return false;
+            }
             // A frozen agent tab cancels every navigation (frames too) until Ali answers or unshares it.
             // In the 2 s after an agent click that did not ask, a purchase, send or delete path is
             // cancelled too (the tool then asks Ali, who can Continue).
@@ -1842,10 +1896,16 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             // A hidden page: the last look at its store, the shield's scripts and the answer under the
             // retire gate, so a retire either comes first (no scripts, no load) or finds this load
             // already let through. The shield takes only its own leaf locks (shield state, rule log).
-            match hidden {
+            let allowed = match hidden {
                 Some((_, gen)) => last_look(|| crate::hidden::admit(gen, shield).unwrap_or(false)),
                 None => shield(),
+            };
+            // A top-frame web load not yet committed: a server redirect from it to an app link is its
+            // site's, not the page's (applinks.rs). Cleared at the next commit.
+            if allowed && main && matches!(u.scheme(), "http" | "https") {
+                with(&nav_app, |i| i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.app_pending = Some(u.to_string())));
             }
+            allowed
         })
         .on_permission_request(move |_, kind| if hidden.is_some() { crate::permissions::decide_hidden(kind) } else { crate::permissions::decide(kind) })
         // Downloads land only in the downloads folder, under a cleaned name (downloads.rs).
@@ -1873,7 +1933,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             let (url, done) = (cap(p.url().as_str(), MAX_URL), matches!(p.event(), PageLoadEvent::Finished));
             // A freeze at this commit: (commit, freeze number, was frozen, job, store number).
             let mut froze: Option<(u32, u64, bool, u64, u64)> = None;
-            let (mut revive, mut title, mut quiet) = (false, String::new(), false);
+            let (mut revive, mut title, mut quiet, mut ended) = (false, String::new(), false, false);
             // A new page in a full-screen tab ends the full screen (before the tab lock is taken).
             if !done {
                 if let Some(n) = wv.label().strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) {
@@ -1889,6 +1949,8 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 if !done {
                     t.commits += 1;
                     t.touched = false;
+                    t.app_pending = None;
+                    ended = std::mem::take(&mut t.app_asking);
                     // A web page here may not go back to the handed-over file.
                     if url.starts_with("http:") || url.starts_with("https:") {
                         t.file = None;
@@ -1917,6 +1979,10 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                     t.crashed = false;
                 }
             });
+            // A new page ends this tab's app link question (outside the tab lock: the sheet's end runs its answer).
+            if ended {
+                crate::applinks::end_question(wv.app_handle(), id);
+            }
             // History: a visit at commit; the title is filled in once the page has one.
             if done {
                 crate::shield::load_ended(wv.app_handle(), wv.label());
@@ -2270,6 +2336,93 @@ fn may_popup(i: &mut Inner, opener: u32, now: Instant, pretend: bool) -> bool {
     true
 }
 
+/// Is this activation good for an app link (applinks.rs)? The popup rule (same page, after the tab
+/// was shown, ACTIVATION), and for a frame, which may be another site's, only FRAME_ACTIVATION. Pure.
+fn app_gesture(act: Option<(Instant, u32)>, commits: u32, seen: Instant, now: Instant, main: bool) -> bool {
+    activation_fresh(act, commits, seen, now) && (main || act.is_some_and(|(at, _)| now.saturating_duration_since(at) <= FRAME_ACTIVATION))
+}
+
+/// May tab `id` ask Ali about an app link now (applinks.rs `request`)? Claude's tabs and hidden pages
+/// never (marked, so Claude's click result says so). Otherwise the active, plain tab, with no question
+/// up already. Who asks: a top-frame load that a web load not yet committed led to (a server
+/// redirect) is that site's (`via`); otherwise the top page only if WebKit's source frame is this
+/// view's top frame with the page's own origin, else a frame (named by its origin). A fresh click or
+/// key press on this page, which this spends, gives Click (a followed link on the top frame), Gestured
+/// (anything else the top frame asked) or Frame. With none, the top page's own load gives NoClick
+/// once per page (commit). Under the tab lock.
+pub fn app_link_attempt(app: &AppHandle, id: u32, nav: &crate::applinks::Nav) -> Result<crate::applinks::Attempt, &'static str> {
+    use crate::applinks::{control, How};
+    let key = |s: &str| Url::parse(s).ok().and_then(|u| crate::grants::origin_key(&u));
+    let now = Instant::now();
+    with(app, |i| {
+        let active = i.active;
+        let t = i.tabs.iter_mut().find(|t| t.id == id).ok_or("the tab is gone")?;
+        if (t.agent || t.hidden) && !control("agent") {
+            t.app_refused = true;
+            return Err("app links are not allowed in Claude's tabs");
+        }
+        if Some(t.id) != active || t.frozen || t.home || t.lazy {
+            return Err("not the tab on screen");
+        }
+        if t.app_asking {
+            return Err("a question is already up for this tab");
+        }
+        let page = key(&t.url);
+        // Taken: a redirect's start is used once.
+        let via = if nav.top_load { t.app_pending.take().filter(|p| key(p) != page && !control("nopending")) } else { None };
+        let same_origin = page.is_some() && nav.source.as_ref().and_then(crate::grants::origin_key) == page;
+        let main = via.is_some() || (nav.main && (same_origin || control("framemain")));
+        let top_load = nav.top_load;
+        let how = if app_gesture(t.act, t.commits, t.seen, now, main) || control("nogesture") {
+            t.act = None;
+            match (main, nav.link) {
+                (true, true) => How::Click,
+                (true, false) => How::Gestured,
+                (false, _) => How::Frame,
+            }
+        } else if main && top_load && !control("clickonly") && (t.app_noclick != Some(t.commits) || control("noclickrepeat")) {
+            t.app_noclick = Some(t.commits);
+            How::NoClick
+        } else {
+            return Err("no click or key press on this page just before, and not the page's first try");
+        };
+        t.app_asking = true;
+        let asker = nav.source.as_ref().filter(|_| !main).and_then(crate::grants::display_origin);
+        Ok(crate::applinks::Attempt { page: t.url.clone(), commits: t.commits, how, asker, via: via.and_then(|v| Url::parse(&v).ok()) })
+    })
+}
+
+/// Ali typed an app link in tab `id`'s address bar (applinks.rs `typed`). Not in Claude's tabs or
+/// hidden pages, and not while a question is up. Ok((page address, commit count)). Under the tab lock.
+pub fn app_link_typed(app: &AppHandle, id: u32) -> Result<(String, u32), &'static str> {
+    with(app, |i| {
+        let t = i.tabs.iter_mut().find(|t| t.id == id).ok_or("The tab is gone.")?;
+        if t.agent || t.hidden {
+            return Err("App links are not allowed in Claude's tabs.");
+        }
+        if t.app_asking {
+            return Err("A question about an app link is already up.");
+        }
+        t.app_asking = true;
+        Ok((t.url.clone(), t.commits))
+    })
+}
+
+/// After Ali's answer: is tab `id` still on that page, and still not Claude's or hidden?
+pub fn app_link_still(app: &AppHandle, id: u32, commits: u32) -> bool {
+    with(app, |i| i.tabs.iter().any(|t| t.id == id && t.commits == commits && !t.agent && !t.hidden))
+}
+
+/// The app link question for tab `id` is over.
+pub fn app_link_done(app: &AppHandle, id: u32) {
+    with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.app_asking = false));
+}
+
+/// Did Claude's tab `id` try an app link since the last call? (agent_tools.rs `finish`, taken once.)
+pub fn take_app_refused(app: &AppHandle, id: u32) -> bool {
+    with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| std::mem::take(&mut t.app_refused)))
+}
+
 /// At least POPUP_GAP since the last popup (any tab's)? If so, this one counts as the last.
 fn popup_gap_ok() -> bool {
     let mut last = LAST_POPUP.lock().unwrap_or_else(|e| e.into_inner());
@@ -2379,6 +2532,13 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
     // about:blank is window.open('', name), often followed by a form posting to that name. Every later
     // load of the popup passes its own on_navigation like any tab's.
     let blank = url.as_str() == "about:blank";
+    // window.open or a target=_blank link to an app link: no tab, the app link rules instead.
+    if crate::applinks::is_app_link(&url) {
+        let src = tauri_runtime_wry::wry::new_window_source();
+        let nav = crate::applinks::Nav { main: src.as_ref().is_some_and(source_is_top), top_load: false, link: false, source: src.as_ref().and_then(frame_origin) };
+        crate::applinks::request(app, opener, &url, &nav);
+        return false;
+    }
     if url.as_str().len() > MAX_URL || !(blank || check_target(app, &url).is_ok()) {
         crate::crumbs::note("popup", "refused: the address is not allowed");
         return false;
@@ -2895,7 +3055,7 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
             crate::shield::forget(app, &label(id));
         }
     }
-    let (mut freed, mut was_hidden) = (None, false);
+    let (mut freed, mut was_hidden, mut asked) = (None, false, false);
     let next = with(app, |i| {
         let idx = i.tabs.iter().position(|t| t.id == id)?;
         let shown_before = i.tabs[..idx].iter().filter(|t| !t.hidden).count();
@@ -2904,6 +3064,7 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
         for t in i.tabs.iter_mut().filter(|t| t.side == id) {
             t.side = 0;
         }
+        asked = gone.app_asking;
         // A hidden page leaves no trace: no closed stack, no Home entry. Its store is let go with the
         // store's last page (release_store looks).
         if gone.hidden {
@@ -2935,6 +3096,9 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
     // lock is held here).
     crate::claude::tab_closing(id);
     std::thread::spawn(move || crate::claude::tab_gone(id));
+    if asked {
+        crate::applinks::end_question(app, id);
+    }
     match next {
         Some(n) => show_only(app, n),
         // The last tab closed: show the home screen, never a blank window.
@@ -2955,6 +3119,7 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
 
 /// A real click or key press reached the active tab's page (mac.rs's event monitor, main thread).
 pub fn gestured(app: &AppHandle) {
+    crate::applinks::real_input();
     with(app, |i| {
         let active = i.active;
         let now = Instant::now();
@@ -3585,6 +3750,21 @@ mod tests {
         assert!(!activation_fresh(Some((at, 3)), 4, seen, at), "a commit since");
         assert!(!activation_fresh(Some((at, 3)), 3, at + Duration::from_millis(1), at + Duration::from_millis(2)), "shown again since");
         assert!(!activation_fresh(None, 3, seen, at), "no click");
+    }
+
+    #[test]
+    fn app_link_activation() {
+        use super::{app_gesture, ACTIVATION, FRAME_ACTIVATION};
+        use std::time::{Duration, Instant};
+        let seen = Instant::now();
+        let at = seen + Duration::from_millis(10);
+        let late = at + FRAME_ACTIVATION + Duration::from_millis(1);
+        assert!(app_gesture(Some((at, 3)), 3, seen, late, true), "the top frame keeps the popup's 5 s");
+        assert!(!app_gesture(Some((at, 3)), 3, seen, late, false), "a frame only right after the click");
+        assert!(app_gesture(Some((at, 3)), 3, seen, at + FRAME_ACTIVATION, false), "a frame at its limit");
+        assert!(!app_gesture(Some((at, 3)), 3, seen, at + ACTIVATION + Duration::from_millis(1), true), "too old");
+        assert!(!app_gesture(Some((at, 3)), 4, seen, at, true), "a commit since");
+        assert!(!app_gesture(None, 3, seen, at, true), "no click");
     }
 
     #[test]

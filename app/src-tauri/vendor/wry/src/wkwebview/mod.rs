@@ -153,6 +153,29 @@ thread_local! {
   pub(crate) static NAV_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+// Iron patch: the frame that asked for the navigation being decided (main thread), see below.
+thread_local! {
+  pub(crate) static NAV_SOURCE: RefCell<Option<crate::NewWindowSource>> = const { RefCell::new(None) };
+}
+
+// Iron patch: the navigation being decided follows a link (main thread), see below.
+thread_local! {
+  pub(crate) static NAV_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Iron patch: inside the navigation handler (macOS, main thread), is this navigation a followed link
+/// (WebKit's LinkActivated; a script's click on a link counts too)? False anywhere else.
+pub fn navigation_link_activated() -> bool {
+  NAV_LINK.with(|c| c.get())
+}
+
+/// Iron patch: inside the navigation handler (macOS, main thread), the frame that asked for this
+/// navigation (WebKit's sourceFrame: a link's frame, a script's, a frame that moves the top). None
+/// anywhere else, or when WebKit gives none.
+pub fn navigation_source() -> Option<crate::NewWindowSource> {
+  NAV_SOURCE.with(|s| s.borrow().clone())
+}
+
 /// Iron patch: inside the navigation handler (macOS, main thread), is this navigation for the top
 /// frame (a new window's, with no target frame, counts as the top)? True anywhere else.
 pub fn navigation_main_frame() -> bool {

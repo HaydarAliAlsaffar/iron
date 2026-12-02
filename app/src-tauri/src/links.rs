@@ -178,6 +178,8 @@ fn start_worker(app: &AppHandle) {
                 log("a link was not opened: the window could not be shown");
                 continue;
             }
+            // A link Ali opened in another app: its page may ask about an app link once with no click.
+            crate::applinks::real_input();
             // open_file checks the file again, under the tab lock, and again right before the load.
             let opened = if url.scheme() == "file" { crate::tabs::open_file(&app, &url) } else { crate::tabs::open(&app, url) };
             match opened {

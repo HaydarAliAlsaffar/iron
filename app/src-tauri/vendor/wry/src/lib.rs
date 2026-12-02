@@ -386,7 +386,7 @@ pub(crate) mod wkwebview;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use wkwebview::*;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use wkwebview::{committing_navigation, navigation_history, navigation_main_frame, navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
+pub use wkwebview::{committing_navigation, navigation_history, navigation_main_frame, navigation_link_activated, navigation_resubmits, navigation_source, new_window_source, PrintMargin, PrintOptions, WryWebView};
 
 /// Iron patch: the frame that asked for a new window (see `new_window_source`).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -397,6 +397,10 @@ pub struct NewWindowSource {
   /// That frame's security origin: scheme and host (empty for an opaque origin).
   pub scheme: String,
   pub host: String,
+  /// Its port, 0 for the scheme's own.
+  pub port: isize,
+  /// That frame belongs to this view (not, say, an opener in another view).
+  pub same_view: bool,
 }
 
 #[cfg(target_os = "windows")]

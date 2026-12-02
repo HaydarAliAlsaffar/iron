@@ -87,6 +87,10 @@ pub const UPLOAD_ADD: &str = "upload_add";
 pub const UPLOAD_REMOVE: &str = "upload_rm:";
 /// Agent > Upload Folders > Upload Without Asking > <folder> (a check item; Ali's click flips it).
 pub const UPLOAD_AUTO: &str = "upload_auto:";
+/// History > Allowed App Links (applinks.rs). Filled by `sync_app_links`.
+#[cfg(target_os = "macos")]
+const APPLINK_MENU: &str = "applink_menu";
+pub const APPLINK_REMOVE: &str = "applink_rm:";
 /// File > Sync (sync_app.rs). Filled by `fill_sync` whenever the status changes.
 const SYNC_MENU: &str = "sync_menu";
 
@@ -209,6 +213,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         history.append(&sep()?)?;
         history.append(&Submenu::with_id(app, HIST_CLOSED, "Recently Closed", false)?)?;
         history.append(&sep()?)?;
+        history.append(&Submenu::with_id(app, APPLINK_MENU, "Allowed App Links", true)?)?;
     }
     Menu::with_items(
         app,
@@ -424,6 +429,28 @@ pub fn sync_uploads(app: &AppHandle) {
     }
 }
 
+/// Fill History > Allowed App Links: one item per Always allow; a click removes it (applinks.rs).
+#[cfg(target_os = "macos")]
+pub fn sync_app_links(app: &AppHandle) {
+    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(APPLINK_MENU)?.as_submenu().cloned())) else { return };
+    let fill = || -> tauri::Result<()> {
+        for old in sub.items()? {
+            sub.remove(&old)?;
+        }
+        let list = crate::applinks::allowed(app);
+        if list.is_empty() {
+            sub.append(&MenuItem::new(app, "None yet", false, None::<&str>)?)?;
+        }
+        for (scheme, key) in &list {
+            sub.append(&MenuItem::with_id(app, crate::applinks::menu_id(scheme, key), crate::applinks::shown(scheme, key), true, None::<&str>)?)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        eprintln!("menu: app links: {e}");
+    }
+}
+
 /// Fill File > Sync: the status line, the state code (when on), then the actions.
 #[cfg(target_os = "macos")]
 pub fn fill_sync(app: &AppHandle, status: &str, code: Option<&str>, on: bool, checking: bool) {
@@ -559,6 +586,13 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     if id == UPLOAD_ADD || id.starts_with(UPLOAD_REMOVE) || id.starts_with(UPLOAD_AUTO) {
         let (app, id) = (app.clone(), id.to_string());
         std::thread::spawn(move || crate::upload::on_menu(&app, &id));
+        return true;
+    }
+    // History > Allowed App Links: a database write, off the main thread.
+    #[cfg(target_os = "macos")]
+    if id.starts_with(APPLINK_REMOVE) {
+        let (app, id) = (app.clone(), id.to_string());
+        std::thread::spawn(move || crate::applinks::on_menu(&app, &id));
         return true;
     }
     // File > Sync: alerts and an open panel that wait for Ali, so a thread of its own.

@@ -3729,6 +3729,7 @@ fn finish(app: &AppHandle, r: &Ready, nav: u64, done: Settled, seen: u64) -> Res
         if let Some(n) = tabs::take_popped(app, r.t.id) {
             v["new_tab"] = json!(n);
         }
+        if tabs::take_app_refused(app, r.t.id) { v["app_link"] = json!(crate::applinks::AGENT_REFUSED); }
         v
     };
     match done {

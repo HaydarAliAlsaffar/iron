@@ -110,7 +110,23 @@ pub(crate) fn navigation_policy(
       super::NAV_RESUBMIT.with(|c| c.set(resubmit));
       // Iron patch: a Back or Forward (`crate::navigation_history`).
       super::NAV_HISTORY.with(|c| c.set(kind == WKNavigationType::BackForward));
+      // Iron patch: a link was followed (`crate::navigation_link_activated`).
+      super::NAV_LINK.with(|c| c.set(kind == WKNavigationType::LinkActivated));
+      // Iron patch: the frame that asked for this navigation (`crate::navigation_source`).
+      let source = action.sourceFrame().map(|f| {
+        let o = f.securityOrigin();
+        crate::NewWindowSource {
+          main_frame: f.isMainFrame(),
+          scheme: o.protocol().to_string(),
+          host: o.host().to_string(),
+          port: o.port(),
+          same_view: f.webView().is_some_and(|w| std::ptr::eq(objc2::rc::Retained::as_ptr(&w), _webview)),
+        }
+      });
+      super::NAV_SOURCE.with(|s| *s.borrow_mut() = source);
       let allow = function(url.to_string());
+      super::NAV_SOURCE.with(|s| *s.borrow_mut() = None);
+      super::NAV_LINK.with(|c| c.set(false));
       super::NAV_HISTORY.with(|c| c.set(false));
       super::NAV_RESUBMIT.with(|c| c.set(false));
       super::NAV_MAIN.with(|c| c.set(true));

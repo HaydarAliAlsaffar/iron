@@ -193,6 +193,8 @@ define_class!(
             main_frame: f.isMainFrame(),
             scheme: o.protocol().to_string(),
             host: o.host().to_string(),
+            port: o.port(),
+            same_view: f.webView().is_some_and(|w| std::ptr::eq(Retained::as_ptr(&w).cast::<u8>(), (webview as *const WryWebView).cast::<u8>())),
           }
         });
         crate::wkwebview::NEW_WINDOW_SOURCE.with(|s| *s.borrow_mut() = source);

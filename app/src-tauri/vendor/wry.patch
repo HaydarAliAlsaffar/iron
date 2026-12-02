@@ -1,12 +1,12 @@
 diff -ru a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -386,7 +386,18 @@
+@@ -386,7 +386,22 @@
  #[cfg(any(target_os = "macos", target_os = "ios"))]
  use wkwebview::*;
  #[cfg(any(target_os = "macos", target_os = "ios"))]
 -pub use wkwebview::{PrintMargin, PrintOptions, WryWebView};
-+pub use wkwebview::{committing_navigation, navigation_history, navigation_main_frame, navigation_resubmits, new_window_source, PrintMargin, PrintOptions, WryWebView};
++pub use wkwebview::{committing_navigation, navigation_history, navigation_main_frame, navigation_link_activated, navigation_resubmits, navigation_source, new_window_source, PrintMargin, PrintOptions, WryWebView};
 +
 +/// Iron patch: the frame that asked for a new window (see `new_window_source`).
 +#[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -17,6 +17,10 @@ diff -ru a/src/lib.rs b/src/lib.rs
 +  /// That frame's security origin: scheme and host (empty for an opaque origin).
 +  pub scheme: String,
 +  pub host: String,
++  /// Its port, 0 for the scheme's own.
++  pub port: isize,
++  /// That frame belongs to this view (not, say, an opener in another view).
++  pub same_view: bool,
 +}
  
  #[cfg(target_os = "windows")]
@@ -24,7 +28,7 @@ diff -ru a/src/lib.rs b/src/lib.rs
 diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class/wry_web_view_ui_delegate.rs
 --- a/src/wkwebview/class/wry_web_view_ui_delegate.rs
 +++ b/src/wkwebview/class/wry_web_view_ui_delegate.rs
-@@ -186,6 +186,16 @@
+@@ -186,6 +186,18 @@
        window_features: &objc2_web_kit::WKWindowFeatures,
      ) -> Option<Retained<objc2_web_kit::WKWebView>> {
        if let Some(new_window_req_handler) = &self.ivars().new_window_req_handler {
@@ -35,13 +39,15 @@ diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class
 +            main_frame: f.isMainFrame(),
 +            scheme: o.protocol().to_string(),
 +            host: o.host().to_string(),
++            port: o.port(),
++            same_view: f.webView().is_some_and(|w| std::ptr::eq(Retained::as_ptr(&w).cast::<u8>(), (webview as *const WryWebView).cast::<u8>())),
 +          }
 +        });
 +        crate::wkwebview::NEW_WINDOW_SOURCE.with(|s| *s.borrow_mut() = source);
          let request = unsafe { action.request() };
          let url = request.URL().unwrap().absoluteString().unwrap();
  
-@@ -193,7 +203,7 @@
+@@ -193,7 +205,7 @@
          let screen = current_window.screen().unwrap();
          let screen_frame = screen.frame();
  
@@ -50,7 +56,7 @@ diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class
            url.to_string(),
            NewWindowFeatures {
              size: if let (Some(width), Some(height)) =
-@@ -294,7 +304,9 @@
+@@ -294,7 +306,9 @@
            }
            NewWindowResponse::Create { webview } => Some(webview),
            NewWindowResponse::Deny => None,
@@ -64,11 +70,10 @@ diff -ru a/src/wkwebview/class/wry_web_view_ui_delegate.rs b/src/wkwebview/class
 diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 --- a/src/wkwebview/mod.rs
 +++ b/src/wkwebview/mod.rs
-@@ -105,6 +105,59 @@
- use crate::util::Counter;
+@@ -106,6 +106,82 @@
  
  static COUNTER: Counter = Counter::new();
-+
+ 
 +// Iron patch: the frame of the new-window request being handled (main thread), or None.
 +thread_local! {
 +  pub(crate) static NEW_WINDOW_SOURCE: RefCell<Option<crate::NewWindowSource>> = const { RefCell::new(None) };
@@ -116,14 +121,38 @@ diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 +  pub(crate) static NAV_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 +}
 +
++// Iron patch: the frame that asked for the navigation being decided (main thread), see below.
++thread_local! {
++  pub(crate) static NAV_SOURCE: RefCell<Option<crate::NewWindowSource>> = const { RefCell::new(None) };
++}
++
++// Iron patch: the navigation being decided follows a link (main thread), see below.
++thread_local! {
++  pub(crate) static NAV_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Iron patch: inside the navigation handler (macOS, main thread), is this navigation a followed link
++/// (WebKit's LinkActivated; a script's click on a link counts too)? False anywhere else.
++pub fn navigation_link_activated() -> bool {
++  NAV_LINK.with(|c| c.get())
++}
++
++/// Iron patch: inside the navigation handler (macOS, main thread), the frame that asked for this
++/// navigation (WebKit's sourceFrame: a link's frame, a script's, a frame that moves the top). None
++/// anywhere else, or when WebKit gives none.
++pub fn navigation_source() -> Option<crate::NewWindowSource> {
++  NAV_SOURCE.with(|s| s.borrow().clone())
++}
++
 +/// Iron patch: inside the navigation handler (macOS, main thread), is this navigation for the top
 +/// frame (a new window's, with no target frame, counts as the top)? True anywhere else.
 +pub fn navigation_main_frame() -> bool {
 +  NAV_MAIN.with(|c| c.get())
 +}
- 
++
  static WEBVIEW_STATE: LazyLock<RwLock<HashMap<String, WebViewState>>> =
    LazyLock::new(Default::default);
+ 
 diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
 --- a/src/wkwebview/navigation.rs
 +++ b/src/wkwebview/navigation.rs
@@ -147,7 +176,7 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
      }
  
      // Inject scripts
-@@ -93,7 +96,25 @@
+@@ -93,7 +96,41 @@
        }
      } else {
        let function = &this.ivars().navigation_policy_function;
@@ -166,7 +195,23 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
 +      super::NAV_RESUBMIT.with(|c| c.set(resubmit));
 +      // Iron patch: a Back or Forward (`crate::navigation_history`).
 +      super::NAV_HISTORY.with(|c| c.set(kind == WKNavigationType::BackForward));
++      // Iron patch: a link was followed (`crate::navigation_link_activated`).
++      super::NAV_LINK.with(|c| c.set(kind == WKNavigationType::LinkActivated));
++      // Iron patch: the frame that asked for this navigation (`crate::navigation_source`).
++      let source = action.sourceFrame().map(|f| {
++        let o = f.securityOrigin();
++        crate::NewWindowSource {
++          main_frame: f.isMainFrame(),
++          scheme: o.protocol().to_string(),
++          host: o.host().to_string(),
++          port: o.port(),
++          same_view: f.webView().is_some_and(|w| std::ptr::eq(objc2::rc::Retained::as_ptr(&w), _webview)),
++        }
++      });
++      super::NAV_SOURCE.with(|s| *s.borrow_mut() = source);
 +      let allow = function(url.to_string());
++      super::NAV_SOURCE.with(|s| *s.borrow_mut() = None);
++      super::NAV_LINK.with(|c| c.set(false));
 +      super::NAV_HISTORY.with(|c| c.set(false));
 +      super::NAV_RESUBMIT.with(|c| c.set(false));
 +      super::NAV_MAIN.with(|c| c.set(true));
