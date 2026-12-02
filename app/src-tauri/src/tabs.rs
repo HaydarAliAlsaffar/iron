@@ -219,6 +219,11 @@ pub struct Tab {
     /// Pinned: sits at the front as a narrow icon chip with no close button, and is saved in the session.
     /// Pinned tabs are always before the others (`set_pinned`, `move_locked`, `restore` keep it so).
     pub pinned: bool,
+    /// The page is making sound right now (WebKit's `_isPlayingAudio`, watched by mac/audio.rs). Never saved.
+    /// `snapshot` sends it false for a tab with no view.
+    pub audible: bool,
+    /// Ali muted this tab. Kept while the tab sleeps (a wake mutes the new view again), never saved to the session.
+    pub muted: bool,
     /// WebKit's saved back and forward list for a sleeping tab (`mac::take_state`). Memory only.
     #[serde(skip)]
     slept: Option<Vec<u8>>,
@@ -281,7 +286,7 @@ pub struct Tab {
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -402,6 +407,92 @@ fn cap(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// Close a tab's view. Its sound observer is removed first (mac/audio.rs: a view must not be freed while
+/// observed). Both steps are queued for the main thread in this order. If the close fails the view stays,
+/// so the observer goes back on (its Initial report refreshes `audible`).
+pub(crate) fn close_view(w: &Webview) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    let _ = w.with_webview(|pw| crate::mac::audio::detach(pw.inner()));
+    let r = close_or_fail(w);
+    #[cfg(target_os = "macos")]
+    if r.is_err() {
+        if let Some(id) = w.label().strip_prefix("tab-").and_then(|n| n.parse::<u32>().ok()) {
+            let app = w.app_handle().clone();
+            let _ = w.with_webview(move |pw| rewatch(&app, id, pw.inner()));
+        }
+    }
+    r
+}
+
+/// Same, from the main thread with the view's pointer in hand (the sleep step).
+#[cfg(target_os = "macos")]
+fn close_view_now(w: &Webview, ptr: *mut std::ffi::c_void) -> tauri::Result<()> {
+    crate::mac::audio::detach(ptr);
+    let r = close_or_fail(w);
+    if r.is_err() {
+        if let Some(id) = w.label().strip_prefix("tab-").and_then(|n| n.parse::<u32>().ok()) {
+            rewatch(w.app_handle(), id, ptr);
+        }
+    }
+    r
+}
+
+fn close_or_fail(w: &Webview) -> tauri::Result<()> {
+    #[cfg(all(target_os = "macos", feature = "selftest"))]
+    if crate::mac::audio::CLOSE_FAIL.load(Ordering::SeqCst) {
+        return Err(tauri::Error::WebviewNotFound);
+    }
+    w.close()
+}
+
+/// A close failed: watch the still-live view of tab `id` again (a visible tab only). Main thread.
+#[cfg(target_os = "macos")]
+fn rewatch(app: &AppHandle, id: u32, ptr: *mut std::ffi::c_void) {
+    if !with(app, |i| i.tabs.iter().any(|t| t.id == id && !t.hidden)) {
+        return;
+    }
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        crate::mac::audio::attach(app, id, ptr, mtm);
+    }
+}
+
+/// WebKit says tab `id` started or stopped making sound (mac/audio.rs). Main thread; only a short lock.
+pub fn set_audible(app: &AppHandle, id: u32, on: bool) {
+    if with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| std::mem::replace(&mut t.audible, on) != on)) {
+        push(app);
+    }
+}
+
+/// Mute or unmute tab `id` (its speaker, or the tab menu). The choice is kept on the tab, so a sleeping
+/// tab stays muted when it wakes (`build` mutes the new view). Not saved across a restart.
+pub fn set_muted(app: &AppHandle, id: u32, on: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if !crate::mac::audio::supported() {
+        return Err("this WebKit cannot mute a tab".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    return Err("not on this system yet".into());
+    #[cfg(target_os = "macos")]
+    {
+        if !with(app, |i| i.tabs.iter_mut().find(|t| t.id == id && !t.hidden).map(|t| t.muted = on).is_some()) {
+            return Err("no such tab".into());
+        }
+        if let Ok(w) = webview(app, id) {
+            let _ = w.with_webview(move |pw| {
+                crate::mac::audio::set_muted(pw.inner(), on);
+            });
+        }
+        push(app);
+        Ok(())
+    }
+}
+
+/// The speaker's click: mute the tab, or unmute it if it is muted.
+pub fn toggle_muted(app: &AppHandle, id: u32) -> Result<(), String> {
+    let muted = with(app, |i| i.tabs.iter().find(|t| t.id == id && !t.hidden).map(|t| t.muted)).ok_or("no such tab")?;
+    set_muted(app, id, !muted)
+}
+
 fn label(id: u32) -> String {
     format!("tab-{id}")
 }
@@ -412,6 +503,7 @@ pub fn snapshot(app: &AppHandle) -> Snapshot {
         t.mode = crate::shield::mode_of_url(app, &t.url);
         t.fav = crate::favicon::has(app, &t.url).unwrap_or_default();
         t.stall = crate::watchdog::pending(app, t.id);
+        t.audible = t.audible && !t.lazy;
         // Selftest control "oneside": one sidebar for every tab, as before 01/12/26.
         if crate::claude::side_control("oneside") {
             t.side = u32::MAX;
@@ -1031,7 +1123,7 @@ fn close_now(app: &AppHandle, gone: Vec<Gone>) {
     let _op = op_lock(app);
     for (id, ..) in &gone {
         if let Some(w) = app.get_webview(&label(*id)) {
-            let _ = w.close();
+            let _ = close_view(&w);
         }
         crate::shield::forget(app, &label(*id));
     }
@@ -2075,6 +2167,22 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             let _ = w.with_webview(|pw| crate::mac::allow_gestures(pw.inner()));
         }
     }
+    // Sound: watch the view and give it its tab's mute choice (a woken tab keeps it). Visible tabs only.
+    #[cfg(target_os = "macos")]
+    if hidden.is_none() && crate::mac::audio::supported() {
+        if let Some(w) = app.get_webview(&label(id)) {
+            let muted = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.muted));
+            let app = app.clone();
+            let _ = w.with_webview(move |pw| {
+                if let Some(mtm) = objc2::MainThreadMarker::new() {
+                    crate::mac::audio::attach(&app, id, pw.inner(), mtm);
+                }
+                if muted {
+                    crate::mac::audio::set_muted(pw.inner(), true);
+                }
+            });
+        }
+    }
     // The page menu's link items (mac/pagemenu.rs); added once, to the class every tab shares.
     #[cfg(target_os = "macos")]
     if hidden.is_none() {
@@ -2093,7 +2201,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
         let hid = app.get_webview(&label(id)).ok_or("no hidden view").and_then(|w| w.hide().map_err(|_| "could not hide the view"));
         if let Err(e) = hid {
             if let Some(w) = app.get_webview(&label(id)) {
-                let _ = w.close();
+                let _ = close_view(&w);
             }
             crate::shield::forget(app, &label(id));
             return Err(e.into());
@@ -2235,7 +2343,7 @@ fn wake_failed(app: &AppHandle, id: u32) -> bool {
         });
     } else {
         if let Ok(w) = webview(app, id) {
-            let _ = w.close();
+            let _ = close_view(&w);
         }
         crate::shield::forget(app, &label(id));
         with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.lazy, t.woke, t.loaded) = (true, false, false)));
@@ -2623,7 +2731,7 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
     // entries (forget is harmless when there are none), and its place in the list.
     let undo = || {
         if let Some(w) = app.get_webview(&label(id)) {
-            let _ = w.close();
+            let _ = close_view(&w);
         }
         crate::shield::forget(app, &label(id));
         with(app, |i| {
@@ -2749,7 +2857,7 @@ fn open_link(app: &AppHandle, opener: u32, url: &Url, background: bool) -> bool 
     let Ok(watch) = build(app, id, url.clone(), None, None) else { return undo() };
     if show_only(app, if background { opener } else { id }).is_err() {
         if let Some(w) = app.get_webview(&label(id)) {
-            let _ = w.close();
+            let _ = close_view(&w);
         }
         return undo();
     }
@@ -2986,7 +3094,7 @@ pub fn restore(app: &AppHandle, session: &crate::session::Session, replace: Opti
     let undo = |app: &AppHandle| {
         for id in &ids {
             if let Some(w) = app.get_webview(&label(*id)) {
-                let _ = w.close();
+                let _ = close_view(&w);
                 crate::shield::forget(app, &label(*id));
             }
         }
@@ -3136,9 +3244,9 @@ pub fn park_popup(app: &AppHandle, id: u32, url: &str) -> bool {
     }
     if let Ok(w) = webview(app, id) {
         #[cfg(feature = "selftest")]
-        let closed = if PARK_FAIL.load(Ordering::SeqCst) { Err("held by the selftest".to_string()) } else { w.close().map_err(|e| e.to_string()) };
+        let closed = if PARK_FAIL.load(Ordering::SeqCst) { Err("held by the selftest".to_string()) } else { close_view(&w).map_err(|e| e.to_string()) };
         #[cfg(not(feature = "selftest"))]
-        let closed = w.close().map_err(|e| e.to_string());
+        let closed = close_view(&w).map_err(|e| e.to_string());
         if let (Err(e), false) = (&closed, popup_control("parkask")) {
             eprintln!("tabs: a popup's view did not close ({e}); it stays frozen and refused to every tool");
             #[cfg(target_os = "macos")]
@@ -3186,7 +3294,7 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
         None => return Err("no such tab".into()),
         Some(true) => {}
         Some(false) => {
-            webview(app, id)?.close().map_err(|e| e.to_string())?;
+            close_view(&webview(app, id)?).map_err(|e| e.to_string())?;
             crate::shield::forget(app, &label(id));
         }
     }
@@ -3385,7 +3493,7 @@ fn sleep_step(app: &AppHandle, w: &Webview, ptr: *mut std::ffi::c_void, id: u32,
     }
     // No saved list or address, no sleep: a wake would lose the history.
     let (Some(state), Some(url)) = (crate::mac::take_state(ptr), crate::mac::current_url(ptr)) else { return false };
-    if w.close().is_err() {
+    if close_view_now(&w, ptr).is_err() {
         return false;
     }
     crate::shield::forget(app, &label(id));
@@ -3614,7 +3722,7 @@ pub fn duplicate(app: &AppHandle, id: u32) -> Result<u32, String> {
     let nid = new.ok_or("that tab changed, try again")?;
     if let Err(e) = show_only(app, nid) {
         if let Some(w) = app.get_webview(&label(nid)) {
-            let _ = w.close();
+            let _ = close_view(&w);
             crate::shield::forget(app, &label(nid));
         }
         with(app, |i| i.tabs.retain(|t| t.id != nid));
@@ -3718,7 +3826,7 @@ fn leave_home(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
     let shown = active(app).unwrap_or(id);
     if let Err(e) = materialize(app, id).and_then(|()| show_only(app, shown)) {
         if let Some(w) = app.get_webview(&label(id)) {
-            let _ = w.close();
+            let _ = close_view(&w);
             crate::shield::forget(app, &label(id));
         }
         with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| *t = Tab { pinned, ..Tab::home(id) }));

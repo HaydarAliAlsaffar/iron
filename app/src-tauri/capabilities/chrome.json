@@ -11,6 +11,7 @@
     "allow-close-tab",
     "allow-switch-tab",
     "allow-move-tab",
+    "allow-toggle-mute",
     "allow-favicon",
     "allow-navigate",
     "allow-go-back",

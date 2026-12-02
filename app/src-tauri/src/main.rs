@@ -143,6 +143,13 @@ async fn close_tab(webview: Webview, id: u32) -> Result<(), String> {
     tabs::close(webview.app_handle(), id)
 }
 
+/// The speaker on a tab: mute it, or unmute it if it is muted (mac/audio.rs; the menu item does the same).
+#[tauri::command]
+async fn toggle_mute(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::toggle_muted(webview.app_handle(), id)
+}
+
 /// Drag a tab to a new place in the strip (the chrome's drop).
 #[tauri::command]
 async fn move_tab(webview: Webview, id: u32, index: usize) -> Result<(), String> {
@@ -793,7 +800,7 @@ fn main() {
     let mut app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
-            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
+            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
             suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,
@@ -1019,6 +1026,9 @@ fn main() {
         }
         // A clean quit saves the tabs and removes running.flag (a crash leaves it behind).
         if matches!(event, tauri::RunEvent::Exit) {
+            // Sound observers off every view before the views are torn down (quit and profile switch).
+            #[cfg(target_os = "macos")]
+            mac::audio::detach_all();
             #[cfg(target_os = "macos")]
             mac::apw::quit();
             #[cfg(target_os = "macos")]

@@ -167,17 +167,23 @@ impl Closing {
     }
 }
 
+/// Selftest control: close every tab view behind the tab list's back. It goes through `close_view` like
+/// every other close, so no sound observer is left on a dead view.
+pub fn kill_tabs(app: &AppHandle) {
+    for (k, w) in app.webviews() {
+        if k.starts_with("tab-") {
+            let _ = crate::tabs::close_view(&w);
+        }
+    }
+}
+
 /// The close request (red button, Cmd+Shift+W), on the main thread. Safari's way: the window only hides.
 /// Tabs and pages stay, so the normal session saves keep the real tabs. Playing media is paused first
 /// (all frames, WebKit's own call). A full-screen window hides only after macOS finished leaving full
 /// screen; if that never happens the window is left as it is. A show that comes meanwhile cancels the hide.
 pub fn close_window(app: &AppHandle) {
     if control("killtabs") {
-        for (k, w) in app.webviews() {
-            if k.starts_with("tab-") {
-                let _ = w.close();
-            }
-        }
+        kill_tabs(app);
     }
     let Some(win) = app.get_window("main") else { return };
     let full = win.is_fullscreen().unwrap_or(false);

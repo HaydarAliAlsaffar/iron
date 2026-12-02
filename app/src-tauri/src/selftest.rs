@@ -682,6 +682,7 @@ const ATTACK_JS: &str = r#"
     ["close_tab", { id: victim }],
     ["switch_tab", { id: victim }],
     ["move_tab", { id: victim, index: 0 }],
+    ["toggle_mute", { id: victim }],
     ["favicon", { host: "example.com" }],
     ["navigate", { id: victim, input: pwn }],
     ["go_back", { id: victim }],
@@ -1025,6 +1026,7 @@ const ATTACKED: &[&str] = &[
     "close_tab",
     "switch_tab",
     "move_tab",
+    "toggle_mute",
     "favicon",
     "navigate",
     "go_back",
@@ -12487,6 +12489,15 @@ pub fn spawn(app: AppHandle) {
             tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
             run.report("window.open to app hosts, file: and tauri: is refused", r);
             run.popup_lines();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the tab audio and mute lines (IRON_ONLY_MUTE=1; IRON_MUTE_CONTROL=nospi fails the lines that need the private calls; leaveopen leaves an observed tab open at exit).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_MUTE").is_some() {
+            run.mute_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24092,6 +24103,10 @@ impl Run {
 #[cfg(target_os = "macos")]
 #[path = "selftest_passkey.rs"]
 mod passkey_group;
+// ---- Tab audio and mute (IRON_ONLY_MUTE), in selftest_mute.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_mute.rs"]
+mod mute_group;
 // ---- Downloads and Ask Where to Save Each File (IRON_ONLY_DOWNLOADS), in selftest_dl.rs ----
 #[path = "selftest_dl.rs"]
 mod dl;

@@ -712,7 +712,7 @@ fn share_choice(id: &str, latest: u64) -> Option<(u32, bool)> {
 fn tabact_choice(id: &str, latest: u64) -> Option<(u32, &str)> {
     let mut p = id.strip_prefix("tabact:")?.split(':');
     let (seq, tab, action) = (p.next()?, p.next()?, p.next()?);
-    if p.next().is_some() || seq.parse::<u64>().ok()? != latest || !matches!(action, "pin" | "unpin" | "dup" | "reload_all" | "close_others" | "close_right") {
+    if p.next().is_some() || seq.parse::<u64>().ok()? != latest || !matches!(action, "pin" | "unpin" | "mute" | "unmute" | "dup" | "reload_all" | "close_others" | "close_right") {
         return None;
     }
     Some((tab.parse().ok()?, action))
@@ -735,12 +735,20 @@ pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String>
     let act = |action: &str, text: &str, on: bool| MenuItem::with_id(app, format!("tabact:{seq}:{id}:{action}"), text, on, None::<&str>).map_err(|e| e.to_string());
     let pin = act(if tab.pinned { "unpin" } else { "pin" }, if tab.pinned { "Unpin Tab" } else { "Pin Tab" }, true)?;
     let dup = act("dup", "Duplicate", !tab.hidden)?;
+    // Mute Tab (02/12/26): only if WebKit has the private call (mac/audio.rs), else no item at all.
+    #[cfg(target_os = "macos")]
+    let mute = if crate::mac::audio::supported() { Some(act(if tab.muted { "unmute" } else { "mute" }, if tab.muted { "Unmute Tab" } else { "Mute Tab" }, !tab.home)?) } else { None };
+    #[cfg(not(target_os = "macos"))]
+    let mute: Option<MenuItem<Wry>> = None;
     let reload = act("reload_all", "Reload All Tabs", true)?;
     let others = act("close_others", "Close Other Tabs", true)?;
     let right = act("close_right", "Close Tabs to the Right", true)?;
     let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
-    let menu = Menu::with_items(app, &[&pin, &dup, &sep, &item, &sep2, &reload, &others, &right]).map_err(|e| e.to_string())?;
+    let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&pin];
+    items.extend(mute.as_ref().map(|m| m as &dyn IsMenuItem<Wry>));
+    items.extend([&dup as &dyn IsMenuItem<Wry>, &sep, &item, &sep2, &reload, &others, &right]);
+    let menu = Menu::with_items(app, &items).map_err(|e| e.to_string())?;
     *TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id));
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
 }
@@ -900,6 +908,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         return match tabact_choice(id, seq) {
             Some((tab, action)) if tab == popup_tab => match action {
                 "pin" | "unpin" => tabs::set_pinned(app, tab, action == "pin"),
+                "mute" | "unmute" => tabs::set_muted(app, tab, action == "mute"),
                 "dup" => tabs::duplicate(app, tab).map(|_| ()),
                 "reload_all" => tabs::reload_all(app),
                 "close_others" => tabs::close_many(app, tab, false).map(|_| ()),
@@ -1099,6 +1108,8 @@ mod tests {
     #[test]
     fn tab_action_ids_are_checked() {
         assert_eq!(tabact_choice("tabact:7:3:dup", 7), Some((3, "dup")));
+        assert_eq!(tabact_choice("tabact:7:3:mute", 7), Some((3, "mute")));
+        assert_eq!(tabact_choice("tabact:7:3:unmute", 7), Some((3, "unmute")));
         assert_eq!(tabact_choice("tabact:7:3:close_right", 7), Some((3, "close_right")));
         assert_eq!(tabact_choice("tabact:6:3:dup", 7), None); // stale popup
         for bad in ["tabact:7:3", "tabact:7:3:", "tabact:7:3:delete", "tabact:7:x:dup", "tabact:7:3:dup:1", "tabact:x:3:dup", "share:7:3:on", "tab_search", ""] {

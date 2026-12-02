@@ -19,7 +19,7 @@
   import Home from './Home.svelte';
   import { hostOf } from './util';
 
-  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean; pinned: boolean };
+  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean; pinned: boolean; audible: boolean; muted: boolean };
   type Suggestion = { kind: 'tab' | 'bookmark' | 'history' | 'search'; url: string; title: string; tab_id: number | null; id: number | null };
   type Bookmark = { id: number; url: string; title: string };
   type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
@@ -663,6 +663,7 @@
         <span class="fav">{#if t.asleep}{@render icon('M12.5 9.5A5.5 5.5 0 1 1 6.5 3.5a4.5 4.5 0 0 0 6 6z')}{:else if t.fav && icons[t.fav]}<img class="ico" src={icons[t.fav]} alt="" draggable="false" />{:else}{@render icon('M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14C6.2 12.3 5.4 10.3 5.4 8S6.2 3.7 8 2z')}{/if}</span>
         <span class="tt">{t.title || (t.lazy ? 'Not loaded' : t.loaded ? '(no title)' : 'Loading...')}</span>
       </button>
+      {#if t.audible || t.muted}<button class="spk" class:off={t.muted} title={t.muted ? 'Unmute tab' : 'Mute tab'} aria-label={t.muted ? 'Unmute tab' : 'Mute tab'} onclick={() => call('toggle_mute', { id: t.id })}>{@render icon(t.muted ? 'M2.5 6v4h2.5L8.5 13V3L5 6zM10.5 6l3 4M13.5 6l-3 4' : 'M2.5 6v4h2.5L8.5 13V3L5 6zM10.5 5.8a3 3 0 0 1 0 4.4')}</button>{/if}
       {#if !t.pinned}<button class="close" aria-label="Close tab" onclick={() => call('close_tab', { id: t.id })}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button>{/if}
     </div>
   {/each}
@@ -965,6 +966,9 @@
   .tt { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tab.active .tt { font-weight: 500; }
   .tab.asleep .tt { opacity: 0.6; }
+  .spk { flex: none; width: 20px; height: 20px; display: grid; place-items: center; color: var(--text-2); }
+  .spk.off { opacity: 0.7; }
+  .tab.pinned .spk { display: none; }
   .close { flex: none; width: 20px; height: 20px; margin-right: 4px; display: grid; place-items: center; opacity: 0; color: var(--text-2); transition: opacity 0.15s ease-out, background-color 0.15s ease-out; }
   .tab:hover .close, .tab.active .close, .close:focus-visible { opacity: 1; }
 
