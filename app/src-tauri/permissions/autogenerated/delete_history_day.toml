@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-history-day"
+description = "Enables the delete_history_day command without any pre-configured scope."
+commands.allow = ["delete_history_day"]
+
+[[permission]]
+identifier = "deny-delete-history-day"
+description = "Denies the delete_history_day command without any pre-configured scope."
+commands.deny = ["delete_history_day"]

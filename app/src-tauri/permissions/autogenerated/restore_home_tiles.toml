@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-restore-home-tiles"
+description = "Enables the restore_home_tiles command without any pre-configured scope."
+commands.allow = ["restore_home_tiles"]
+
+[[permission]]
+identifier = "deny-restore-home-tiles"
+description = "Denies the restore_home_tiles command without any pre-configured scope."
+commands.deny = ["restore_home_tiles"]

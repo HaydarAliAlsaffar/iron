@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-home-tile"
+description = "Enables the remove_home_tile command without any pre-configured scope."
+commands.allow = ["remove_home_tile"]
+
+[[permission]]
+identifier = "deny-remove-home-tile"
+description = "Denies the remove_home_tile command without any pre-configured scope."
+commands.deny = ["remove_home_tile"]

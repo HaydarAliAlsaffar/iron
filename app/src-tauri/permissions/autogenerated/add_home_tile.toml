@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-home-tile"
+description = "Enables the add_home_tile command without any pre-configured scope."
+commands.allow = ["add_home_tile"]
+
+[[permission]]
+identifier = "deny-add-home-tile"
+description = "Denies the add_home_tile command without any pre-configured scope."
+commands.deny = ["add_home_tile"]

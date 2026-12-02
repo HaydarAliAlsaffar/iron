@@ -48,6 +48,33 @@ pub fn set_title(c: &Connection, url: &str, title: &str) -> rusqlite::Result<()>
     Ok(())
 }
 
+/// Newest first, only pages of one site (host, ignoring case and port). Same search as `list`.
+/// Reads the whole table, then keeps the first MAX_ROWS that match: the host is read with the
+/// URL parser, not matched as text, so "a.com.evil.test" never counts as "a.com".
+pub fn list_site(c: &Connection, query: &str, site: &str) -> rusqlite::Result<Vec<Entry>> {
+    let site = site.trim();
+    let query = query.trim().to_lowercase();
+    let mut stmt = c.prepare(
+        "SELECT id, url, title, visit_count, last_visit_ms FROM history
+         WHERE ?1 = '' OR instr(lower(url), ?1) > 0 OR instr(lower(title), ?1) > 0
+         ORDER BY last_visit_ms DESC, id DESC",
+    )?;
+    let rows = stmt.query_map(params![query], |r| {
+        Ok(Entry { id: r.get(0)?, url: r.get(1)?, title: r.get(2)?, visit_count: r.get(3)?, last_visit_ms: r.get(4)? })
+    })?;
+    let mut out = vec![];
+    for row in rows {
+        let e = row?;
+        if Url::parse(&e.url).is_ok_and(|u| u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(site))) {
+            out.push(e);
+            if out.len() as i64 >= MAX_ROWS {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Newest first. A search matches the address or the title, ignoring case.
 pub fn list(c: &Connection, query: &str) -> rusqlite::Result<Vec<Entry>> {
     let query = query.trim().to_lowercase();
@@ -92,6 +119,36 @@ pub fn delete_matching(c: &Connection, id: i64, url: Option<&str>) -> rusqlite::
     }
 }
 
+/// Delete every row last visited in [from, to) (ms). A row's day is its last visit.
+pub fn delete_range(c: &Connection, from_ms: i64, to_ms: i64) -> rusqlite::Result<usize> {
+    c.execute("DELETE FROM history WHERE last_visit_ms >= ?1 AND last_visit_ms < ?2", params![from_ms, to_ms])
+}
+
+/// [start, end) in ms of the local calendar day that holds `at_ms`, by the Mac's time zone. Each
+/// bound is the local date at 00:00:00 given to `mktime` with tm_isdst = -1, so the C library
+/// settles a midnight that daylight saving skips or repeats (a 23 or 25 hour day). None if the
+/// clock cannot be read.
+pub fn day_bounds(at_ms: i64) -> Option<(i64, i64)> {
+    let t = at_ms.div_euclid(1000) as libc::time_t;
+    // SAFETY: `tm` is plain data that localtime_r and mktime fill in; the pointers are valid for each call.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        let midnight = |add_days: i32| {
+            let mut m = tm;
+            (m.tm_hour, m.tm_min, m.tm_sec, m.tm_isdst) = (0, 0, 0, -1);
+            m.tm_mday += add_days;
+            let r = libc::mktime(&mut m);
+            (r != -1).then_some(r as i64 * 1000)
+        };
+        let (start, end) = (midnight(0)?, midnight(1)?);
+        // A skipped midnight can come out as the evening before: the day must hold the instant.
+        (start <= at_ms && at_ms < end).then_some((start, end))
+    }
+}
+
 pub fn clear(c: &Connection) -> rusqlite::Result<usize> {
     c.execute("DELETE FROM history", [])
 }
@@ -101,6 +158,7 @@ pub enum Job {
     Title { url: String, title: String },
     Delete { id: i64, url: Option<String>, done: Sender<Result<(), String>> },
     Clear { done: Sender<Result<(), String>> },
+    DeleteRange { from_ms: i64, to_ms: i64, done: Sender<Result<(), String>> },
     /// Answered once every job before it has been applied.
     Flush { done: Sender<()> },
 }
@@ -117,7 +175,7 @@ fn start_worker(mut apply: impl FnMut(&Job) -> Result<(), String> + Send + 'stat
         for job in rx {
             let result = apply(&job);
             match job {
-                Job::Delete { done, .. } | Job::Clear { done } => {
+                Job::Delete { done, .. } | Job::Clear { done } | Job::DeleteRange { done, .. } => {
                     let _ = done.send(result);
                 }
                 Job::Flush { done } => {
@@ -140,6 +198,7 @@ fn queue(app: &AppHandle) -> &'static SyncSender<Job> {
                 Job::Title { url, title } => set_title(c, url, title),
                 Job::Delete { id, url, .. } => delete_matching(c, *id, url.as_deref()).map(|_| ()),
                 Job::Clear { .. } => clear(c).map(|_| ()),
+                Job::DeleteRange { from_ms, to_ms, .. } => delete_range(c, *from_ms, *to_ms).map(|_| ()),
                 Job::Flush { .. } => Ok(()),
             })
         })
@@ -176,6 +235,14 @@ pub fn delete_entry(app: &AppHandle, id: i64, url: Option<String>) -> Result<(),
 pub fn clear_all(app: &AppHandle) -> Result<(), String> {
     let (done, rx) = channel();
     queue(app).send(Job::Clear { done }).map_err(|_| "history is shutting down".to_string())?;
+    rx.recv().map_err(|_| "history is shutting down".to_string())?
+}
+
+/// Delete the whole local day (by this Mac's clock) that holds `at_ms`, in order with the visits.
+pub fn delete_day(app: &AppHandle, at_ms: i64) -> Result<(), String> {
+    let (from_ms, to_ms) = day_bounds(at_ms).ok_or("could not read the clock")?;
+    let (done, rx) = channel();
+    queue(app).send(Job::DeleteRange { from_ms, to_ms, done }).map_err(|_| "history is shutting down".to_string())?;
     rx.recv().map_err(|_| "history is shutting down".to_string())?
 }
 
@@ -298,6 +365,70 @@ mod tests {
         assert_eq!(list(&c, "").unwrap().len(), 1);
         clear(&c).unwrap();
         assert!(list(&c, "").unwrap().is_empty());
+    }
+
+    // Runs in a child process with its own TZ (see `day_bounds_in_zones`), so no other test sees it.
+    #[test]
+    #[ignore]
+    fn day_bounds_zone_child() {
+        const H: i64 = 3_600_000;
+        match std::env::var("TZ").as_deref() {
+            Ok("America/Santiago") => {
+                // 06/09/20: clocks jump 00:00 -> 01:00, so local midnight does not exist that day.
+                let (s, e) = day_bounds(1_599_400_000_000).unwrap(); // 2020-09-06 13:46 UTC
+                assert_eq!((s, e), (1_599_364_800_000, 1_599_447_600_000), "starts 01:00, not the evening before");
+                assert_eq!(e - s, 23 * H);
+                assert_eq!(day_bounds(s - 1).unwrap().1, s, "the day before ends where this one starts");
+                assert_eq!(day_bounds(e).unwrap().0, e);
+            }
+            Ok("America/Chicago") => {
+                // 2026-11-01: clocks fall back, a 25 hour day. 2026-12-02 is a plain 24 hour day.
+                let (s, e) = day_bounds(1_793_560_000_000).unwrap(); // 2026-11-01 13:06 CST
+                assert_eq!(e - s, 25 * H);
+                assert_eq!(s, 1_793_509_200_000, "11/01 00:00 CDT = 05:00 UTC");
+                let (s, e) = day_bounds(1_796_189_000_000).unwrap();
+                assert_eq!(e - s, 24 * H);
+            }
+            Ok("Asia/Beirut") => {
+                let (s, e) = day_bounds(0).unwrap(); // 1970-01-01 02:00 local
+                assert!(s <= 0 && 0 < e && e - s <= 25 * H);
+            }
+            Ok("UTC") => assert_eq!(day_bounds(86_400_000 + 5), Some((86_400_000, 2 * 86_400_000))),
+            other => panic!("run by day_bounds_in_zones only: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn day_bounds_in_zones() {
+        for zone in ["America/Santiago", "America/Chicago", "Asia/Beirut", "UTC"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "history::tests::day_bounds_zone_child"])
+                .env("TZ", zone)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{zone}: {text}");
+        }
+        // The Mac's own zone: the day holds the instant and is 23 to 25 hours long.
+        let now = 1_700_000_000_000;
+        let (a, b) = day_bounds(now).unwrap();
+        assert!(a <= now && now < b && (23 * 3_600_000..=25 * 3_600_000).contains(&(b - a)));
+    }
+
+    #[test]
+    fn delete_day_range_and_site_filter() {
+        let c = db();
+        record(&c, "https://a.test/1", "", 5).unwrap();
+        record(&c, "https://a.test/2", "", 10).unwrap();
+        record(&c, "https://a.test.evil.test/", "", 12).unwrap();
+        record(&c, "http://A.test:8080/x", "", 15).unwrap();
+        record(&c, "https://b.test/", "", 20).unwrap();
+        let site = list_site(&c, "", "a.test").unwrap();
+        assert_eq!(site.iter().map(|r| r.last_visit_ms).collect::<Vec<_>>(), [15, 10, 5], "host only, any port, newest first");
+        assert_eq!(list_site(&c, "x", "a.test").unwrap().len(), 1, "search still applies");
+        assert!(list_site(&c, "", "'; DROP TABLE history;--").unwrap().is_empty());
+        assert_eq!(delete_range(&c, 10, 20).unwrap(), 3, "from is included, to is not");
+        assert_eq!(list(&c, "").unwrap().iter().map(|r| r.last_visit_ms).collect::<Vec<_>>(), [20, 5]);
     }
 
     #[test]

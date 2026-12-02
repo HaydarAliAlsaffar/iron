@@ -33,13 +33,18 @@
   let fileInput: HTMLInputElement | undefined;
   let pickerBox: HTMLElement | undefined;
 
-  // Fixed shortcuts Ali asked for (30/11/26). Generic glyphs, not the sites' logos.
-  const SHORTCUTS: Site[] = [
-    { url: 'https://www.youtube.com/', title: 'YouTube', icon: 'M6 4.5v7l6-3.5z' },
-    { url: 'https://mail.google.com/', title: 'Gmail', icon: 'M2.5 4h11v8h-11zM2.5 4.5l5.5 4.5 5.5-4.5' },
-  ];
+  // Your shortcuts live in Rust (home.rs). The two defaults get a generic glyph, not the sites' logos.
+  const GLYPHS: Record<string, string> = {
+    'https://www.youtube.com/': 'M6 4.5v7l6-3.5z',
+    'https://mail.google.com/': 'M2.5 4h11v8h-11zM2.5 4.5l5.5 4.5 5.5-4.5',
+  };
+  let shortcuts: Site[] = $state([]);
+  let adding = $state(false);
+  let newTitle = $state('');
+  let newAddress = $state('');
+  let tileError = $state('');
   const favorites = $derived(
-    [...SHORTCUTS, ...bookmarks.filter((b) => !SHORTCUTS.some((s) => host(s.url) === host(b.url)))].slice(0, 16),
+    [...shortcuts, ...bookmarks.filter((b) => !shortcuts.some((s) => host(s.url) === host(b.url)))].slice(0, 16),
   );
   const dark = $derived(bg.mode === 'dark' || bg.mode === 'photo' || (bg.mode === 'auto' && sysDark));
   const picture = $derived(bg.mode === 'photo' && bg.photo ? bg.photo : dark ? '/home/bg-dark.jpg' : '/home/bg-light.jpg');
@@ -48,6 +53,27 @@
 
   const host = (url: string) => hostOf(url).replace(/^www\./, '');
   const letter = (url: string) => (host(url).match(/[\p{L}\p{N}]/u)?.[0] ?? '?').toUpperCase();
+
+  async function loadTiles() {
+    try {
+      shortcuts = (await invoke<Site[]>('home_tiles')).map((t) => ({ ...t, icon: GLYPHS[t.url] }));
+    } catch {
+      shortcuts = [];
+    }
+  }
+
+  // Add, remove and restore all go to Rust, which checks the address (http or https only).
+  async function tileCmd(cmd: string, args: Record<string, unknown> = {}) {
+    tileError = '';
+    try {
+      await invoke(cmd, args);
+      adding = false;
+      newTitle = newAddress = '';
+    } catch (e) {
+      tileError = String(e);
+    }
+    await loadTiles();
+  }
 
   async function loadBackground() {
     try {
@@ -108,6 +134,7 @@
     };
     window.addEventListener('pointerdown', away);
     Promise.allSettled([
+      loadTiles(),
       invoke<Site[]>('most_visited').then((r) => (visited = r)),
       invoke<Recent[]>('list_recently_closed').then((r) => (recent = r.slice(0, 5))),
       invoke<string | null>('user_first_name').then((r) => (name = r ?? '')),
@@ -121,17 +148,39 @@
   });
 </script>
 
-{#snippet tiles(label: string, sites: Site[])}
+{#snippet tiles(label: string, sites: Site[], mine = false)}
   <section class="card" aria-label={label}>
-    <h2>{label}</h2>
+    <h2>{label}{#if mine}<button class="link" onclick={() => tileCmd('restore_home_tiles')}>Restore defaults</button>{/if}</h2>
     <div class="grid">
       {#each sites as s (s.url)}
-        <button class="tile" title={s.url} onclick={() => onopen(s.url)}>
-          <span class="box">{#if s.icon}<svg width="28" height="28" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><path d={s.icon} /></svg>{:else}{letter(s.url)}{/if}</span>
-          <span class="name">{s.title || host(s.url)}</span>
-        </button>
+        <div class="cell">
+          <button class="tile" title={s.url} onclick={() => onopen(s.url)}>
+            <span class="box">{#if s.icon}<svg width="28" height="28" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><path d={s.icon} /></svg>{:else}{letter(s.url)}{/if}</span>
+            <span class="name">{s.title || host(s.url)}</span>
+          </button>
+          {#if mine && shortcuts.some((t) => t.url === s.url)}
+            <button class="rm" aria-label="Remove {s.title || host(s.url)}" title="Remove" onclick={() => tileCmd('remove_home_tile', { url: s.url })}>x</button>
+          {/if}
+        </div>
       {/each}
+      {#if mine}
+        <div class="cell">
+          <button class="tile" aria-label="Add shortcut" onclick={() => (adding = !adding)}>
+            <span class="box">+</span>
+            <span class="name">Add</span>
+          </button>
+        </div>
+      {/if}
     </div>
+    {#if mine && adding}
+      <form class="add" onsubmit={(e) => { e.preventDefault(); tileCmd('add_home_tile', { title: newTitle, address: newAddress }); }}>
+        <input aria-label="Name" placeholder="Name" maxlength="40" spellcheck="false" autocomplete="off" bind:value={newTitle} />
+        <input aria-label="Address" placeholder="Address (http or https)" spellcheck="false" autocomplete="off" bind:value={newAddress} />
+        <button type="submit" disabled={!newAddress.trim()}>Add</button>
+        <button type="button" onclick={() => (adding = false)}>Cancel</button>
+      </form>
+    {/if}
+    {#if mine && tileError}<p class="err" role="alert">{tileError}</p>{/if}
   </section>
 {/snippet}
 
@@ -150,7 +199,7 @@
         <input aria-label="Search or enter website name" placeholder="Search or enter website name" spellcheck="false" autocomplete="off" bind:value={query} />
       </form>
 
-      {@render tiles('Favorites', favorites)}
+      {@render tiles('Favorites', favorites, true)}
       {#if visited.length}{@render tiles('Most visited', visited)}{/if}
       {#if recent.length}
         <section class="card list" aria-label="Recently closed">
@@ -218,6 +267,18 @@
     .tile:hover .box, .tile:focus-visible .box { transform: translateY(-2px); box-shadow: var(--shadow); }
   }
   .tile:focus-visible .box { box-shadow: var(--shadow); }
+
+  h2 { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .link { padding: 0; font-size: 11px; color: var(--text-2); }
+  .link:hover:not(:disabled) { background: none; color: var(--text); text-decoration: underline; }
+  .cell { position: relative; }
+  .rm { position: absolute; top: -4px; right: -2px; width: 20px; height: 20px; display: grid; opacity: 0; place-items: center; border-radius: 10px; font-size: 11px; color: var(--text-2); background: var(--glass); border: 1px solid var(--hairline); }
+  .cell:hover .rm, .rm:focus-visible { opacity: 1; }
+  .add { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .add input { flex: 1 1 140px; min-width: 0; height: 28px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--hairline); background: var(--glass-2); color: var(--text); outline: none; }
+  .add input:focus { box-shadow: 0 0 0 2px var(--accent); }
+  .add button { height: 28px; padding: 0 10px; font-size: 12px; }
+  .card .err { margin: 8px 4px 0; font-size: 12px; color: var(--danger); }
 
   .list { width: min(560px, 100%); padding-bottom: 10px; }
   .rc { width: 100%; display: flex; align-items: baseline; gap: 12px; padding: 7px 8px; border-radius: 10px; text-align: left; }

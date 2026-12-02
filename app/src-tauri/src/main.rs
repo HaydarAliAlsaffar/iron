@@ -245,11 +245,23 @@ async fn suggest(webview: Webview, query: String) -> Result<Vec<suggest::Suggest
 }
 
 #[tauri::command]
-async fn list_history(webview: Webview, query: Option<String>) -> Result<Vec<history::Entry>, String> {
+async fn list_history(webview: Webview, query: Option<String>, site: Option<String>) -> Result<Vec<history::Entry>, String> {
     ipc_guard::guard(&webview)?;
     let query = query.unwrap_or_default();
     check_query(&query)?;
-    webview.state::<db::Db>().run(|c| history::list(c, &query))
+    match site.filter(|s| !s.is_empty()) {
+        Some(s) if s.len() > 255 => Err("site too long".into()),
+        Some(s) => webview.state::<db::Db>().run(|c| history::list_site(c, &query, &s)),
+        None => webview.state::<db::Db>().run(|c| history::list(c, &query)),
+    }
+}
+
+/// Delete every page last visited on the local day (this Mac's clock) that holds `at_ms`.
+#[tauri::command]
+async fn delete_history_day(webview: Webview, at_ms: i64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    check_id(at_ms)?;
+    history::delete_day(webview.app_handle(), at_ms)
 }
 
 #[tauri::command]
@@ -346,6 +358,36 @@ async fn set_home_photo(webview: Webview, request: tauri::ipc::Request<'_>) -> R
     ipc_guard::guard(&webview)?;
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("expected the image bytes".into()) };
     home::save_photo(&webview.state::<db::DataDir>().0, bytes)
+}
+
+#[tauri::command]
+async fn home_tiles(webview: Webview) -> Result<Vec<home::Tile>, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(home::tiles(&webview.state::<db::DataDir>().0))
+}
+
+#[tauri::command]
+async fn add_home_tile(webview: Webview, title: String, address: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    if title.chars().count() > 200 {
+        return Err("title too long".into());
+    }
+    home::add_tile(&webview.state::<db::DataDir>().0, &title, &address)
+}
+
+#[tauri::command]
+async fn remove_home_tile(webview: Webview, url: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    if url.len() > nav::MAX_INPUT {
+        return Err("address too long".into());
+    }
+    home::remove_tile(&webview.state::<db::DataDir>().0, &url)
+}
+
+#[tauri::command]
+async fn restore_home_tiles(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    home::restore_tiles(&webview.state::<db::DataDir>().0)
 }
 
 /// Why history and bookmarks cannot be saved (database failed to open), or nothing.
@@ -827,7 +869,7 @@ fn main() {
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
             suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
-            most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,
+            most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, sync_app::sync_check, sync_app::sync_check_apply
         ])

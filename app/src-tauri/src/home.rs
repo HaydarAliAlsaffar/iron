@@ -141,6 +141,84 @@ pub fn set_mode(dir: &Path, mode: &str) -> Result<(), String> {
     write_private(dir, MODE_FILE, mode.as_bytes())
 }
 
+const TILES_FILE: &str = "home-tiles.json";
+const MAX_TILES: usize = 16;
+const MAX_TILE_TITLE: usize = 40;
+const MAX_TILES_FILE: usize = 64 * 1024;
+
+#[derive(Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct Tile {
+    pub title: String,
+    pub url: String,
+}
+
+/// The shortcuts a fresh Iron starts with, and what "Restore defaults" brings back.
+pub fn default_tiles() -> Vec<Tile> {
+    [("YouTube", "https://www.youtube.com/"), ("Gmail", "https://mail.google.com/")].map(|(t, u)| Tile { title: t.into(), url: u.into() }).into()
+}
+
+/// A tile from what was typed: the address must be http or https (a bare "example.com" gets
+/// https://), the title loses control and bidi characters and is cut to 40 characters; an empty
+/// title becomes the host.
+pub fn make_tile(title: &str, address: &str) -> Result<Tile, String> {
+    let raw = address.trim();
+    if raw.len() > crate::nav::MAX_INPUT {
+        return Err("address too long".into());
+    }
+    let full = if raw.contains("://") { raw.to_string() } else { format!("https://{raw}") };
+    let url = tauri::Url::parse(&full).ok().filter(crate::nav::is_web_url).ok_or("only http and https web addresses")?;
+    let host = url.host_str().unwrap_or_default().trim_start_matches("www.").to_string();
+    let title: String = crate::bookmarks::clean_title(title.trim()).chars().take(MAX_TILE_TITLE).collect();
+    Ok(Tile { title: if title.trim().is_empty() { host } else { title }, url: url.to_string() })
+}
+
+/// The saved tiles. No file, or a file that cannot be read or fails any check: the defaults. A
+/// saved empty list stays empty (you removed them all).
+pub fn tiles(dir: &Path) -> Vec<Tile> {
+    let saved = read_capped(&dir.join(TILES_FILE), MAX_TILES_FILE).and_then(|b| serde_json::from_slice::<Vec<Tile>>(&b).ok());
+    match saved {
+        Some(list) if list.len() <= MAX_TILES => {
+            let checked: Option<Vec<Tile>> = list.iter().map(|t| make_tile(&t.title, &t.url).ok().filter(|m| m.url == t.url)).collect();
+            checked.unwrap_or_else(default_tiles)
+        }
+        _ => default_tiles(),
+    }
+}
+
+fn save_tiles(dir: &Path, list: &[Tile]) -> Result<(), String> {
+    write_private(dir, TILES_FILE, &serde_json::to_vec(list).map_err(|_| "could not save")?)
+}
+
+// Add, remove and restore read the list and write it back: one at a time.
+static TILES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn add_tile(dir: &Path, title: &str, address: &str) -> Result<(), String> {
+    let _one = TILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tile = make_tile(title, address)?;
+    let mut list = tiles(dir);
+    if list.len() >= MAX_TILES {
+        return Err("that is the most shortcuts".into());
+    }
+    if list.iter().any(|t| t.url == tile.url) {
+        return Err("that shortcut is already there".into());
+    }
+    list.push(tile);
+    save_tiles(dir, &list)
+}
+
+/// Remove the tile with this address (the one the list showed).
+pub fn remove_tile(dir: &Path, url: &str) -> Result<(), String> {
+    let _one = TILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = tiles(dir);
+    list.retain(|t| t.url != url);
+    save_tiles(dir, &list)
+}
+
+pub fn restore_tiles(dir: &Path) -> Result<(), String> {
+    let _one = TILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_tiles(dir, &default_tiles())
+}
+
 /// Check the bytes, save them as the photo and switch to it.
 pub fn save_photo(dir: &Path, bytes: &[u8]) -> Result<(), String> {
     image_type(bytes)?;
@@ -299,5 +377,48 @@ mod tests {
         assert_eq!(first_name("  Ali  ").as_deref(), Some("Ali"));
         assert_eq!(first_name("   "), None);
         assert_eq!(first_name(&"x".repeat(100)).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn tile_addresses_are_web_only() {
+        let ok = make_tile("  My site ", "example.com/a?b=1").unwrap();
+        assert_eq!((ok.title.as_str(), ok.url.as_str()), ("My site", "https://example.com/a?b=1"));
+        assert_eq!(make_tile("", "http://www.Example.com").unwrap().title, "example.com", "empty title is the host");
+        assert_eq!(make_tile(&"x".repeat(100), "https://a.test/").unwrap().title.len(), 40);
+        assert_eq!(make_tile("a\u{202e}b\u{7}c", "https://a.test/").unwrap().title, "abc", "bidi and control dropped");
+        let long = format!("https://e.com/{}", "a".repeat(5000));
+        for bad in ["", "   ", "javascript:alert(1)", "file:///etc/passwd", "data:text/html,hi", "ftp://a.test/", "about:blank", "tauri://localhost/", "http://tauri.localhost/", "https://", "not a url at all", long.as_str()] {
+            assert!(make_tile("t", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tiles_add_remove_restore() {
+        let dir = std::env::temp_dir().join(format!("iron-home-tiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(tiles(&dir), default_tiles(), "no file: defaults");
+        add_tile(&dir, "Rust", "rust-lang.org").unwrap();
+        assert_eq!(tiles(&dir).len(), 3);
+        assert!(add_tile(&dir, "Again", "https://rust-lang.org/").is_err(), "same address twice");
+        assert!(add_tile(&dir, "Bad", "javascript:alert(1)").is_err());
+        remove_tile(&dir, "https://www.youtube.com/").unwrap();
+        assert_eq!(tiles(&dir).iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Gmail", "Rust"]);
+        for t in tiles(&dir) {
+            remove_tile(&dir, &t.url).unwrap();
+        }
+        assert!(tiles(&dir).is_empty(), "removing all stays empty");
+        restore_tiles(&dir).unwrap();
+        assert_eq!(tiles(&dir), default_tiles());
+        for n in 0..MAX_TILES {
+            let _ = add_tile(&dir, "", &format!("https://s{n}.test/"));
+        }
+        assert_eq!(tiles(&dir).len(), MAX_TILES);
+        assert!(add_tile(&dir, "", "https://one-more.test/").is_err(), "at most 16");
+        // A damaged or tampered file is not trusted: defaults come back.
+        std::fs::write(dir.join(TILES_FILE), br#"[{"title":"x","url":"javascript:alert(1)"}]"#).unwrap();
+        assert_eq!(tiles(&dir), default_tiles());
+        std::fs::write(dir.join(TILES_FILE), b"not json").unwrap();
+        assert_eq!(tiles(&dir), default_tiles());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
