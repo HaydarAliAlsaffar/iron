@@ -32,6 +32,9 @@ pub const MAX_TEXT: usize = 60;
 /// An upload's label: the file's path, its size and the field, on a line of its own that wraps.
 /// Longer than the longest label `upload_label` builds, so the bar never cuts it.
 pub const MAX_UPLOAD_LABEL: usize = 140;
+/// The folder on an upload bar's "Always allow from" button. Longer than the 32 the caller cuts it
+/// to (upload.rs `short_path`), so the bar never cuts it again.
+pub const MAX_FOLDER: usize = 40;
 /// A script's label (CiC round 4 fix H2): the whole code, exactly as it runs, in a scroll box of
 /// its own. agent_tools MAX_JS is the same, so the bar never cuts it.
 pub const MAX_SCRIPT_LABEL: usize = 4000;
@@ -49,7 +52,8 @@ pub const BTN_H: f64 = 24.0;
 /// How far a reported button may sit from Rust's row (rounding).
 const SLACK: f64 = 1.5;
 const MIN_BTN_W: f64 = 8.0;
-const MAX_BTN_W: f64 = 400.0;
+/// Room for "Always allow from <folder of 32> (and folders in it)" on an upload bar.
+const MAX_BTN_W: f64 = 600.0;
 const MAX_BAR_W: f64 = 20000.0;
 
 // Iron's sentences for the agent (step 3 turns them into MCP results).
@@ -133,7 +137,8 @@ pub struct Binding {
 /// Which bar: `Site` (no grant yet: Allow this session, Always allow, No), `Once` (Allow, Deny),
 /// `Stop` (step 5: Iron stopped a page change after Claude's click; Continue and Leave it, which are
 /// Allow and Deny underneath), or `Borrow` (Phase 4 step 3: lend Ali's sign-in for the exact host,
-/// shown large, for 24 hours; Allow and Deny, single use like every bar).
+/// shown large, for 24 hours; Allow and Deny, single use like every bar), or `Upload` (upload_file on
+/// a page where a folder's setting could count: Allow, Always allow from this folder, Deny).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -141,6 +146,7 @@ pub enum Kind {
     Once,
     Stop,
     Borrow,
+    Upload,
 }
 
 pub struct Request {
@@ -154,6 +160,8 @@ pub struct Request {
     pub label: String,
     /// A risk rule fired (step 5). A site grant alone never allows a risky action: Iron asks again.
     pub risky: bool,
+    /// An upload bar's folder (Iron's own text, ~ for home), named on "Always allow from" (empty otherwise).
+    pub folder: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,6 +169,8 @@ enum Choice {
     Allow,
     Session,
     Always,
+    /// Always allow from this folder (an upload bar).
+    Folder,
     Deny,
 }
 
@@ -170,6 +180,7 @@ impl Choice {
             "allow" => Choice::Allow,
             "session" => Choice::Session,
             "always" => Choice::Always,
+            "folder" => Choice::Folder,
             "deny" => Choice::Deny,
             _ => return None,
         })
@@ -180,6 +191,7 @@ impl Choice {
         match kind {
             Kind::Once | Kind::Stop | Kind::Borrow => &[Choice::Allow, Choice::Deny],
             Kind::Site => &[Choice::Session, Choice::Always, Choice::Deny],
+            Kind::Upload => &[Choice::Allow, Choice::Folder, Choice::Deny],
         }
     }
 
@@ -187,16 +199,19 @@ impl Choice {
         match self {
             Choice::Session => Some(Grant::Session),
             Choice::Always => Some(Grant::Always),
+            Choice::Folder => Some(Grant::Folder),
             _ => None,
         }
     }
 }
 
-/// A grant Ali chose on a site bar. Saved only when the pass is spent.
+/// A grant Ali chose on a site bar, or the folder setting on an upload bar. A site grant is saved
+/// when the pass is spent; the folder setting by the caller, only after `spend` said yes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grant {
     Session,
     Always,
+    Folder,
 }
 
 /// Where one button is, as the chrome reports it (CSS pixels). Rust uses x and w only; y and h
@@ -269,6 +284,8 @@ pub struct View {
     pub action: &'static str,
     pub reason: String,
     pub label: String,
+    /// The folder an `upload` bar's "Always allow from" button turns on (empty on other bars).
+    pub folder: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -359,6 +376,9 @@ impl Book {
         }
         // Only https can be granted, so http never gets the grant buttons.
         let kind = if kind == Kind::Site && req.url.scheme() != "https" { Kind::Once } else { kind };
+        // The folder button always names its folder: without one there is no button.
+        let folder = if kind == Kind::Upload { clean(&req.folder, MAX_FOLDER) } else { String::new() };
+        let kind = if kind == Kind::Upload && folder.is_empty() { Kind::Once } else { kind };
         self.next += 1;
         let id = self.next;
         let view = View {
@@ -375,6 +395,7 @@ impl Book {
                 Action::Upload => clean(&req.label, MAX_UPLOAD_LABEL),
                 _ => clean(&req.label, MAX_TEXT),
             },
+            folder,
         };
         self.list.push(Entry { bind: req.bind.clone(), view, seen, deadline, shown: None, outcome: None });
         Ok(id)
@@ -512,6 +533,11 @@ pub struct Pass {
 }
 
 impl Pass {
+    /// Ali pressed "Always allow from this folder" (an upload bar). Read it before `spend`.
+    pub fn folder(&self) -> bool {
+        self.grant == Some(Grant::Folder)
+    }
+
     /// The pure check: same target, no Stop since.
     fn check(&self, now: &Binding, stops: u64) -> Result<(), &'static str> {
         if stops != self.seen {
@@ -549,7 +575,8 @@ impl Pass {
             match self.grant {
                 Some(Grant::Session) => return Ok(grants::grant_session(&self.bind.origin, self.seen, self.bind.gen)),
                 Some(Grant::Always) => Some(g.begin_write()),
-                None => None,
+                // The folder setting is no site grant: the upload caller saves it after this said yes.
+                Some(Grant::Folder) | None => None,
             }
         };
         let Some(token) = write else { return Ok(false) };
@@ -729,10 +756,11 @@ pub fn ask(app: &AppHandle, req: Request, seen: u64) -> Result<Pass, &'static st
 pub static ASK_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `ask` with its own time limit (the selftest uses a short one). A site grant for a risky action
-/// asks a second time with Allow and Deny; the grant is kept only if both say yes.
+/// asks a second time with Allow and Deny; the grant is kept only if both say yes. The folder answer
+/// on an upload bar is no site grant, so it never asks twice.
 pub fn ask_within(app: &AppHandle, req: Request, seen: u64, timeout: Duration) -> Result<Pass, &'static str> {
     let grant = match wait_one(app, &req, req.kind, seen, timeout)? {
-        Some(g) if req.risky => {
+        Some(g) if req.risky && g != Grant::Folder => {
             wait_one(app, &req, Kind::Once, seen, timeout)?;
             Some(g)
         }
@@ -865,6 +893,7 @@ pub fn shown_of(id: u64) -> Option<(Vec<(&'static str, f64, f64)>, f64, Instant)
         Choice::Allow => "allow",
         Choice::Session => "session",
         Choice::Always => "always",
+        Choice::Folder => "folder",
         Choice::Deny => "deny",
     };
     book().open(id).and_then(|e| e.shown.as_ref().map(|s| (s.spots.iter().map(|s| (name(s.choice), s.x, s.w)).collect(), s.origin_bottom, s.at)))
@@ -1172,7 +1201,7 @@ mod tests {
         let url = Url::parse(url).unwrap();
         let mut b = bind();
         b.origin = grants::origin_key(&url).unwrap();
-        Request { bind: b, kind, url, reason: "word: Buy".into(), label: "Buy now".into(), risky: false }
+        Request { bind: b, kind, url, reason: "word: Buy".into(), label: "Buy now".into(), risky: false, folder: String::new() }
     }
 
     fn btn(choice: &str, x: f64) -> Button {
@@ -1416,6 +1445,44 @@ mod tests {
         assert_eq!(b.click(click(armed, 1110.0, Y), 210.0, 180.0, |_| S, armed), Some((id, Err(HIDDEN))), "origin in view, details below the window");
         assert_eq!(b.click(click(armed, 1110.0, Y), 190.0, WIN, |_| S, armed), Some((id, Err(HIDDEN))), "details under the page");
         assert_eq!(b.click(click(armed, 1110.0, Y), 210.0, WIN, |_| S, armed), Some((id, Ok(()))));
+    }
+
+    /// The upload bar has Allow, Always allow from this folder and Deny. The folder button is an
+    /// allow button (a real click only), its answer is the folder setting, never a site grant, and
+    /// the chrome cannot give it.
+    #[test]
+    fn the_upload_bar_has_the_folder_button() {
+        let t0 = Instant::now();
+        let mut b = Book::new();
+        let mut r = req("https://shop.test/upload", Kind::Upload);
+        r.bind.action = Action::Upload;
+        r.label = "~/Movies/clip.mp4, 2.5 MB, into File box".into();
+        // No folder to name: no button (a plain Allow and Deny bar).
+        let id0 = b.raise(&r, Kind::Upload, S, t0 + LONG).unwrap();
+        assert_eq!(b.open(id0).map(|e| (e.view.kind, e.view.folder.clone())), Some((Kind::Once, String::new())));
+        b.deny(id0, t0).unwrap();
+        b.take_done(id0);
+        r.folder = "~/Movies/clips\u{202e}\n".into();
+        let id = b.raise(&r, Kind::Upload, S, t0 + LONG).unwrap();
+        assert_eq!(b.open(id).map(|e| (e.view.kind, e.view.folder.as_str())), Some((Kind::Upload, "~/Movies/clips")), "the folder, cleaned");
+        let q = b.emit().seq;
+        let three = [btn("allow", 900.0), Button { w: 190.0, ..btn("folder", 970.0) }, btn("deny", 1170.0)];
+        assert_eq!(b.set_shown(id, q, 1, &once_buttons(), 140.0, Some(200.0), t0), Err(BAD_RECT), "two buttons on an upload bar");
+        b.set_shown(id, q, 2, &three, 140.0, Some(200.0), t0).unwrap();
+        let armed = t0 + ARM;
+        assert_eq!(b.click(click(armed, 1180.0, Y), 210.0, WIN, |_| S, armed), None, "Deny is no click answer");
+        assert_eq!(b.click(click(armed, 1000.0, Y), 210.0, WIN, |_| S, armed), Some((id, Ok(()))));
+        assert_eq!(b.take_done(id), Some(Outcome::Allowed(Some(Grant::Folder))));
+        // Only Deny comes from the chrome.
+        assert_eq!(Choice::parse("folder"), Some(Choice::Folder));
+        let id2 = b.raise(&r, Kind::Upload, S, t0 + LONG).unwrap();
+        assert!(b.open(id2).is_some());
+        assert_eq!(Choice::set(Kind::Once), &[Choice::Allow, Choice::Deny], "a bar that always asks has no folder button");
+        // The pass: the folder flag is readable, and its check is the same single-use check.
+        let pass = Pass { bind: bind(), seen: S, grant: Some(Grant::Folder) };
+        assert!(pass.folder());
+        assert_eq!(pass.check(&bind(), S + 1), Err(STOPPED));
+        assert!(!Pass { bind: bind(), seen: S, grant: None }.folder());
     }
 
     #[test]

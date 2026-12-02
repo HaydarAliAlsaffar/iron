@@ -9,6 +9,10 @@
 //! the middle, a regular file at the end. A symlink anywhere, a missing part or the wrong kind gives
 //! the same answer. The bytes are hashed and read from that one open file, so nothing swapped in
 //! after the checks (a folder or a symlink) can change what is read.
+//!
+//! Each folder also has Ali's Upload Without Asking setting (off unless he turns it on, in the menu
+//! or with the upload bar's "Always allow from <folder>" button). It only skips the question; every check
+//! here still runs.
 
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -34,15 +38,21 @@ pub const TOO_BROAD: &str = "That folder is too broad (the home folder, a folder
 pub const ON_DATA_VOL: &str = "Pick the folder by its usual path, not through /System/Volumes/Data.";
 
 /// Rows in the `permissions` table: origin "iron:upload:<dev>:<ino>:<folder>", never a site's origin.
+/// The decision is `on` (Iron asks before each upload) or `auto` (Upload Without Asking, Ali's own
+/// choice per folder); anything else is not a folder.
 const KIND: &str = "agent_upload";
 const PREFIX: &str = "iron:upload:";
+const ASK: &str = "on";
+const AUTO: &str = "auto";
 
-/// A folder Ali added: its resolved path, and the device and inode it had then.
+/// A folder Ali added: its resolved path, the device and inode it had then, and whether uploads from
+/// it go without asking (on some pages Iron still asks; agent_tools.rs `upload_asks`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saved {
     pub dir: PathBuf,
     pub dev: u64,
     pub ino: u64,
+    pub auto: bool,
 }
 
 fn origin_of(s: &Saved) -> String {
@@ -52,11 +62,19 @@ fn origin_of(s: &Saved) -> String {
 fn parse_origin(o: &str) -> Option<Saved> {
     let (dev, rest) = o.strip_prefix(PREFIX)?.split_once(':')?;
     let (ino, dir) = rest.split_once(':')?;
-    Some(Saved { dir: PathBuf::from(dir), dev: dev.parse().ok()?, ino: ino.parse().ok()? }).filter(|s| s.dir.is_absolute())
+    Some(Saved { dir: PathBuf::from(dir), dev: dev.parse().ok()?, ino: ino.parse().ok()?, auto: false }).filter(|s| s.dir.is_absolute())
 }
 
 /// A file opened for upload, checked.
 pub struct Checked {
+    /// The closest approved folder among the folders the walk actually opened (by device and inode,
+    /// not by the path's text: APFS opens "private" for "Private").
+    pub folder: Saved,
+    /// Every other approved folder the walk opened is set to Upload Without Asking (true if none).
+    pub outer_auto: bool,
+    /// The device and inode of the walk's folder and of each folder it opened, outermost first
+    /// (`still_auto` checks the settings again right before the hand-off).
+    pub chain: Vec<(u64, u64)>,
     pub file: File,
     /// The file's own name (no folders), for the question and the log.
     pub name: String,
@@ -71,14 +89,55 @@ pub struct Checked {
 pub fn saved(app: &AppHandle) -> Vec<Saved> {
     let db = app.state::<crate::db::Db>();
     db.run(|c| {
-        let mut st = c.prepare("SELECT origin FROM permissions WHERE kind = ?1 AND decision = 'on' ORDER BY origin")?;
-        let rows = st.query_map([KIND], |r| r.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<String>>>()
+        let mut st = c.prepare("SELECT origin, decision FROM permissions WHERE kind = ?1 AND decision IN (?2, ?3) ORDER BY origin")?;
+        let rows = st.query_map([KIND, ASK, AUTO], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<(String, String)>>>()
     })
     .unwrap_or_default()
     .iter()
-    .filter_map(|o| parse_origin(o))
+    .filter_map(|(o, d)| parse_origin(o).map(|s| Saved { auto: d == AUTO, ..s }))
     .collect()
+}
+
+/// Turn Upload Without Asking on or off for this saved folder and every other row of the same
+/// folder (device and inode: a folder renamed and added again has two), since all of them must be
+/// on for it to count. False if this exact row is gone (removed, or added again as another folder)
+/// or the write failed.
+pub fn set_auto(app: &AppHandle, s: &Saved, on: bool) -> bool {
+    let db = app.state::<crate::db::Db>();
+    // The prefix is digits and colons only, so LIKE needs no escaping.
+    let same = format!("{PREFIX}{}:{}:%", s.dev, s.ino);
+    db.run(|c| {
+        c.execute(
+            "UPDATE permissions SET decision = ?1, updated_ms = ?2 WHERE origin LIKE ?3 AND kind = ?4 AND decision IN (?5, ?6)
+             AND EXISTS (SELECT 1 FROM permissions WHERE origin = ?7 AND kind = ?4 AND decision IN (?5, ?6))",
+            rusqlite::params![if on { AUTO } else { ASK }, crate::db::now_ms(), same, KIND, ASK, AUTO, origin_of(s)],
+        )
+    })
+    .is_ok_and(|n| n >= 1)
+}
+
+/// Are the approved folders the walk opened (`chain`, by device and inode) still all set to upload
+/// without asking, as saved now? False if none of them is approved any more. A database read, so an
+/// upload with no question calls it right before its hand-off.
+pub fn still_auto(app: &AppHandle, chain: &[(u64, u64)]) -> bool {
+    let found = on_ids(chain, &roots(app));
+    !found.is_empty() && found.iter().all(|r| r.auto)
+}
+
+/// The approved folders among `chain`, one per device and inode, in chain order. A folder saved
+/// under two paths (renamed, then added again) is on only if every row for it is: one row set to ask
+/// is never hidden by another. Selftest control `firstrow`: the first row alone counts.
+fn on_ids(chain: &[(u64, u64)], roots: &[Saved]) -> Vec<Saved> {
+    let first = crate::agent_tools::act_control("firstrow");
+    chain
+        .iter()
+        .filter_map(|id| {
+            let rows: Vec<&Saved> = roots.iter().filter(|r| (r.dev, r.ino) == *id).collect();
+            let one = (*rows.first()?).clone();
+            Some(Saved { auto: if first { one.auto } else { rows.iter().all(|r| r.auto) }, ..one })
+        })
+        .collect()
 }
 
 /// The approved folders' paths (the menu shows them).
@@ -95,7 +154,7 @@ pub fn roots(app: &AppHandle) -> Vec<Saved> {
 
 /// The device and inode of `p` (a folder, not followed if it is a symlink), as `add` saves them.
 pub fn folder_id(p: &Path) -> Option<Saved> {
-    dev_ino(p).map(|(dev, ino)| Saved { dir: p.to_path_buf(), dev, ino })
+    dev_ino(p).map(|(dev, ino)| Saved { dir: p.to_path_buf(), dev, ino, auto: false })
 }
 
 #[cfg(unix)]
@@ -125,15 +184,15 @@ pub fn add(app: &AppHandle, picked: &Path) -> Result<PathBuf, &'static str> {
     if broad(&dir, home().as_deref(), &data_root(app)) {
         return Err(TOO_BROAD);
     }
-    // One row per path: adding it again saves the folder that is there now.
+    // One row per path: adding it again saves the folder that is there now, asking before each upload.
     remove(app, &dir);
-    let origin = origin_of(&Saved { dir: dir.clone(), dev, ino });
+    let origin = origin_of(&Saved { dir: dir.clone(), dev, ino, auto: false });
     let db = app.state::<crate::db::Db>();
     db.run(|c| {
         c.execute(
-            "INSERT INTO permissions (origin, kind, decision, updated_ms) VALUES (?1, ?2, 'on', ?3)
-             ON CONFLICT (origin, kind) DO UPDATE SET decision = 'on', updated_ms = excluded.updated_ms",
-            rusqlite::params![origin, KIND, crate::db::now_ms()],
+            "INSERT INTO permissions (origin, kind, decision, updated_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (origin, kind) DO UPDATE SET decision = excluded.decision, updated_ms = excluded.updated_ms",
+            rusqlite::params![origin, KIND, ASK, crate::db::now_ms()],
         )
     })
     .map_err(|_| CANT_READ)?;
@@ -192,7 +251,7 @@ pub fn size_text(n: u64) -> String {
 pub fn on_menu(app: &AppHandle, id: &str) {
     if id == crate::menu::UPLOAD_ADD {
         let at = home().unwrap_or_else(|| PathBuf::from("/"));
-        let Some(picked) = crate::mac::cookies::choose_folder(app, &at, "Choose a folder Claude may upload files from. Iron still asks you before each upload.") else { return };
+        let Some(picked) = crate::mac::cookies::choose_folder(app, &at, "Choose a folder Claude may upload files from. Iron asks you before each upload unless you turn on Upload Without Asking for it.") else { return };
         match add(app, &picked) {
             Ok(_) => crate::agent_tools::note("added an upload folder", "", ""),
             Err(why) => drop(crate::mac::cookies::alert(app, "Iron cannot use that folder", why, &[])),
@@ -202,6 +261,14 @@ pub fn on_menu(app: &AppHandle, id: &str) {
         if let Some(dir) = folders(app).into_iter().find(|f| f.as_os_str() == dir) {
             remove(app, &dir);
             crate::agent_tools::note("removed an upload folder", "", "");
+        }
+    } else if let Some(dir) = id.strip_prefix(crate::menu::UPLOAD_AUTO) {
+        // Upload Without Asking, flipped for that folder as it is saved now. Selftest control
+        // `menunoop`: the click changes nothing.
+        if let Some(s) = saved(app).into_iter().find(|s| s.dir.as_os_str() == dir) {
+            if !crate::agent_tools::act_control("menunoop") && set_auto(app, &s, !s.auto) {
+                crate::agent_tools::note(if s.auto { "upload folder asks again" } else { "upload folder uploads without asking" }, "", "");
+            }
         }
     }
     crate::menu::sync_uploads(app);
@@ -233,12 +300,19 @@ pub struct Strict {
     pub nofollow: bool,
 }
 
+#[cfg(test)]
 pub const STRICT: Strict = Strict { text: true, nofollow: true };
 
 /// Open `path` for upload if it is a regular file of at most `max` bytes inside one of `roots`, and
 /// not in Iron's data root (`data`). The answers before the walk depend on the text only; the walk
-/// gives one answer for a symlink, a missing part or the wrong kind.
-pub fn open(path: &str, roots: &[Saved], data: &Path, max: u64, strict: Strict) -> Result<Checked, &'static str> {
+/// gives one answer for a symlink, a missing part or the wrong kind. The walk starts from the
+/// shallowest approved folder the text names, so every approved folder on the way is opened. Which
+/// approved folders hold the file is then read from the folders the walk really opened, by device
+/// and inode: APFS ignores case and Unicode form, so "~/Docs/private/x" opens the folder saved as
+/// "~/Docs/Private" though the text names only ~/Docs. The closest of them is `folder` (its setting
+/// counts, and the bar's button turns it on). `by_id` false (selftest control `textfolder`) takes
+/// the folder the text named instead.
+pub fn open_by(path: &str, roots: &[Saved], data: &Path, max: u64, strict: Strict, by_id: bool) -> Result<Checked, &'static str> {
     if roots.is_empty() {
         return Err(NO_FOLDERS);
     }
@@ -252,19 +326,46 @@ pub fn open(path: &str, roots: &[Saved], data: &Path, max: u64, strict: Strict) 
         return Err(DOTS);
     }
     let p = Path::new(path);
-    for s in roots {
+    let mut order: Vec<&Saved> = roots.iter().collect();
+    order.sort_by_key(|s| s.dir.components().count());
+    for s in order {
         let Ok(rel) = p.strip_prefix(&s.dir) else { continue };
         // Not the folder itself, and never Iron's own data (a folder above or in it is never used).
         if rel.as_os_str().is_empty() || data.starts_with(&s.dir) || s.dir.starts_with(data) {
             continue;
         }
         let Some(root) = open_root(s) else { continue };
-        let (file, meta) = walk(&root, rel, max, strict)?;
+        let (file, meta, opened) = walk(&root, rel, max, strict)?;
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).ok_or(OUTSIDE)?;
         let modified_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
-        return Ok(Checked { file, name, path: p.to_path_buf(), size: meta.len(), modified_ms });
+        // The root's real ancestors (outermost first: a saved folder renamed since, with folders in it
+        // added later, is found by device and inode), the root, then each folder the walk opened.
+        let chain: Vec<(u64, u64)> = ancestors(&s.dir).into_iter().chain(std::iter::once((s.dev, s.ino))).chain(opened).collect();
+        let (folder, outer_auto) = if by_id { on_chain(&chain, roots, s) } else { (s.clone(), true) };
+        return Ok(Checked { folder, outer_auto, chain, file, name, path: p.to_path_buf(), size: meta.len(), modified_ms });
     }
     Err(OUTSIDE)
+}
+
+/// The device and inode of each folder above `dir` (a saved, resolved path), outermost first, up to
+/// "/". Selftest control `noancestors`: none.
+fn ancestors(dir: &Path) -> Vec<(u64, u64)> {
+    if crate::agent_tools::act_control("noancestors") {
+        return vec![];
+    }
+    let mut ids: Vec<(u64, u64)> = dir.ancestors().skip(1).filter_map(dev_ino).collect();
+    ids.reverse();
+    ids
+}
+
+/// The approved folders among the opened folders `chain` (by device and inode): the closest one, and
+/// whether every other one is set to upload without asking. `start` (the walk's root) is always on it.
+fn on_chain(chain: &[(u64, u64)], roots: &[Saved], start: &Saved) -> (Saved, bool) {
+    let found = on_ids(chain, roots);
+    match found.split_last() {
+        Some((closest, outer)) => (closest.clone(), outer.iter().all(|r| r.auto)),
+        None => (start.clone(), true),
+    }
 }
 
 /// The approved folder, opened once, if it is still the folder Ali picked (fstat on the open folder).
@@ -275,16 +376,20 @@ fn open_root(s: &Saved) -> Option<File> {
 }
 
 /// Walk `rel` from the open folder `root`: each middle part a folder, the last a regular file of at
-/// most `max` bytes, none of them a symlink (unless a selftest control lets it follow).
-fn walk(root: &File, rel: &Path, max: u64, strict: Strict) -> Result<(File, std::fs::Metadata), &'static str> {
+/// most `max` bytes, none of them a symlink (unless a selftest control lets it follow). Also gives
+/// the device and inode of each middle folder opened, in order (fstat on the open folder).
+#[allow(clippy::type_complexity)]
+fn walk(root: &File, rel: &Path, max: u64, strict: Strict) -> Result<(File, std::fs::Metadata, Vec<(u64, u64)>), &'static str> {
     let parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
     let (last, middle) = parts.split_last().ok_or(OUTSIDE)?;
     let mut held: Option<File> = None;
+    let mut opened = Vec::with_capacity(middle.len());
     for part in middle {
         if strict.text && (*part == ".." || *part == ".") {
             return Err(OUTSIDE);
         }
         let next = open_at(Some(held.as_ref().unwrap_or(root)), part, O_DIR, strict.nofollow).ok_or(OUTSIDE)?;
+        opened.push(id_of(&next.metadata().map_err(|_| OUTSIDE)?));
         held = Some(next);
     }
     let file = open_at(Some(held.as_ref().unwrap_or(root)), last, O_FILE, strict.nofollow).ok_or(OUTSIDE)?;
@@ -295,7 +400,7 @@ fn walk(root: &File, rel: &Path, max: u64, strict: Strict) -> Result<(File, std:
     if meta.len() > max {
         return Err(TOO_BIG);
     }
-    Ok((file, meta))
+    Ok((file, meta, opened))
 }
 
 #[cfg(target_os = "macos")]
@@ -448,11 +553,91 @@ mod tests {
 
     #[test]
     fn saved_rows_round_trip() {
-        let s = Saved { dir: PathBuf::from("/Users/ali/My: clips"), dev: 16777232, ino: 99 };
-        assert_eq!(parse_origin(&origin_of(&s)), Some(s));
+        let s = Saved { dir: PathBuf::from("/Users/ali/My: clips"), dev: 16777232, ino: 99, auto: false };
+        assert_eq!(parse_origin(&origin_of(&s)), Some(s.clone()));
+        // The setting is not part of the row's key: turning it on keeps the same row.
+        assert_eq!(origin_of(&Saved { auto: true, ..s.clone() }), origin_of(&s));
         for bad in ["iron:upload:/Users/ali/x", "iron:upload:1:2:relative", "iron:upload:x:2:/a", "other:1:2:/a"] {
             assert_eq!(parse_origin(bad), None, "{bad}");
         }
+    }
+
+    /// Nested approved folders: the closest one that holds the file is the one used, whatever order
+    /// they are saved in, so its own setting decides and the bar's button turns that one on.
+    #[test]
+    fn the_closest_folder_is_used() {
+        let outer = tmp("nest");
+        let inner = outer.join("Private");
+        let data = tmp("nest-data");
+        std::fs::create_dir_all(inner.join("deep")).unwrap();
+        std::fs::write(inner.join("a.txt"), b"a").unwrap();
+        std::fs::write(inner.join("deep/c.txt"), b"c").unwrap();
+        std::fs::write(outer.join("b.txt"), b"b").unwrap();
+        let o = Saved { auto: true, ..folder_id(&outer).unwrap() };
+        let i = folder_id(&inner).unwrap();
+        let s = |p: PathBuf| p.to_string_lossy().into_owned();
+        let got = |p: PathBuf, roots: &[Saved]| open(&s(p), roots, &data, MAX_BYTES, STRICT).map(|c| (c.folder, c.outer_auto));
+        for roots in [vec![o.clone(), i.clone()], vec![i.clone(), o.clone()]] {
+            assert_eq!(got(inner.join("a.txt"), &roots), Ok((i.clone(), true)));
+            assert_eq!(got(inner.join("deep/c.txt"), &roots), Ok((i.clone(), true)));
+            assert_eq!(got(outer.join("b.txt"), &roots), Ok((o.clone(), true)));
+        }
+        // An outer folder set to ask counts on the way in: the inner one being on is not enough.
+        let (o_ask, i_on) = (Saved { auto: false, ..o.clone() }, Saved { auto: true, ..i.clone() });
+        assert_eq!(got(inner.join("a.txt"), &[o_ask, i_on.clone()]), Ok((i_on, false)));
+        // APFS opens "private" for "Private" (case-insensitive volumes): the folder is found by what
+        // was opened, not by the text, which names only the outer folder.
+        let lower = outer.join("private/a.txt");
+        if lower.exists() {
+            let roots = [o.clone(), i.clone()];
+            assert_eq!(got(lower.clone(), &roots), Ok((i.clone(), true)), "the inner folder, by device and inode");
+            let by_text = open_by(&s(lower), &roots, &data, MAX_BYTES, STRICT, false).map(|c| c.folder);
+            assert_eq!(by_text, Ok(o.clone()), "by text alone it would be the outer one (the control)");
+        }
+        for d in [outer, data] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A saved folder set to ask, renamed, then a folder inside it added and turned on: the renamed
+    /// folder is found above the walk's root by device and inode, so Iron asks.
+    #[test]
+    fn a_renamed_folder_above_still_counts() {
+        let base = tmp("renamed");
+        let data = tmp("renamed-data");
+        std::fs::create_dir_all(base.join("Docs")).unwrap();
+        let docs = folder_id(&base.join("Docs")).unwrap();
+        std::fs::rename(base.join("Docs"), base.join("Work")).unwrap();
+        std::fs::create_dir_all(base.join("Work/Exports")).unwrap();
+        std::fs::write(base.join("Work/Exports/a.txt"), b"a").unwrap();
+        let exports = Saved { auto: true, ..folder_id(&base.join("Work/Exports")).unwrap() };
+        let roots = [docs.clone(), exports.clone()];
+        let got = open(&base.join("Work/Exports/a.txt").to_string_lossy(), &roots, &data, MAX_BYTES, STRICT).map(|c| (c.folder, c.outer_auto));
+        assert_eq!(got, Ok((exports.clone(), false)), "the old Ask row of the renamed folder above counts");
+        let on = [Saved { auto: true, ..docs }, exports.clone()];
+        let got = open(&base.join("Work/Exports/a.txt").to_string_lossy(), &on, &data, MAX_BYTES, STRICT).map(|c| (c.folder, c.outer_auto));
+        assert_eq!(got, Ok((exports, true)));
+        for d in [base, data] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A folder saved under two paths (renamed and added again) counts as on only if both rows are.
+    #[test]
+    fn every_row_of_a_folder_counts() {
+        let row = |dir: &str, auto| Saved { dir: PathBuf::from(dir), dev: 1, ino: 7, auto };
+        let other = Saved { dir: PathBuf::from("/o"), dev: 1, ino: 9, auto: true };
+        let roots = [row("/a-new", true), other.clone(), row("/z-old", false)];
+        let got = on_ids(&[(1, 9), (1, 7)], &roots);
+        assert_eq!(got.iter().map(|s| (s.ino, s.auto)).collect::<Vec<_>>(), [(9, true), (7, false)]);
+        assert!(!on_chain(&[(1, 9), (1, 7)], &roots, &other).0.auto);
+        let both = [row("/a-new", true), row("/z-old", true)];
+        assert!(on_ids(&[(1, 7)], &both)[0].auto);
+    }
+
+    /// `open_by` as upload_file calls it.
+    fn open(path: &str, roots: &[Saved], data: &Path, max: u64, strict: Strict) -> Result<Checked, &'static str> {
+        open_by(path, roots, data, max, strict, true)
     }
 
     /// A folder as `add` saves it.
@@ -547,7 +732,7 @@ mod tests {
         std::fs::rename(&dir, base.join("old")).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("clip.mp4"), b"swapped!").unwrap();
-        let (mut f, _) = walk(&root, Path::new("clip.mp4"), MAX_BYTES, STRICT).unwrap();
+        let (mut f, ..) = walk(&root, Path::new("clip.mp4"), MAX_BYTES, STRICT).unwrap();
         let mut got = String::new();
         f.read_to_string(&mut got).unwrap();
         assert_eq!(got, "approved");

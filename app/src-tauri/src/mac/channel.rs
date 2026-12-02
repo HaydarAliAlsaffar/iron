@@ -343,6 +343,14 @@ pub fn key(view: usize) {
     });
 }
 
+/// The full address this tab's view shows now (WKWebView URL: it follows pushState, which the
+/// committed address does not). Main thread (None elsewhere).
+pub fn view_url(label: &str) -> Option<String> {
+    let view = TABS.with(|m| m.borrow().get(label).and_then(|t| t.view.as_ref()?.load()))?;
+    // SAFETY: main thread; a plain property read on a live view.
+    Some((unsafe { view.URL() }).and_then(|u| u.absoluteString())?.to_string())
+}
+
 /// Is a Claude script's document the current one in this tab? Main thread (false elsewhere).
 pub fn is_scripted(label: &str) -> bool {
     TABS.with(|m| m.borrow().get(label).is_some_and(|t| t.scripted))

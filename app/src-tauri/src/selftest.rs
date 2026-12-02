@@ -434,6 +434,8 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         ("GET", "/midload") => (200, "<!doctype html><title>midload</title><p>MIDLOAD</p><img src=\"/stuck.mp4\">".into()),
         ("GET", "/agentkeys") => (200, AGENT_KEYS.into()),
         ("GET", "/agentupload") => (200, AGENT_UPLOAD.into()),
+        // The same page at a checkout address (agent_tools `upload_asks`: Iron always asks there).
+        ("GET", "/checkout/agentupload") => (200, AGENT_UPLOAD.into()),
         ("GET", "/agentside") => (200, AGENT_SIDE.into()),
         ("GET", "/agentcard") => (200, AGENT_CARD.into()),
         ("GET", "/agentact2") => (200, AGENT_ACT2.into()),
@@ -4872,7 +4874,7 @@ fn test_bind(url: &Url) -> confirm::Binding {
 }
 
 fn test_req(url: &Url, kind: confirm::Kind, risky: bool) -> confirm::Request {
-    confirm::Request { bind: test_bind(url), kind, url: url.clone(), reason: "Selftest question.".into(), label: "Buy\u{202E} <b>now</b>".into(), risky }
+    confirm::Request { bind: test_bind(url), kind, url: url.clone(), reason: "Selftest question.".into(), label: "Buy\u{202E} <b>now</b>".into(), risky, folder: String::new() }
 }
 
 /// A press and release at one point, as the monitor records them. On an allow button, this answers.
@@ -6878,7 +6880,7 @@ impl Run {
         self.report("cic dev: the recorder goes with the view: a closed tab leaves no store or scripts; a slept tab comes back with none and starts fresh", r);
         self.dev_close(&mut made);
         let r = self.dev_typed(&mut made);
-        self.report("cic dev: Ali typing in a secret field of a page a script ran in stops every page read there and blanks its title and address in list_tabs; the page's own navigation carrying the value keeps that, Ali's address bar ends it; a password in a page with no script and a plain field in a scripted page change nothing (notyped or anycommit fails it)", r);
+        self.report("cic dev: Ali typing in a secret field of a page a script ran in stops every page read there (and upload_file, even from a folder set to upload without asking) and blanks its title and address in list_tabs; the page's own navigation carrying the value keeps that, Ali's address bar ends it; a password in a page with no script and a plain field in a scripted page change nothing (notyped or anycommit fails it)", r);
         self.dev_close(&mut made);
         let r = self.dev_fill(&mut made);
         self.report("cic dev: a password fill into a page a script ran in is refused (no seal) and the page loads again; the fresh page fills (fillscripted fails it)", r);
@@ -6959,6 +6961,18 @@ impl Run {
         let (_, list) = self.dev_call("list_tabs", serde_json::json!({}), seen, false)?;
         if ep || !ra.error || ra.text != crate::agent_tools::TYPED_PW || rb.error || rc.error || list.text.contains("Typed-Secret-77") {
             return Err(format!("a: {:.120} / no script: {:.80} / plain field: {:.80}; title shown {}", ra.text, rb.text, rc.text, list.text.contains("Typed-Secret-77")));
+        }
+        // upload_file there, from a folder set to upload without asking: refused the same way, no bar.
+        let (udir, _) = self.upload_dir("typed")?;
+        let up = self.upload_auto_on(&udir).and_then(|()| {
+            let nav = tabs::group(&self.app).iter().find(|g| g.id == a).map_or(1, |g| u64::from(g.nav));
+            let id = crate::agent_tools::ref_of(a, nav, 1);
+            self.dev_call("upload_file", serde_json::json!({"tab": a, "id": id, "path": udir.join("clip.mp4").to_string_lossy()}), seen, false)
+        });
+        self.upload_undo(&udir);
+        let (asked_up, ru) = up?;
+        if asked_up || !ru.error || ru.text != crate::agent_tools::TYPED_PW {
+            return Err(format!("upload_file on the typed page: asked {asked_up}: {:.120}", ru.text));
         }
         // Another page in the tab: readable again, and the old title is gone.
         let l = format!("tab-{a}");
@@ -9413,6 +9427,593 @@ impl Run {
         res
     }
 
+    /// The saved row of an approved folder.
+    fn upload_saved(&self, dir: &std::path::Path) -> Option<crate::upload::Saved> {
+        crate::upload::saved(&self.app).into_iter().find(|s| s.dir == dir)
+    }
+
+    /// Turn Upload Without Asking on for a folder, as Ali's menu click does.
+    fn upload_auto_on(&self, dir: &std::path::Path) -> Result<(), String> {
+        let s = self.upload_saved(dir).ok_or("the folder was not added")?;
+        crate::upload::set_auto(&self.app, &s, true).then_some(()).ok_or_else(|| "could not turn the folder on".into())
+    }
+
+    /// Agent > Upload Folders > Upload Without Asking: the folder's check item, checked or not (None: no item).
+    fn upload_auto_item(&self, dir: &std::path::Path) -> Option<bool> {
+        use crate::menu::{UPLOAD_AUTO, UPLOAD_MENU};
+        let id = format!("{UPLOAD_AUTO}{}", dir.to_string_lossy());
+        let sub = self.app.menu()?.items().ok()?.iter().find_map(|k| k.as_submenu()?.get(UPLOAD_MENU)?.as_submenu().cloned())?;
+        let items: Vec<_> = sub.items().ok()?.iter().filter_map(|k| k.as_submenu().cloned()).flat_map(|s| s.items().unwrap_or_default()).collect();
+        items.iter().find(|k| k.id().as_ref() == id)?.as_check_menuitem()?.is_checked().ok()
+    }
+
+    /// upload_file where no bar is expected: (error, text, a bar came). A bar that comes times out
+    /// in 1.5 s (a no), so a control that brings one back fails the line without sending.
+    fn upload_unasked(&self, tab: u32, id: &str, path: &std::path::Path) -> Result<(bool, String, bool), String> {
+        let seq = confirm::emitted().0;
+        confirm::ASK_MS.store(1500, Ordering::SeqCst);
+        let r = self.agent_json("upload_file", serde_json::json!({"tab": tab, "id": id, "path": path.to_string_lossy()}), 30);
+        confirm::ASK_MS.store(0, Ordering::SeqCst);
+        let (e, t, _) = r?;
+        Ok((e, t, confirm::emitted().0 != seq))
+    }
+
+    /// The window's note lines (App.svelte `note` and the other status bars), joined by " | ".
+    fn window_notes(&self) -> String {
+        self.chrome_read("[...document.querySelectorAll('.slim .bar[role=status]')].map(e => e.textContent).join(' | ')").unwrap_or_else(|e| e)
+    }
+
+    /// Upload Without Asking off (a new folder) asks, also while another folder is on: the upload
+    /// bar has Allow, Always allow from this folder and Deny. That button uploads the file and turns
+    /// on exactly that folder (the menu item too), not the other one.
+    fn act_upload_folder(&self) -> Result<String, String> {
+        let (a_dir, _) = self.upload_dir("fona")?;
+        let (b_dir, sha) = self.upload_dir("fonb")?;
+        let tab = self.agent_page("localhost", "/agentupload");
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            self.upload_auto_on(&a_dir)?;
+            if self.upload_saved(&b_dir).map(|s| s.auto) != Some(false) {
+                return Err("a new folder does not start off".into());
+            }
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let got0 = self.fx.count("agup-fb");
+            let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": b_dir.join("clip.mp4").to_string_lossy()}), 60);
+            let (bid, b, _, t0) = self.shown().map_err(|e| format!("a folder that is off did not ask ({e}): {:?}", self.agent_result(&rx, 15)))?;
+            let (kind, folder) = confirm::head().map(|v| (v.kind, v.folder)).unzip();
+            let mut choices: Vec<&str> = b.iter().map(|x| x.0).collect();
+            choices.sort_unstable();
+            let b_name = b_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if kind != Some(confirm::Kind::Upload) || choices != ["allow", "deny", "folder"] || !folder.as_ref().is_some_and(|f| f.ends_with(&b_name)) {
+                self.press_deny(bid)?;
+                return Err(format!("the bar: {kind:?} with {choices:?}, its folder {folder:?}"));
+            }
+            self.armed(t0);
+            let (x, y) = mid(&b, "folder");
+            click_at(x, y);
+            let (e, t) = self.agent_result(&rx, 30)?;
+            if e {
+                return Err(format!("Always allow from this folder: {t:.200}"));
+            }
+            wait_for(Duration::from_secs(10), || self.fx.count("agup-fb") == got0 + 1);
+            let r = self.fx.latest("agup-fb").unwrap_or_default();
+            if self.fx.count("agup-fb") != got0 + 1 || r["name"] != "clip.mp4" || r["sha"] != sha.as_str() {
+                return Err(format!("the page got {r}"));
+            }
+            let on = wait_for(Duration::from_secs(5), || self.upload_saved(&b_dir).is_some_and(|s| s.auto) && self.upload_auto_item(&b_dir) == Some(true)).is_some();
+            let a_on = self.upload_saved(&a_dir).map(|s| s.auto);
+            if !on || a_on != Some(true) {
+                return Err(format!("after the button: this folder on {:?} (menu {:?}), the other {a_on:?}", self.upload_saved(&b_dir).map(|s| s.auto), self.upload_auto_item(&b_dir)));
+            }
+            Ok("a folder that is off asked with Allow, Always allow from <that folder> and Deny while another folder was on; that button named that folder, uploaded the exact file and turned on that folder and its menu item".into())
+        })();
+        confirm::deny_all();
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        self.upload_undo(&a_dir);
+        self.upload_undo(&b_dir);
+        crate::menu::sync_uploads(&self.app);
+        res
+    }
+
+    /// Upload Without Asking on: upload_file puts the exact file in the field with no bar, the window
+    /// shows a note with the file, the field and the site (never the folder), the log has name and size.
+    fn act_upload_auto(&self) -> Result<String, String> {
+        let (dir, sha) = self.upload_dir("auto")?;
+        let tab = self.agent_page("localhost", "/agentupload");
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            self.upload_auto_on(&dir)?;
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let got0 = self.fx.count("agup-fb");
+            let log0 = crate::agent_tools::entries().len();
+            let (e, t, asked) = self.upload_unasked(tab, fb, &dir.join("clip.mp4"))?;
+            if e || asked {
+                return Err(format!("a folder that is on: error {e}, asked {asked}: {t:.200}"));
+            }
+            let want = "Claude uploaded clip.mp4 to File box on localhost";
+            // The note stays 5 s; a few reads while it shows.
+            let shown = (0..8).find_map(|_| Some(self.window_notes()).filter(|n| n.contains(want)).or_else(|| {
+                sleep(Duration::from_millis(250));
+                None
+            }));
+            wait_for(Duration::from_secs(10), || self.fx.count("agup-fb") == got0 + 1);
+            let r = self.fx.latest("agup-fb").unwrap_or_default();
+            if self.fx.count("agup-fb") != got0 + 1 || r["name"] != "clip.mp4" || r["size"] != 2_621_440 || r["sha"] != sha.as_str() || r["count"] != 1 {
+                return Err(format!("the page got {r}"));
+            }
+            let folder = dir.to_string_lossy().into_owned();
+            match &shown {
+                Some(n) if !n.contains(&folder) && !n.contains("iron-upload-") => {}
+                _ => return Err(format!("the window's note: {shown:?} (now {:?})", self.window_notes())),
+            }
+            let log: Vec<_> = crate::agent_tools::entries().into_iter().skip(log0).collect();
+            let named = log.iter().filter(|e| e.what == "upload_file" && e.detail.contains("clip.mp4 (2621440 bytes), no question asked")).count();
+            if named != 1 || log.iter().any(|e| e.detail.contains(&folder) || e.url.contains(&folder) || e.detail.contains("iron-upload-")) {
+                return Err(format!("the log: {:?}", log.iter().map(|e| format!("{} | {}", e.what, e.detail)).collect::<Vec<_>>()));
+            }
+            if self.upload_left(&format!("tab-{tab}")) != "0" {
+                return Err("pieces left".into());
+            }
+            Ok(format!("a folder that is on uploaded the exact file with no bar; the window said {want:?}; the log has name and size only"))
+        })();
+        confirm::ASK_MS.store(0, Ordering::SeqCst);
+        confirm::deny_all();
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        self.upload_undo(&dir);
+        res
+    }
+
+    /// Upload Without Asking on, and Iron still asks with Allow and Deny only (no folder button): on an
+    /// `ask` site (127.0.0.1, plain http), at a checkout address, and in a tab Iron filled a password
+    /// in. Denied, the page gets nothing.
+    fn act_upload_auto_ask(&self) -> Result<String, String> {
+        let (dir, _) = self.upload_dir("autoask")?;
+        let mut made = vec![];
+        let res = (|| -> Result<String, String> {
+            self.upload_auto_on(&dir)?;
+            let ask = self.agent_page("127.0.0.1", "/agentupload")?;
+            made.push(ask);
+            let pay = self.agent_page("localhost", "/checkout/agentupload")?;
+            made.push(pay);
+            let sealed = self.agent_page("localhost", "/agentupload")?;
+            made.push(sealed);
+            let app = self.app.clone();
+            self.on_main(move || tabs::seal_for_test(&app, sealed))?;
+            if !tabs::is_sealed(&self.app, sealed) {
+                return Err("the tab did not seal".into());
+            }
+            for (what, tab) in [("an ask site", ask), ("a checkout address", pay), ("a sealed tab", sealed)] {
+                let (ids, _) = self.upload_ids(tab)?;
+                let fb = ids.get("File box").ok_or(format!("{what}: no File box"))?;
+                let got0 = self.fx.count("agup-fb");
+                let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": dir.join("clip.mp4").to_string_lossy()}), 60);
+                let (bid, b, ..) = self.shown().map_err(|e| format!("{what}: did not ask ({e}): {:?}", self.agent_result(&rx, 15)))?;
+                let kind = confirm::head().map(|v| v.kind);
+                let folder_button = b.iter().any(|x| x.0 == "folder");
+                self.press_deny(bid)?;
+                let (e, t) = self.agent_result(&rx, 15)?;
+                sleep(Duration::from_millis(300));
+                if kind != Some(confirm::Kind::Once) || folder_button || !e || t != confirm::DENIED || self.fx.count("agup-fb") != got0 {
+                    return Err(format!("{what}: the bar {kind:?} (folder button {folder_button}), reply {e} {t:.120}, page got {}", self.fx.count("agup-fb") - got0));
+                }
+            }
+            Ok("with the folder on, an ask site, a checkout address and a sealed tab each asked with Allow and Deny only; Deny sent nothing".into())
+        })();
+        confirm::deny_all();
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+        self.upload_undo(&dir);
+        res
+    }
+
+    /// Upload Without Asking on, on a site Claude may act on only through Let Claude Visit Any Site
+    /// (no saved Always): Iron asks, with no folder button. Denied, the page gets nothing.
+    fn act_upload_auto_anysite(&self) -> Result<String, String> {
+        let (dir, _) = self.upload_dir("autoany")?;
+        let url = self.fx.url("127.0.0.1", "/agentupload");
+        let origin = grants::origin_key(&Url::parse(&url).map_err(|e| e.to_string())?).unwrap_or_default();
+        let tab = self.agent_page("127.0.0.1", "/agentupload");
+        // The fixture is http: these lists let the switch grant it, as if it were a new https site
+        // (after the page loaded as an ask site).
+        grants::TEST_HTTPS.lock().unwrap().push(origin.clone());
+        grants::TEST_PUBLIC.lock().unwrap().push(origin.clone());
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            self.upload_auto_on(&dir)?;
+            grants::set_anysite(&self.app, true)?;
+            if !confirm::switch_grant(&origin, agent::stops(), 0) || self.verdict(&url, false) != grants::Verdict::Act {
+                return Err(format!("no Any Site grant: verdict {:?}", self.verdict(&url, false)));
+            }
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let got0 = self.fx.count("agup-fb");
+            let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": dir.join("clip.mp4").to_string_lossy()}), 60);
+            let (bid, b, ..) = self.shown().map_err(|e| format!("an Any Site grant did not ask ({e}): {:?}", self.agent_result(&rx, 15)))?;
+            let kind = confirm::head().map(|v| v.kind);
+            let folder_button = b.iter().any(|x| x.0 == "folder");
+            self.press_deny(bid)?;
+            let (e, t) = self.agent_result(&rx, 15)?;
+            sleep(Duration::from_millis(300));
+            if kind != Some(confirm::Kind::Once) || folder_button || !e || t != confirm::DENIED || self.fx.count("agup-fb") != got0 {
+                return Err(format!("the bar {kind:?} (folder button {folder_button}), reply {e} {t:.120}, page got {}", self.fx.count("agup-fb") - got0));
+            }
+            Ok("with the folder on, a site allowed only by Let Claude Visit Any Site asked with Allow and Deny only; Deny sent nothing".into())
+        })();
+        confirm::deny_all();
+        let _ = grants::set_anysite(&self.app, false);
+        grants::clear_session();
+        grants::TEST_HTTPS.lock().unwrap().retain(|o| *o != origin);
+        grants::TEST_PUBLIC.lock().unwrap().retain(|o| *o != origin);
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        self.upload_undo(&dir);
+        res
+    }
+
+    /// An outer folder on, a folder in it saved as "Private" and set to ask, and a path that spells it
+    /// "private": APFS opens the inner folder, so Iron asks, and the button names the inner folder.
+    /// Skipped on a case-sensitive volume.
+    fn act_upload_auto_case(&self) -> Result<String, String> {
+        let (dir, _) = self.upload_dir("autocase")?;
+        let inner = dir.join("Private");
+        let tab = self.agent_page("localhost", "/agentupload");
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            self.upload_auto_on(&dir)?;
+            std::fs::create_dir_all(&inner).map_err(|e| e.to_string())?;
+            std::fs::copy(dir.join("clip.mp4"), inner.join("clip.mp4")).map_err(|e| e.to_string())?;
+            crate::upload::add(&self.app, &inner).map_err(|e| format!("add the inner folder: {e}"))?;
+            let lower = dir.join("private/clip.mp4");
+            if !lower.exists() {
+                return Ok("skipped: this volume is case-sensitive".into());
+            }
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let got0 = self.fx.count("agup-fb");
+            let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": lower.to_string_lossy()}), 60);
+            let (bid, ..) = self.shown().map_err(|e| format!("a case variant of a folder set to ask did not ask ({e}): {:?}", self.agent_result(&rx, 15)))?;
+            let folder = confirm::head().map(|v| v.folder);
+            self.press_deny(bid)?;
+            let (e, t) = self.agent_result(&rx, 15)?;
+            sleep(Duration::from_millis(300));
+            if !folder.as_ref().is_some_and(|f| f.ends_with("/Private")) || !e || t != confirm::DENIED || self.fx.count("agup-fb") != got0 {
+                return Err(format!("the button's folder {folder:?}, reply {e} {t:.120}, page got {}", self.fx.count("agup-fb") - got0));
+            }
+            Ok("with ~/x on and ~/x/Private set to ask, ~/x/private/clip.mp4 asked, and the button named the Private folder; Deny sent nothing".into())
+        })();
+        confirm::deny_all();
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        self.upload_undo(&inner);
+        self.upload_undo(&dir);
+        res
+    }
+
+    /// A folder saved under two paths (renamed, then added again): its new row on, the old row set to
+    /// ask. Iron asks, and Always allow from <folder> turns on every row, so the next upload goes
+    /// with no bar.
+    fn act_upload_auto_rows(&self) -> Result<String, String> {
+        let (dir, sha) = self.upload_dir("autorows")?;
+        let s = self.upload_saved(&dir).ok_or("the folder was not added")?;
+        // Sorts after the real row, so the first row found is the one that is on.
+        let old = format!("iron:upload:{}:{}:{}-old", s.dev, s.ino, dir.to_string_lossy());
+        let db = self.app.state::<crate::db::Db>();
+        let tab = self.agent_page("localhost", "/agentupload");
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            self.upload_auto_on(&dir)?;
+            db.run(|c| c.execute("INSERT INTO permissions (origin, kind, decision, updated_ms) VALUES (?1, 'agent_upload', 'on', 1)", [&old]))?;
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let got0 = self.fx.count("agup-fb");
+            let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": dir.join("clip.mp4").to_string_lossy()}), 60);
+            let (bid, b, _, t0) = self.shown().map_err(|e| format!("an old row set to ask did not ask ({e}): {:?}", self.agent_result(&rx, 15)))?;
+            if !b.iter().any(|x| x.0 == "folder") {
+                self.press_deny(bid)?;
+                return Err("no folder button".into());
+            }
+            self.armed(t0);
+            let (x, y) = mid(&b, "folder");
+            click_at(x, y);
+            let (e, t) = self.agent_result(&rx, 30)?;
+            wait_for(Duration::from_secs(10), || self.fx.count("agup-fb") == got0 + 1);
+            let r = self.fx.latest("agup-fb").unwrap_or_default();
+            if e || self.fx.count("agup-fb") != got0 + 1 || r["sha"] != sha.as_str() {
+                return Err(format!("the folder button: {e} {t:.120}, the page got {r}"));
+            }
+            let (e, t, asked) = self.upload_unasked(tab, fb, &dir.join("clip.mp4"))?;
+            if e || asked {
+                return Err(format!("after the button, both rows on: error {e}, asked {asked}: {t:.120}"));
+            }
+            Ok("a folder with an old row set to ask asked; its folder button turned on both rows; the next upload went with no bar".into())
+        })();
+        confirm::ASK_MS.store(0, Ordering::SeqCst);
+        confirm::deny_all();
+        let _ = db.run(|c| c.execute("DELETE FROM permissions WHERE origin = ?1", [&old]));
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        self.upload_undo(&dir);
+        res
+    }
+
+    /// A saved folder set to ask (Docs), renamed (Work), then Work/Exports added and turned on: the
+    /// renamed folder above is found by device and inode, so Iron asks with Allow and Deny only.
+    fn act_upload_auto_renamed(&self) -> Result<String, String> {
+        let base = std::env::temp_dir().join(format!("iron-upload-autoren-{}", std::process::id()));
+        let tab = self.agent_page("localhost", "/agentupload");
+        let mut added = vec![];
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            std::fs::create_dir_all(base.join("Docs")).map_err(|e| e.to_string())?;
+            added.push(crate::upload::add(&self.app, &base.join("Docs")).map_err(|e| format!("add Docs: {e}"))?);
+            let work = added[0].with_file_name("Work");
+            std::fs::rename(&added[0], &work).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(work.join("Exports")).map_err(|e| e.to_string())?;
+            std::fs::write(work.join("Exports/clip.mp4"), b"renamed").map_err(|e| e.to_string())?;
+            added.push(crate::upload::add(&self.app, &work.join("Exports")).map_err(|e| format!("add Exports: {e}"))?);
+            self.upload_auto_on(&added[1])?;
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let got0 = self.fx.count("agup-fb");
+            let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": added[1].join("clip.mp4").to_string_lossy()}), 60);
+            let (bid, b, ..) = self.shown().map_err(|e| format!("a renamed folder set to ask above did not ask ({e}): {:?}", self.agent_result(&rx, 15)))?;
+            let kind = confirm::head().map(|v| v.kind);
+            let folder_button = b.iter().any(|x| x.0 == "folder");
+            self.press_deny(bid)?;
+            let (e, t) = self.agent_result(&rx, 15)?;
+            sleep(Duration::from_millis(300));
+            if kind != Some(confirm::Kind::Once) || folder_button || !e || t != confirm::DENIED || self.fx.count("agup-fb") != got0 {
+                return Err(format!("the bar {kind:?} (folder button {folder_button}), reply {e} {t:.120}, page got {}", self.fx.count("agup-fb") - got0));
+            }
+            Ok("Docs set to ask, renamed Work, Work/Exports on: Iron asked with Allow and Deny only; Deny sent nothing".into())
+        })();
+        confirm::deny_all();
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        for d in &added {
+            crate::upload::remove(&self.app, d);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    /// Upload Without Asking on: the page moves itself to /checkout/pay with pushState (no new page),
+    /// once before the call (Iron asks, Allow and Deny only) and once during a 6 MB transfer (the
+    /// last check reads the view's address and refuses; the page gets nothing).
+    fn act_upload_auto_push(&self) -> Result<String, String> {
+        use crate::agent_tools::{HELD, HOLD_BEFORE_MS};
+        let (dir, _) = self.upload_dir("autopush")?;
+        let mut made = vec![];
+        let res = (|| -> Result<String, String> {
+            self.upload_auto_on(&dir)?;
+            std::fs::write(dir.join("big.mp4"), vec![7u8; 6 << 20]).map_err(|e| e.to_string())?;
+            let push = |tab: u32| self.private_eval(&format!("tab-{tab}"), "history.pushState(null, '', '/checkout/pay'); location.pathname");
+            let mut bad = vec![];
+            // Before the call.
+            let tab = self.agent_page("localhost", "/agentupload")?;
+            made.push(tab);
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?.clone();
+            let got0 = self.fx.count("agup-fb");
+            let moved = push(tab);
+            let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": dir.join("clip.mp4").to_string_lossy()}), 60);
+            match self.shown() {
+                Ok((bid, b, ..)) => {
+                    let kind = confirm::head().map(|v| v.kind);
+                    let folder_button = b.iter().any(|x| x.0 == "folder");
+                    self.press_deny(bid)?;
+                    let (e, t) = self.agent_result(&rx, 15)?;
+                    if kind != Some(confirm::Kind::Once) || folder_button || !e || t != confirm::DENIED {
+                        bad.push(format!("before: the bar {kind:?} (folder button {folder_button}), reply {e} {t:.120}"));
+                    }
+                }
+                Err(e) => bad.push(format!("before (moved {moved:?}): did not ask ({e}): {:?}", self.agent_result(&rx, 15))),
+            }
+            // During the transfer, in a fresh tab.
+            let tab = self.agent_page("localhost", "/agentupload")?;
+            made.push(tab);
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?.clone();
+            let held = HELD.load(Ordering::SeqCst);
+            confirm::ASK_MS.store(1500, Ordering::SeqCst);
+            HOLD_BEFORE_MS.store(300, Ordering::SeqCst);
+            let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": dir.join("big.mp4").to_string_lossy()}), 60);
+            let mid_way = wait_for(Duration::from_secs(10), || HELD.load(Ordering::SeqCst) >= held + 3).is_some();
+            let moved = push(tab);
+            HOLD_BEFORE_MS.store(0, Ordering::SeqCst);
+            let (e, t) = self.agent_result(&rx, 30)?;
+            confirm::ASK_MS.store(0, Ordering::SeqCst);
+            sleep(Duration::from_millis(500));
+            if !mid_way || !e || t != crate::agent_tools::UP_RECHECK {
+                bad.push(format!("during: mid-way {mid_way}, moved {moved:?}, reply {e} {t:.120}"));
+            }
+            if self.fx.count("agup-fb") != got0 {
+                bad.push(format!("the page got {} files", self.fx.count("agup-fb") - got0));
+            }
+            if bad.is_empty() {
+                Ok("a pushState to /checkout/pay before the call asked with Allow and Deny only; one during the transfer stopped it at the last check; the page got nothing".into())
+            } else {
+                Err(bad.join("; "))
+            }
+        })();
+        HOLD_BEFORE_MS.store(0, Ordering::SeqCst);
+        confirm::ASK_MS.store(0, Ordering::SeqCst);
+        confirm::deny_all();
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+        self.upload_undo(&dir);
+        res
+    }
+
+    /// Upload Without Asking on, a 6 MB file with a pause before each piece: the folder turned off
+    /// during the transfer, then (on again) Iron filling a password in the tab during it. Each time
+    /// the last check refuses the hand-off, the page gets nothing and no note is shown.
+    fn act_upload_auto_recheck(&self) -> Result<String, String> {
+        use crate::agent_tools::{HELD, HOLD_BEFORE_MS};
+        let (dir, _) = self.upload_dir("autore")?;
+        let tab = self.agent_page("localhost", "/agentupload");
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            self.upload_auto_on(&dir)?;
+            std::fs::write(dir.join("big.mp4"), vec![7u8; 6 << 20]).map_err(|e| e.to_string())?;
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let mut bad = vec![];
+            for what in ["the folder turned off", "a password filled"] {
+                self.upload_auto_on(&dir)?;
+                let got0 = self.fx.count("agup-fb");
+                let held = HELD.load(Ordering::SeqCst);
+                confirm::ASK_MS.store(1500, Ordering::SeqCst);
+                HOLD_BEFORE_MS.store(300, Ordering::SeqCst);
+                let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": dir.join("big.mp4").to_string_lossy()}), 60);
+                // The look, then the first two pieces.
+                let mid_way = wait_for(Duration::from_secs(10), || HELD.load(Ordering::SeqCst) >= held + 3).is_some();
+                if what == "a password filled" {
+                    let app = self.app.clone();
+                    self.on_main(move || tabs::seal_for_test(&app, tab))?;
+                } else {
+                    let s = self.upload_saved(&dir).ok_or("the folder is gone")?;
+                    crate::upload::set_auto(&self.app, &s, false);
+                }
+                HOLD_BEFORE_MS.store(0, Ordering::SeqCst);
+                let (e, t) = self.agent_result(&rx, 30)?;
+                confirm::ASK_MS.store(0, Ordering::SeqCst);
+                sleep(Duration::from_millis(500));
+                let noted = self.window_notes().contains("Claude uploaded big.mp4");
+                if !mid_way || !e || t != crate::agent_tools::UP_RECHECK || self.fx.count("agup-fb") != got0 || noted {
+                    bad.push(format!("{what}: mid-way {mid_way}, reply {e} {t:.120}, page got {}, note {noted}", self.fx.count("agup-fb") - got0));
+                }
+            }
+            if bad.is_empty() {
+                Ok("a folder turned off and a password filled during the transfer each stopped the upload at the last check; the page got nothing and no note showed".into())
+            } else {
+                Err(bad.join("; "))
+            }
+        })();
+        HOLD_BEFORE_MS.store(0, Ordering::SeqCst);
+        confirm::ASK_MS.store(0, Ordering::SeqCst);
+        confirm::deny_all();
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        self.upload_undo(&dir);
+        res
+    }
+
+    /// Upload Without Asking on: a file outside the folder, a symlink out of it, and a file over
+    /// 200 MB are still refused with the same answers, with no bar, and the page gets nothing.
+    fn act_upload_auto_paths(&self) -> Result<String, String> {
+        let (dir, _) = self.upload_dir("autopaths")?;
+        let out = std::env::temp_dir().join(format!("iron-upload-aout-{}", std::process::id()));
+        let tab = self.agent_page("localhost", "/agentupload");
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            self.upload_auto_on(&dir)?;
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let out = std::fs::canonicalize(&out).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("secret.mp4"), b"secret").map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(dir.join("link.mp4"));
+            std::os::unix::fs::symlink(out.join("secret.mp4"), dir.join("link.mp4")).map_err(|e| e.to_string())?;
+            std::fs::File::create(dir.join("huge.mp4")).and_then(|f| f.set_len(crate::upload::MAX_BYTES + 1)).map_err(|e| e.to_string())?;
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let got0 = self.fx.count("agup-fb");
+            let mut bad = vec![];
+            for (what, p, want) in [
+                ("outside the folder", out.join("secret.mp4"), crate::upload::OUTSIDE),
+                ("a symlink out", dir.join("link.mp4"), crate::upload::OUTSIDE),
+                ("over 200 MB", dir.join("huge.mp4"), crate::upload::TOO_BIG),
+            ] {
+                let (e, t, asked) = self.upload_unasked(tab, fb, &p)?;
+                if !e || t != want || asked {
+                    bad.push(format!("{what}: error {e}, asked {asked}: {t:.120}"));
+                }
+            }
+            sleep(Duration::from_millis(300));
+            if self.fx.count("agup-fb") != got0 {
+                bad.push(format!("the page got {} files", self.fx.count("agup-fb") - got0));
+            }
+            if bad.is_empty() {
+                Ok("with the folder on, outside, a symlink out and over 200 MB were refused with no bar".into())
+            } else {
+                Err(bad.join("; "))
+            }
+        })();
+        confirm::ASK_MS.store(0, Ordering::SeqCst);
+        confirm::deny_all();
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        self.upload_undo(&dir);
+        let _ = std::fs::remove_dir_all(&out);
+        res
+    }
+
+    /// Agent > Upload Folders > Upload Without Asking through the real menu ids: on, the next upload
+    /// goes with no bar; off, the next one asks again; removed, the next one is refused.
+    fn act_upload_auto_off(&self) -> Result<String, String> {
+        use crate::menu::{UPLOAD_AUTO, UPLOAD_REMOVE};
+        let (dir, _) = self.upload_dir("autooff")?;
+        let tab = self.agent_page("localhost", "/agentupload");
+        let res = (|| -> Result<String, String> {
+            let tab = tab.clone()?;
+            let flip = format!("{UPLOAD_AUTO}{}", dir.to_string_lossy());
+            // This folder was added without the menu: fill the menu as Add does.
+            crate::menu::sync_uploads(&self.app);
+            if self.upload_auto_item(&dir) != Some(false) {
+                return Err(format!("no unchecked Upload Without Asking item: {:?}", self.upload_auto_item(&dir)));
+            }
+            let (ids, _) = self.upload_ids(tab)?;
+            let fb = ids.get("File box").ok_or("no File box")?;
+            let clip = dir.join("clip.mp4");
+            let state = || (self.upload_saved(&dir).map(|s| s.auto), self.upload_auto_item(&dir));
+            if !crate::menu::direct(&self.app, &flip) {
+                return Err("Upload Without Asking is not routed".into());
+            }
+            wait_for(Duration::from_secs(5), || state() == (Some(true), Some(true))).ok_or_else(|| format!("on: {:?}", state()))?;
+            let (e, t, asked) = self.upload_unasked(tab, fb, &clip)?;
+            if e || asked {
+                return Err(format!("on: error {e}, asked {asked}: {t:.200}"));
+            }
+            crate::menu::direct(&self.app, &flip);
+            wait_for(Duration::from_secs(5), || state() == (Some(false), Some(false))).ok_or_else(|| format!("off: {:?}", state()))?;
+            let rx = self.agent_tool("upload_file", serde_json::json!({"tab": tab, "id": fb, "path": clip.to_string_lossy()}), 60);
+            let (bid, ..) = self.shown().map_err(|e| format!("off: did not ask again ({e}): {:?}", self.agent_result(&rx, 15)))?;
+            self.press_deny(bid)?;
+            let (e, t) = self.agent_result(&rx, 15)?;
+            if !e || t != confirm::DENIED {
+                return Err(format!("off, denied: {e} {t:.120}"));
+            }
+            crate::menu::direct(&self.app, &format!("{UPLOAD_REMOVE}{}", dir.to_string_lossy()));
+            wait_for(Duration::from_secs(5), || self.upload_saved(&dir).is_none()).ok_or("Remove left the folder")?;
+            let (e, t, asked) = self.upload_unasked(tab, fb, &clip)?;
+            if !e || asked || (t != crate::upload::NO_FOLDERS && t != crate::upload::OUTSIDE) {
+                return Err(format!("removed: error {e}, asked {asked}: {t:.120}"));
+            }
+            Ok("the menu item on: no bar on the next call; off: the next call asked; removed: the next call was refused".into())
+        })();
+        confirm::ASK_MS.store(0, Ordering::SeqCst);
+        confirm::deny_all();
+        if let Ok(tab) = tab {
+            let _ = tabs::close(&self.app, tab);
+        }
+        self.upload_undo(&dir);
+        crate::menu::sync_uploads(&self.app);
+        res
+    }
+
     /// upload_file refuses `.` and `..` parts as text, without asking, even when they lead back inside.
     fn act_upload_dots(&self) -> Result<String, String> {
         let (dir, _) = self.upload_dir("dots")?;
@@ -10554,6 +11155,28 @@ impl Run {
         self.report("agent act: a file field whose accept list changes during the question is refused after Allow (IRON_ACT_CONTROL=noaccept fails it)", r);
         let r = self.act_upload_menu();
         self.report("agent act: Agent > Upload Folders adds a picked folder, refuses the home folder with an alert, and removes it", r);
+        let r = self.act_upload_folder();
+        self.report("agent act: a folder that is off asks, also while another is on, with Always allow from this folder, which uploads and turns on that folder only (IRON_ACT_CONTROL=anyon or nofolderset fails it)", r);
+        let r = self.act_upload_auto();
+        self.report("agent act: a folder that is on uploads the exact file with no bar, the window notes the file, field and site, the log has name and size (IRON_ACT_CONTROL=nonotice fails it)", r);
+        let r = self.act_upload_auto_ask();
+        self.report("agent act: a folder that is on still asks (no folder button) on an ask site, a checkout address and a sealed tab (IRON_ACT_CONTROL=autoevery fails it)", r);
+        let r = self.act_upload_auto_anysite();
+        self.report("agent act: a folder that is on still asks (no folder button) on a site allowed only by Let Claude Visit Any Site (IRON_ACT_CONTROL=anygrant fails it)", r);
+        let r = self.act_upload_auto_case();
+        self.report("agent act: a folder that is on, with a folder in it set to ask spelled in another case, asks and names the inner folder (IRON_ACT_CONTROL=textfolder fails it)", r);
+        let r = self.act_upload_auto_recheck();
+        self.report("agent act: an upload with no question stops at the last check if the folder turns off or a password is filled during it (IRON_ACT_CONTROL=nosendcheck fails it)", r);
+        let r = self.act_upload_auto_rows();
+        self.report("agent act: a folder saved under two paths with one row set to ask asks; its folder button turns on every row (IRON_ACT_CONTROL=firstrow fails it)", r);
+        let r = self.act_upload_auto_renamed();
+        self.report("agent act: a saved folder set to ask, renamed, with a folder in it added and on: Iron asks (IRON_ACT_CONTROL=noancestors fails it)", r);
+        let r = self.act_upload_auto_push();
+        self.report("agent act: a pushState to /checkout/pay before the call asks, and during a transfer stops it at the last check (IRON_ACT_CONTROL=oldurl fails it)", r);
+        let r = self.act_upload_auto_paths();
+        self.report("agent act: a folder that is on still refuses outside, a symlink out and over 200 MB with no bar (IRON_ACT_CONTROL=autoloose fails it)", r);
+        let r = self.act_upload_auto_off();
+        self.report("agent act: Upload Without Asking in the menu: on skips the bar, off asks again, a removed folder is refused, each on the next call (IRON_ACT_CONTROL=menunoop fails it)", r);
         let r = self.act_computer();
         let computer = r;
         let r = self.act_frame_lists();

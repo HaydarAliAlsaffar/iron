@@ -398,7 +398,28 @@ pub fn verdict(app: &AppHandle, url: &Url, risky: bool) -> Verdict {
     }
     let Ok(level) = app.state::<crate::db::Db>().run(|c| saved(c, &origin)) else { return Verdict::Refuse };
     let in_session = in_session(&origin);
-    decide(url.scheme() == "https", level, in_session, risky)
+    #[cfg(feature = "selftest")]
+    let https = url.scheme() == "https" || TEST_HTTPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&origin);
+    #[cfg(not(feature = "selftest"))]
+    let https = url.scheme() == "https";
+    decide(https, level, in_session, risky)
+}
+
+/// Selftest only: fixture origins `verdict` reads as https with no saved level, so a session or
+/// Any Site grant can make one `act` (TEST_LEVELS stands for a saved level instead).
+#[cfg(feature = "selftest")]
+pub static TEST_HTTPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Did Ali save Always allow (`act`) for this https site? A grant for this session and one made by
+/// Let Claude Visit Any Site do not count (upload_file's Upload Without Asking needs this). A
+/// database error says no.
+pub fn saved_always(app: &AppHandle, url: &Url) -> bool {
+    let Some(origin) = origin_key(url) else { return false };
+    #[cfg(feature = "selftest")]
+    if let Some(level) = TEST_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(o, _)| *o == origin).map(|(_, l)| *l) {
+        return level == Level::Act;
+    }
+    url.scheme() == "https" && app.state::<crate::db::Db>().run(|c| saved(c, &origin)).ok().flatten() == Some(Level::Act)
 }
 
 #[cfg(test)]

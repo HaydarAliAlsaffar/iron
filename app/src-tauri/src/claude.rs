@@ -1107,7 +1107,7 @@ fn keep_request(app: &AppHandle, id: u64) -> Option<crate::confirm::Request> {
     let (tab, nav, url) = crate::tabs::group(app).into_iter().filter(|t| t.job == id && !t.hidden).find_map(|t| tauri::Url::parse(&t.url).ok().filter(|u| crate::grants::origin_key(u).is_some()).map(|u| (t.id, t.nav, u)))?;
     let origin = crate::grants::origin_key(&url)?;
     let bind = Binding { tab, origin, nav: u64::from(nav), element: String::new(), action: Action::KeepGoing, fingerprint: String::new(), gen: 0 };
-    Some(Request { bind, kind: Kind::Once, url, reason: KEEP_WHY.into(), label: String::new(), risky: false })
+    Some(Request { bind, kind: Kind::Once, url, reason: KEEP_WHY.into(), label: String::new(), risky: false, folder: String::new() })
 }
 
 fn find() -> Option<Exe> {

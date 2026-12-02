@@ -1,7 +1,7 @@
 <script lang="ts" module>
   // seq: the number of the emit this came in (App.svelte drops older ones). Reported back with the
   // buttons, so Rust binds them to this exact question.
-  export type Confirm = { id: number; seq: number; kind: 'site' | 'once' | 'stop' | 'borrow'; origin: string; path: string; action: string; reason: string; label: string };
+  export type Confirm = { id: number; seq: number; kind: 'site' | 'once' | 'stop' | 'borrow' | 'upload'; origin: string; path: string; action: string; reason: string; label: string; folder: string };
   // Every report gets the next number (across bars), so Rust drops one that arrives late.
   let reports = 0;
 </script>
@@ -29,7 +29,7 @@
   const PAD = 10; // top and bottom padding (Rust's button row: 82 + 10, 24 tall)
   const ARM_MS = 1100; // Rust ignores presses for 1000 ms; a little more here so a click never lands early
   const HIDDEN = 'Make the window taller to see the full address and details.';
-  type Choice = 'allow' | 'session' | 'always' | 'deny';
+  type Choice = 'allow' | 'session' | 'always' | 'folder' | 'deny';
   const buttons: Partial<Record<Choice, HTMLButtonElement | null>> = $state({});
   let originEl: HTMLParagraphElement | undefined = $state();
   let detailEl: HTMLParagraphElement | undefined = $state();
@@ -131,6 +131,8 @@
       <button data-answer="deny" bind:this={buttons.deny} onclick={deny}>No</button>
     {:else}
       <button data-answer="allow" disabled={!armed || hidden || unread} bind:this={buttons.allow}>{confirm.kind === 'stop' ? 'Continue' : 'Allow'}</button>
+      <!-- An upload where the folder's setting can count: this upload, and every later one from the folder it names. -->
+      {#if confirm.kind === 'upload'}<button data-answer="folder" disabled={!armed || hidden} bind:this={buttons.folder}>Always allow from <bdi>{confirm.folder}</bdi> (and folders in it)</button>{/if}
       <button data-answer="deny" bind:this={buttons.deny} onclick={deny}>{confirm.kind === 'stop' ? 'Leave it' : 'Deny'}</button>
     {/if}
   </div>
@@ -153,5 +155,5 @@
   .codebox { margin: 0; max-height: 168px; overflow-y: auto; overflow-x: hidden; white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr; unicode-bidi: isolate; tab-size: 2; font-family: ui-monospace, Menlo, monospace; font-size: 11px; line-height: 14px; color: var(--text-2); border: 1px solid var(--hairline); padding: 2px 6px; }
   .path { margin-left: 8px; }
   .buttons { flex: none; display: flex; gap: 4px; }
-  button { height: 24px; padding: 0 8px; font-size: 13px; color: var(--accent); }
+  button { height: 24px; padding: 0 8px; font-size: 13px; color: var(--accent); white-space: nowrap; }
 </style>

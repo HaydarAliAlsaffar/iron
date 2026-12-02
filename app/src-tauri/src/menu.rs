@@ -85,6 +85,8 @@ pub const PROFILE_DELETE: &str = "profile_del:";
 pub const UPLOAD_MENU: &str = "upload_menu";
 pub const UPLOAD_ADD: &str = "upload_add";
 pub const UPLOAD_REMOVE: &str = "upload_rm:";
+/// Agent > Upload Folders > Upload Without Asking > <folder> (a check item; Ali's click flips it).
+pub const UPLOAD_AUTO: &str = "upload_auto:";
 /// File > Sync (sync_app.rs). Filled by `fill_sync` whenever the status changes.
 const SYNC_MENU: &str = "sync_menu";
 
@@ -383,8 +385,9 @@ pub fn sync_profiles(app: &AppHandle) {
     }
 }
 
-/// Fill Agent > Upload Folders: the approved folders (shown only), Add Upload Folder, and Remove
-/// Upload Folder with one item per folder.
+/// Fill Agent > Upload Folders: the approved folders (shown only), Add Upload Folder, Upload Without
+/// Asking with a check item per folder (off for a new folder), and Remove Upload Folder with one item
+/// per folder.
 #[cfg(target_os = "macos")]
 pub fn sync_uploads(app: &AppHandle) {
     let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(UPLOAD_MENU)?.as_submenu().cloned())) else { return };
@@ -392,7 +395,8 @@ pub fn sync_uploads(app: &AppHandle) {
         for old in sub.items()? {
             sub.remove(&old)?;
         }
-        let list = crate::upload::folders(app);
+        let saved = crate::upload::saved(app);
+        let list: Vec<std::path::PathBuf> = saved.iter().map(|s| s.dir.clone()).collect();
         if list.is_empty() {
             sub.append(&MenuItem::new(app, "No folders yet", false, None::<&str>)?)?;
         }
@@ -401,6 +405,12 @@ pub fn sync_uploads(app: &AppHandle) {
         }
         sub.append(&PredefinedMenuItem::separator(app)?)?;
         sub.append(&MenuItem::with_id(app, UPLOAD_ADD, "Add Upload Folder\u{2026}", true, None::<&str>)?)?;
+        let auto: Vec<CheckMenuItem<Wry>> = saved
+            .iter()
+            .map(|s| CheckMenuItem::with_id(app, format!("{UPLOAD_AUTO}{}", s.dir.to_string_lossy()), crate::upload::shown(&s.dir), true, s.auto, None::<&str>))
+            .collect::<tauri::Result<_>>()?;
+        let refs: Vec<&dyn IsMenuItem<Wry>> = auto.iter().map(|i| i as &dyn IsMenuItem<Wry>).collect();
+        sub.append(&Submenu::with_items(app, "Upload Without Asking", !auto.is_empty(), &refs)?)?;
         let rm: Vec<MenuItem<Wry>> = list
             .iter()
             .map(|dir| MenuItem::with_id(app, format!("{UPLOAD_REMOVE}{}", dir.to_string_lossy()), crate::upload::shown(dir), true, None::<&str>))
@@ -546,7 +556,7 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     }
     // Agent > Upload Folders: an open panel and alerts that wait for Ali, so a thread of its own.
     #[cfg(target_os = "macos")]
-    if id == UPLOAD_ADD || id.starts_with(UPLOAD_REMOVE) {
+    if id == UPLOAD_ADD || id.starts_with(UPLOAD_REMOVE) || id.starts_with(UPLOAD_AUTO) {
         let (app, id) = (app.clone(), id.to_string());
         std::thread::spawn(move || crate::upload::on_menu(&app, &id));
         return true;

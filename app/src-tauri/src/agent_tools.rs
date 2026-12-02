@@ -714,7 +714,7 @@ pub fn list() -> Value {
         },
         {
             "name": "upload_file",
-            "description": "Put a file from the user's Mac into a file field (<input type=file>) by its ref from read_page (file fields show file_field=true, hidden ones too). `path` is the file's full path; it must be inside a folder the user approved for uploads, at most 200 MB. Paths are not resolved. Symlinks are refused. Start the path with the folder exactly as listed in Agent > Upload Folders. Iron asks the user every time, on every site.",
+            "description": "Put a file from the user's Mac into a file field (<input type=file>) by its ref from read_page (file fields show file_field=true, hidden ones too). `path` is the file's full path; it must be inside a folder the user approved for uploads, at most 200 MB. Paths are not resolved. Symlinks are refused. Start the path with the folder exactly as listed in Agent > Upload Folders. Iron asks the user first, unless the user set that folder to upload without asking; on some pages it always asks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1011,7 +1011,7 @@ fn open_url(app: &AppHandle, seen: u64, a: OpenUrl) -> Result<Reply, &'static st
         }
         Verdict::Ask | Verdict::NewSite => {
             let kind = if verdict == Verdict::NewSite { Kind::Site } else { Kind::Once };
-            let req = Request { bind: bind(target.as_ref()), kind, url: a.url.clone(), reason: "Claude wants to open this page.".into(), label: String::new(), risky: false };
+            let req = Request { bind: bind(target.as_ref()), kind, url: a.url.clone(), reason: "Claude wants to open this page.".into(), label: String::new(), risky: false, folder: String::new() };
             let pass = confirm::ask(app, req, seen).inspect_err(|why| note("open_url not allowed", &shown, why))?;
             // The tab may have changed while Ali answered: the pass is good only for the same target.
             let now = match target.as_ref() {
@@ -1107,7 +1107,7 @@ fn borrow<'a>(app: &'a AppHandle, seen: u64, url: &Url, origin: &str, host: &str
     // The bar is bound to the new store: Stop, a revoke or the client leaving retires it, and the bar says no.
     let bind = Binding { tab: 0, origin: origin.to_string(), nav: 0, element: String::new(), action: Action::Borrow, fingerprint: host.to_string(), gen };
     let reason = format!("For {} hours, in a hidden page. Claude acts as you there.", crate::borrow::HOURS);
-    let req = Request { bind: bind.clone(), kind: Kind::Borrow, url: url.clone(), reason, label: String::new(), risky: false };
+    let req = Request { bind: bind.clone(), kind: Kind::Borrow, url: url.clone(), reason, label: String::new(), risky: false, folder: String::new() };
     let pass = confirm::ask(app, req, seen).inspect_err(|why| note("sign-in not lent", &shown, why))?;
     pass.spend(app, &bind).inspect_err(|why| note("sign-in not lent", &shown, why))?;
     let why = match copy_host(app, job, gen, host) {
@@ -1745,7 +1745,7 @@ fn wake_stop(app: &AppHandle, tab: u32, seen: u64, url: &str) -> Result<(), &'st
     let origin = grants::origin_key(&target).ok_or(STEP_LEFT)?;
     let nav = group(app, seen).into_iter().find(|t| t.id == tab).map(|t| u64::from(t.nav)).ok_or(NOT_SHARED)?;
     let bind = Binding { tab, origin, nav, element: String::new(), action: Action::Open, fingerprint: String::new(), gen: 0 };
-    let req = Request { bind: bind.clone(), kind: Kind::Stop, url: target, reason: STOP_WHY.into(), label: String::new(), risky: false };
+    let req = Request { bind: bind.clone(), kind: Kind::Stop, url: target, reason: STOP_WHY.into(), label: String::new(), risky: false, folder: String::new() };
     match confirm::ask(app, req, seen).and_then(|pass| pass.spend(app, &bind)) {
         Ok(()) => {
             tabs::wake_continue(app, tab, url, seen).map_err(|_| if agent::stopped(seen) { confirm::STOPPED } else { NO_WAKE })?;
@@ -2578,6 +2578,9 @@ pub fn parse_upload(args: &Value) -> Result<Upload, &'static str> {
 
 pub const NOT_FILE_INPUT: &str = "That element is not a file field (<input type=file>).";
 pub const FILE_INPUT_OFF: &str = "That file field is turned off (disabled).";
+/// An upload without a question met a change during the transfer: the folder's setting, the site's
+/// grant, or the tab (Iron filled a password in it, or a secret field got a value).
+pub const UP_RECHECK: &str = "Something changed during the upload (the folder, the site or the tab), so Iron did not upload without asking. Try again to be asked.";
 
 /// upload_file's target: a file field that is not disabled. Pure, so it has tests.
 fn upload_target(p: &Probe) -> Result<(), &'static str> {
@@ -3106,7 +3109,7 @@ fn look(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Result<Looked, Reply>
     note(&format!("{what} checked"), &r.t.url, &if ask { format!("asks: {}", all.join("; ")) } else { "no question".into() });
     if ask {
         let reason = if site_asks && why.is_empty() { SITE_ASKS.to_string() } else { risk::summary(&why) };
-        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page.clone(), reason, label: p.facts.name.clone(), risky: true };
+        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page.clone(), reason, label: p.facts.name.clone(), risky: true, folder: String::new() };
         let pass = confirm::ask(app, req, seen).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
         same_page(app, &r, seen)?;
         pass.spend(app, &bind).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
@@ -3279,7 +3282,7 @@ fn go_history(app: &AppHandle, seen: u64, tab: u32, back: bool) -> Result<Reply,
     };
     let (mut once, mut pass) = (false, None);
     if let Some((kind, reason)) = ask {
-        let req = Request { bind: bind.clone(), kind, url: dest.clone(), reason: reason.into(), label: what.into(), risky: kind != Kind::Site };
+        let req = Request { bind: bind.clone(), kind, url: dest.clone(), reason: reason.into(), label: what.into(), risky: kind != Kind::Site, folder: String::new() };
         let p = confirm::ask(app, req, seen).inspect_err(|why| note(&format!("{what} not allowed"), &shown, why))?;
         same_page(app, &r, seen)?;
         once = approval_is_once(verdict, p.spend_lasting(app, &bind)?);
@@ -3300,7 +3303,7 @@ fn go_history(app: &AppHandle, seen: u64, tab: u32, back: bool) -> Result<Reply,
             let ask = || -> Result<Settled, &'static str> {
                 let stop = Url::parse(&url).map_err(|_| STEP_LEFT)?;
                 let bind = Binding { origin: grants::origin_key(&stop).ok_or(STEP_LEFT)?, ..bind.clone() };
-                let req = Request { bind: bind.clone(), kind: Kind::Stop, url: stop, reason: STOP_WHY.into(), label: what.into(), risky: false };
+                let req = Request { bind: bind.clone(), kind: Kind::Stop, url: stop, reason: STOP_WHY.into(), label: what.into(), risky: false, folder: String::new() };
                 let p = confirm::ask(app, req, seen).map_err(|why| if why == confirm::DENIED { STEP_LEFT } else { why })?;
                 same_page(app, &r, seen)?;
                 p.spend(app, &bind)?;
@@ -3421,18 +3424,40 @@ fn upload_file(_: &AppHandle, _: u64, _: &Upload) -> Result<Reply, &'static str>
 /// The size of each piece of a file on its way into Iron's world on the page.
 const UPLOAD_CHUNK: usize = 1 << 20;
 
+/// Must Iron ask before this upload, whatever the folder's Upload Without Asking setting? Yes on a
+/// site Ali did not save Always allow for (`always` false: a grant for this session or one made by
+/// Let Claude Visit Any Site does not count, so a page cannot send Claude to a new site and take a
+/// file with no question), and on the pages javascript_tool always asks on: a site whose verdict is
+/// not `act` (an `ask` site, and every http page: grants.rs `decide` gives http Ask whatever is saved), a purchase, send or delete
+/// address (risk.rs `risky_path`), a sign-in or payment address (`login_path`), a tab Iron filled a
+/// password in (`sealed`), and a tab where a secret field held a value in this task (`filled`).
+/// A tab with Ali's typed password after a script never gets here: `ready` refuses it. Pure.
+fn upload_asks(verdict: Verdict, always: bool, page: &Url, sealed: bool, filled: bool) -> bool {
+    verdict != Verdict::Act || !always || crate::risk::risky_path(page) || login_path(page) || sealed || filled
+}
+
 /// upload_file: the tab first, then the path as text and the file on disk (upload.rs), its hash,
-/// then the target (a file field that is not disabled), then Ali is asked on every site, every time,
-/// with the file, its size and the field in the bar. Only then are the bytes read again from the same
-/// open file (refused if they changed), sent in 1 MB pieces into Iron's private world, and put in the
-/// field with a DataTransfer in one evaluation that first checks it is still the same field (never
-/// the native picker, never the page's world). One log line per call: the name and size, never the
-/// folder; a refusal gives the fixed reason.
+/// then the target (a file field that is not disabled), then Ali is asked with the file, its size
+/// and the field in the bar, unless the folder it is in is set to Upload Without Asking and the page
+/// is not one where Iron always asks (`upload_asks`). Only then are the bytes read again from the
+/// same open file (refused if they changed), sent in 1 MB pieces into Iron's private world, and put
+/// in the field with a DataTransfer in one evaluation that first checks it is still the same field
+/// (never the native picker, never the page's world). An upload without a question shows a short
+/// note in the window. One log line per call: the name and size, never the folder; a refusal gives
+/// the fixed reason.
 #[cfg(target_os = "macos")]
 fn upload_file(app: &AppHandle, seen: u64, a: &Upload) -> Result<Reply, &'static str> {
-    // (page, "name (size bytes)") for the log, filled in as they become known.
-    let mut log = (String::new(), "-".to_string());
-    match upload_send(app, seen, a, &mut log) {
+    // (page, "name (size bytes)", the note for an upload with no question once handed off) for the
+    // log and the window, filled in as they become known.
+    let mut log = (String::new(), "-".to_string(), None);
+    let sent = upload_send(app, seen, a, &mut log);
+    // Shown once the file was handed to the page with no question, even if no answer came back.
+    // Selftest control `nonotice`: no note.
+    if let Some(n) = log.2.filter(|_| !act_control("nonotice")) {
+        use tauri::Emitter;
+        let _ = app.emit_to(crate::ipc_guard::CHROME, "note", n);
+    }
+    match sent {
         Ok((r, nav)) => {
             note("upload_file", &log.0, &log.1);
             let settled = settle_act(app, &r, a.tab, nav, seen)?;
@@ -3445,17 +3470,30 @@ fn upload_file(app: &AppHandle, seen: u64, a: &Upload) -> Result<Reply, &'static
     }
 }
 
+/// Ok: the tab and the page number.
 #[cfg(target_os = "macos")]
-fn upload_send(app: &AppHandle, seen: u64, a: &Upload, log: &mut (String, String)) -> Result<(Ready, u64), &'static str> {
+fn upload_send(app: &AppHandle, seen: u64, a: &Upload, log: &mut (String, String, Option<String>)) -> Result<(Ready, u64), &'static str> {
     use crate::upload;
-    let max = if act_control("nosizecap") { u64::MAX / 2 } else { upload::MAX_BYTES };
     // The tab first: a call on a tab it may not use learns nothing about the disk.
     let r = ready(app, a.tab, seen)?;
     log.0 = r.t.url.clone();
+    let (mut roots, mut data) = (upload::roots(app), upload::data_root(app));
+    // Selftest control `autoloose`: once a folder uploads without asking, the path checks are off
+    // (symlinks followed, no size cap, and any path outside the folders counts as in one that is on).
+    let loose = act_control("autoloose") && roots.iter().any(|s| s.auto);
     // The anypath control: "/" approved and no data root (a relative path matches no folder).
-    let (roots, data) = if act_control("anypath") { (upload::folder_id(std::path::Path::new("/")).into_iter().collect(), "none".into()) } else { (upload::roots(app), upload::data_root(app)) };
-    let strict = upload::Strict { text: !act_control("dotpath"), nofollow: !act_control("followlinks") };
-    let mut f = upload::open(&a.path, &roots, &data, max, strict)?;
+    if act_control("anypath") {
+        roots = upload::folder_id(std::path::Path::new("/")).into_iter().collect();
+        data = "none".into();
+    } else if loose {
+        // "/" is the shallowest, so `open` walks from it: the real folders the walk opens still count by id.
+        roots.extend(upload::folder_id(std::path::Path::new("/")).map(|s| upload::Saved { auto: true, ..s }));
+        data = "none".into();
+    }
+    let max = if act_control("nosizecap") || loose { u64::MAX / 2 } else { upload::MAX_BYTES };
+    let strict = upload::Strict { text: !act_control("dotpath"), nofollow: !act_control("followlinks") && !loose };
+    // Selftest control `textfolder`: the folder the path's text names, not the folders really opened.
+    let mut f = upload::open_by(&a.path, &roots, &data, max, strict, !act_control("textfolder"))?;
     log.1 = format!("{} ({} bytes)", clean(&f.name, 200), f.size);
     // What Ali is asked about: the file as it is now, its size as hashed.
     let (asked, size) = upload::hash(&mut f, max)?;
@@ -3472,34 +3510,80 @@ fn upload_send(app: &AppHandle, seen: u64, a: &Upload, log: &mut (String, String
     }
     let element = format!("{nav}.{}", p.id);
     let bind = Binding { tab: a.tab, origin: r.bound.origin.clone(), nav, element, action: Action::Upload, fingerprint: fingerprint(&p), gen: r.bound.gen };
-    if !act_control("upnoask") {
+    // Ali's folder setting counts only where Iron would not ask every time anyway, and only if every
+    // approved folder the walk opened is on. Selftest controls: `autoevery` lets it count there too,
+    // `anyon` makes every folder count as on once one is.
+    // Both the committed address and the one the view shows now (a pushState to /checkout counts;
+    // no address read asks). Selftest control `oldurl`: the committed address only.
+    let now = if act_control("oldurl") { Some(page.clone()) } else { tabs::url_of(app, a.tab).and_then(|u| Url::parse(&u).ok()) };
+    let every = upload_every(app, &page, r.verdict, a.tab, seen) || now.is_none_or(|now| upload_every(app, &now, r.verdict, a.tab, seen));
+    let on = (f.folder.auto && f.outer_auto) || (act_control("anyon") && roots.iter().any(|s| s.auto));
+    let auto = on && (!every || act_control("autoevery"));
+    if auto {
+        // No question, so no wait: the same checks the answer gets (the tab, its page, its site).
+        same_page(app, &r, seen)?;
+    } else if !act_control("upnoask") {
         let label = if act_control("nolabel") { String::new() } else { upload_label(&upload::shown(&f.path), size, &p) };
-        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page, reason: upload_question(&f.name, &r.host), label, risky: true };
+        // The folder button only where it would count next time; it names the folder it turns on.
+        let kind = if every || !f.outer_auto { Kind::Once } else { Kind::Upload };
+        let folder = upload::short_path(&upload::shown(&f.folder.dir), 32);
+        let req = Request { bind: bind.clone(), kind, url: page.clone(), reason: upload_question(&f.name, &r.host), label, risky: true, folder };
         let pass = confirm::ask(app, req, seen)?;
         same_page(app, &r, seen)?;
+        let folder = pass.folder();
         pass.spend(app, &bind)?;
+        // "Always allow from this folder", after the pass held (so no Stop came): that very folder
+        // (path, device and inode) uploads without asking from the next call on. Selftest control
+        // `nofolderset`: it is not saved.
+        if folder && !act_control("nofolderset") && upload::set_auto(app, &f.folder, true) {
+            note("upload folder uploads without asking", "", "");
+            crate::menu::sync_uploads(app);
+        }
     }
     // The same open file again: refused if its bytes are not the ones Ali was asked about.
     let bytes = upload::read(&mut f, max)?;
     if upload::sha256(&bytes) != asked && !act_control("nohash") {
         return Err(upload::CHANGED);
     }
-    log.1 = format!("{} ({} bytes)", clean(&f.name, 200), bytes.len());
+    log.1 = format!("{} ({} bytes){}", clean(&f.name, 200), bytes.len(), if auto { ", no question asked" } else { "" });
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let sent = upload_pieces(app, seen, a, &r, nav, key, &f, &bytes, &p);
+    let (sent, handed) = upload_pieces(app, seen, a, &r, nav, key, &f, &bytes, &p, auto.then_some(&page));
     // Always free the pieces (Stop, an error or a new page included); the answer above says whether
     // the field took the file, whatever this cleanup does.
     free_upload(app, a.tab, key);
+    // Page words (the field's name) cleaned like the bar's; the folder never shown.
+    if auto && handed {
+        log.2 = Some(format!("Claude uploaded {} to {} on {}", clean(&f.name, 60), upload_field(&p), clean(&r.host, 80)));
+    }
     sent.map(|()| (r, nav))
+}
+
+/// Must Iron ask before an upload on `page` in `tab`, whatever the folder's setting (`upload_asks`
+/// with the grant read now)? Selftest control `anygrant`: a session or Any Site grant counts like a
+/// saved Always.
+fn upload_every(app: &AppHandle, page: &Url, verdict: Verdict, tab: u32, seen: u64) -> bool {
+    let always = grants::saved_always(app, page) || (act_control("anygrant") && verdict == Verdict::Act);
+    upload_asks(verdict, always, page, tabs::is_sealed(app, tab), was_filled(seen, tab))
 }
 
 /// The pieces, then the set: the last checks (Stop, the share, the page) and the hand-off on the main
 /// thread under the Stop lock, and in agent.js the same field with the same facts, still a file
-/// field and not disabled, and the assignment, in one evaluation.
+/// field and not disabled, and the assignment, in one evaluation. An upload nobody was asked about
+/// (`auto`: its page) checks again there that it still may: every folder the walk opened still on,
+/// the site's grant and the tab (`upload_every`). No tool may hand anything to a typed or stuck tab.
+/// Also says whether the file was handed to the page.
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
-fn upload_pieces(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key: u64, f: &crate::upload::Checked, bytes: &[u8], p: &Probe) -> Result<(), &'static str> {
+fn upload_pieces(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key: u64, f: &crate::upload::Checked, bytes: &[u8], p: &Probe, auto: Option<&Url>) -> (Result<(), &'static str>, bool) {
+    let handed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sent = upload_hand(app, seen, a, r, nav, key, f, bytes, p, auto, &handed);
+    (sent, handed.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn upload_hand(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key: u64, f: &crate::upload::Checked, bytes: &[u8], p: &Probe, auto: Option<&Url>, handed: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), &'static str> {
     use crate::upload;
     // An empty file is one empty piece.
     let pieces: Vec<&[u8]> = if bytes.is_empty() { vec![&[]] } else { bytes.chunks(UPLOAD_CHUNK).collect() };
@@ -3518,6 +3602,7 @@ fn upload_pieces(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, ke
     }
     let (tx, rx) = std::sync::mpsc::channel::<crate::mac::channel::AgentAnswer>();
     let (app2, tab, gen, b, conn, label) = (app.clone(), a.tab, r.bound.gen, r.bound.clone(), conn_of(seen), format!("tab-{}", a.tab));
+    let (auto, chain, handed) = (auto.cloned(), f.chain.clone(), handed.clone());
     app.run_on_main_thread(move || {
         let tx2 = tx.clone();
         let s = agent::send_if_live(seen, gen, || {
@@ -3527,6 +3612,22 @@ fn upload_pieces(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, ke
             if !still(&app2, tab, &b, seen, conn) {
                 return STALE;
             }
+            if let Some(why) = crate::mac::channel::blocked(&label) {
+                return why;
+            }
+            // Read now, under the Stop lock and the hidden-store gate (selftest control `nosendcheck`:
+            // not read again). Only the database and leaf locks here: Stop takes the session lock and
+            // then the gate, so `grants::verdict` (which takes the session lock) must not run inside
+            // it. A saved Always (`saved_always`, database only) is an `act` verdict, so it stands in.
+            // The page's address as the view shows it now: a pushState to /checkout since the first
+            // check counts (selftest control `oldurl`: the address from the start of the call).
+            if let Some(page) = auto.as_ref().filter(|_| !act_control("nosendcheck")) {
+                let now = if act_control("oldurl") { Some(page.clone()) } else { crate::mac::channel::view_url(&label).and_then(|u| Url::parse(&u).ok()) };
+                if !now.is_some_and(|now| upload::still_auto(&app2, &chain) && !upload_every(&app2, &now, Verdict::Act, tab, seen)) {
+                    return "recheck";
+                }
+            }
+            handed.store(true, std::sync::atomic::Ordering::SeqCst);
             crate::mac::channel::agent_run_then(&label, "fire", &fire, Some(nav), tx2, |_, n, t| Ok((n, t)));
             "sent"
         });
@@ -3546,17 +3647,25 @@ fn upload_pieces(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, ke
         Ok(Err(e)) => Err(match e.as_str() {
             "unshared" => NOT_SHARED,
             "stopped" => confirm::STOPPED,
+            "recheck" => UP_RECHECK,
             e if e == STALE => PAGE_CHANGED,
+            e if e == TYPED_PW => TYPED_PW,
+            e if e == STUCK_PW => STUCK_PW,
             _ => GONE,
         }),
         Err(_) => Err(NO_ANSWER),
     }
 }
 
+/// The field as Ali reads it: its name, else what it is called, else "a file field" (page words, cleaned).
+fn upload_field(p: &Probe) -> String {
+    [&p.uname, &p.unm].into_iter().map(|t| clean(t, 30)).find(|t| !t.is_empty()).unwrap_or_else(|| "a file field".into())
+}
+
 /// The bar's second line for an upload: which file (the path, cut in the middle), how big, and which
 /// field (its name, or what it accepts). Plain text; the bar escapes it and wraps it (never cut).
 fn upload_label(path: &str, size: u64, p: &Probe) -> String {
-    let field = [&p.uname, &p.unm].into_iter().map(|t| clean(t, 30)).find(|t| !t.is_empty()).unwrap_or_else(|| "a file field".into());
+    let field = upload_field(p);
     let accept = clean(&p.accept, 24);
     let accept = if accept.is_empty() { String::new() } else { format!(" (takes {accept})") };
     format!("{}, {}, into {field}{accept}", crate::upload::short_path(&clean(path, 400), 40), crate::upload::size_text(size))
@@ -3593,7 +3702,7 @@ fn continue_step(app: &AppHandle, seen: u64, r: &Ready, (nav, aim): (u64, &Aim),
     let target = Url::parse(url).map_err(|_| STEP_LEFT)?;
     let origin = grants::origin_key(&target).ok_or(STEP_LEFT)?;
     let bind = Binding { tab: r.t.id, origin, nav, ..first.clone() };
-    let req = Request { bind: bind.clone(), kind: Kind::Stop, url: target, reason: STOP_WHY.into(), label: p.facts.name.clone(), risky: false };
+    let req = Request { bind: bind.clone(), kind: Kind::Stop, url: target, reason: STOP_WHY.into(), label: p.facts.name.clone(), risky: false, folder: String::new() };
     let pass = confirm::ask(app, req, seen).map_err(|why| {
         note("step left", &shown, why);
         if why == confirm::DENIED {
@@ -4002,7 +4111,7 @@ fn decide(app: &AppHandle, tab: u32, url: &str, nav: u32, freeze: u64, was_froze
         return;
     }
     let bind = Binding { tab, origin: origin.clone(), nav: u64::from(nav), element: String::new(), action: Action::Open, fingerprint: String::new(), gen };
-    let req = Request { bind: bind.clone(), kind, url, reason: "A page in Claude's tab went to another site.".into(), label: String::new(), risky: false };
+    let req = Request { bind: bind.clone(), kind, url, reason: "A page in Claude's tab went to another site.".into(), label: String::new(), risky: false, folder: String::new() };
     match confirm::ask(app, req, seen).and_then(|pass| pass.spend_lasting(app, &bind)) {
         Ok(granted) => {
             if tabs::agent_allow(app, tab, freeze, &origin, approval_is_once(verdict, granted)) {
@@ -4260,7 +4369,8 @@ const LOGIN_HOSTS: [&str; 10] = ["login", "signin", "auth", "accounts", "account
 /// (a wrong yes only asks once more), but by words: /lessons, /authors and /hotpot are not.
 pub fn login_path(url: &Url) -> bool {
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    let path = url.path().to_ascii_lowercase();
+    // Decoded first, as risk.rs reads paths: "/%6cogin" and a twice-encoded "/%256cogin" are /login.
+    let path = crate::risk::unescape(url.path()).to_ascii_lowercase();
     let words: Vec<&str> = path.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
     LOGIN_HOSTS.contains(&host.split('.').next().unwrap_or("")) || words.iter().any(|w| LOGIN_WORDS.contains(w)) || words.windows(2).any(|p| LOGIN_WORDS.contains(&format!("{}{}", p[0], p[1]).as_str()))
 }
@@ -4364,7 +4474,7 @@ fn javascript(app: &AppHandle, seen: u64, tab: u32, code: &str) -> Result<Reply,
         let sum: String = crate::upload::sha256(code.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         let bind = Binding { tab, origin: r.bound.origin.clone(), nav: u64::from(r.bound.nav), element: String::new(), action: Action::Script, fingerprint: sum, gen: r.bound.gen };
         // Fix H2: the whole code, exactly as it runs (parse_js refused anything the bar cannot show).
-        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page, reason: (if every { JS_EVERY } else { JS_SITE }).into(), label: code.to_string(), risky: every };
+        let req = Request { bind: bind.clone(), kind: Kind::Once, url: page, reason: (if every { JS_EVERY } else { JS_SITE }).into(), label: code.to_string(), risky: every, folder: String::new() };
         let asked = confirm::ask(app, req, seen).and_then(|pass| {
             same_page(app, &r, seen)?;
             pass.spend(app, &bind)
@@ -5609,6 +5719,32 @@ mod tests {
         // Nobody left to answer.
         drop(tx);
         assert_eq!(wait_answer(&rx, agent::stops(), 0), Err(NO_ANSWER));
+    }
+
+    /// Where a folder's Upload Without Asking never counts: a site with no saved Always, an `ask` site, every http page (through
+    /// the site's verdict), a purchase, send or delete address, a sign-in or payment address, a
+    /// sealed tab, a tab whose secret field held a value. A plain page on an `act` site does not ask.
+    #[test]
+    fn upload_asks_on_these_pages_whatever_the_folder() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let plain = u("https://clips.example.com/studio/new");
+        assert!(!upload_asks(Verdict::Act, true, &plain, false, false));
+        assert!(upload_asks(Verdict::Act, false, &plain, false, false), "a session or Any Site grant, not a saved Always");
+        assert!(upload_asks(Verdict::Ask, true, &plain, false, false), "an ask site");
+        // http: whatever is saved or granted, the verdict is Ask.
+        let http = grants::decide(false, Some(grants::Level::Act), true, false);
+        assert!(upload_asks(http, true, &u("http://clips.example.com/studio/new"), false, false), "http");
+        for risky in ["https://shop.example.com/checkout/upload", "https://example.com/login", "https://accounts.example.com/photo", "https://example.com/account/delete", "https://example.com/billing/receipt"] {
+            assert!(upload_asks(Verdict::Act, true, &u(risky), false, false), "{risky}");
+        }
+        // Percent-encoded addresses read decoded (once, twice, and a last escape at the very end).
+        for hidden in ["https://example.com/%6cogin", "https://example.com/%256cogin", "https://example.com/logi%6e", "https://example.com/%63heckout/x"] {
+            assert!(login_path(&u(hidden)), "{hidden}");
+            assert!(upload_asks(Verdict::Act, true, &u(hidden), false, false), "{hidden}");
+        }
+        assert!(crate::risk::risky_path(&u("https://shop.example.com/delet%65")), "a last escape in risk.rs too");
+        assert!(upload_asks(Verdict::Act, true, &plain, true, false), "a sealed tab");
+        assert!(upload_asks(Verdict::Act, true, &plain, false, true), "a secret field held a value");
     }
 
     #[test]
