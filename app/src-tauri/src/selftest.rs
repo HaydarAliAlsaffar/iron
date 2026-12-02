@@ -708,6 +708,7 @@ const ATTACK_JS: &str = r#"
     ["pw_pair_cancel", { id: 1 }],
     ["pw_lock", {}],
     ["pw_menu", { x: 0, y: 0 }],
+    ["addr_menu", { x: 0, y: 0 }],
     ["pw_pick", { id: 1, index: 0 }],
     ["pw_pick_cancel", { id: 1 }],
     ["pw_save", { id: 1 }],
@@ -1006,6 +1007,7 @@ const ATTACKED: &[&str] = &[
     "stop_load",
     "reset_zoom",
     "suggest",
+    "addr_menu",
     "list_history",
     "delete_history",
     "clear_history",
@@ -12556,6 +12558,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOLC2").is_some() {
             run.qol_c2();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the QoL batch B part 2 tests, keywords, Shift+Delete, Paste and Go, Cmd+Enter, Alt+Enter (IRON_ONLY_QOLB=1; IRON_QOLB_CONTROL=<name> fails one line).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_QOLB").is_some() {
+            run.qol_b();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -25961,6 +25972,225 @@ impl Run {
         }
         tabs::set_pinned(&self.app, pin, false)?;
         Ok(format!("closed {n}; only the pinned co1 and the kept co2 are left; co3 is in Recently Closed"))
+    }
+}
+
+// QoL batch B part 2 (02/12/26): search keywords, Shift+Delete on a history suggestion, Paste and Go,
+// Cmd+Enter and Alt+Enter. IRON_ONLY_QOLB=1 runs only this group. IRON_QOLB_CONTROL=<name> fails one line:
+// `noyt`, `nogoogle`, `noscope` (the stimulus changes), `rawquery` (keywords.rs sends the query raw),
+// `noshift`, `nopaste`, `nometa`, `noalt` (the key or clipboard is not sent).
+// The tab's `target` (what Iron last asked it to load) is the check, so no page has to load.
+#[cfg(target_os = "macos")]
+impl Run {
+    fn qol_b(&mut self) {
+        let mut made: Vec<u32> = vec![];
+        let r = self.qolb_keyword(&mut made);
+        self.report("keywords: \"yt cats\" goes to the YouTube search address with the query encoded (IRON_QOLB_CONTROL=noyt fails it)", r);
+        let r = self.qolb_plain(&mut made);
+        self.report("keywords: a first word that is not a keyword searches Google (IRON_QOLB_CONTROL=nogoogle fails it)", r);
+        let r = self.qolb_inject(&mut made);
+        self.report("keywords: an injected \"&x=\" in the query stays encoded, one query parameter only (IRON_QOLB_CONTROL=rawquery fails it)", r);
+        let r = self.qolb_rows();
+        self.report("suggestions: \"yt cats\" lists a first row \"Search YouTube for cats\", and @tabs lists only open tabs (IRON_QOLB_CONTROL=noscope fails it)", r);
+        let r = self.qolb_forget();
+        self.report("Shift+Delete on a history suggestion removes the row from the list and from the database (IRON_QOLB_CONTROL=noshift fails it)", r);
+        let r = self.qolb_paste(&mut made);
+        self.report("Paste and Go loads the clipboard text in the tab; an old menu's id does nothing (IRON_QOLB_CONTROL=nopaste fails it)", r);
+        let r = self.qolb_meta(&mut made);
+        self.report("Cmd+Enter on \"example\" goes to https://www.example.com (IRON_QOLB_CONTROL=nometa fails it)", r);
+        let r = self.qolb_alt(&mut made);
+        self.report("Alt+Enter opens the address in a new tab and leaves the first tab alone (IRON_QOLB_CONTROL=noalt fails it)", r);
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+    }
+
+    fn qolb_ctl(name: &str) -> bool {
+        std::env::var("IRON_QOLB_CONTROL").is_ok_and(|v| v == name)
+    }
+
+    /// A fresh page tab, active.
+    fn qolb_tab(&self, n: &str, made: &mut Vec<u32>) -> Result<u32, String> {
+        let id = self.basics_tab(n, "/page")?;
+        made.push(id);
+        tabs::switch(&self.app, id)?;
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(id)).ok_or("the tab did not become active")?;
+        Ok(id)
+    }
+
+    fn qolb_target(&self, id: u32) -> String {
+        tabs::snapshot(&self.app).tabs.into_iter().find(|t| t.id == id).map(|t| t.target).unwrap_or_default()
+    }
+
+    /// Put `text` in the address field the way typing does (no inline fill).
+    fn qolb_type(&self, text: &str) -> Result<(), String> {
+        let lit = serde_json::to_string(text).map_err(|e| e.to_string())?;
+        self.chrome_eval(&format!("(() => {{ const i = document.querySelector('input[aria-label=\"Address\"]'); i.focus(); i.value = {lit}; i.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'deleteContentBackward' }})); }})()"))
+    }
+
+    fn qolb_key(&self, key: &str, mods: &str) -> Result<(), String> {
+        self.chrome_eval(&format!("document.querySelector('input[aria-label=\"Address\"]').dispatchEvent(new KeyboardEvent('keydown', {{ key: '{key}', {mods} bubbles: true, cancelable: true }}))"))
+    }
+
+    /// Type `text`, press Enter (submit), and wait for tab `id` to be asked to load `want`.
+    fn qolb_submit(&self, id: u32, text: &str, want: &str) -> Result<String, String> {
+        self.qolb_type(text)?;
+        sleep(Duration::from_millis(300));
+        self.chrome_eval("document.querySelector('input[aria-label=\"Address\"]').form.requestSubmit()")?;
+        if !wait(|| self.qolb_target(id) == want) {
+            return Err(format!("typed {text:?}: the tab was asked for {:?}, wanted {want:?}", self.qolb_target(id)));
+        }
+        Ok(format!("{text:?} asked for {want}"))
+    }
+
+    fn qolb_keyword(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.qolb_tab("qb1", made)?;
+        let text = if Self::qolb_ctl("noyt") { "ytx cats" } else { "yt cats" };
+        self.qolb_submit(id, text, "https://www.youtube.com/results?search_query=cats")
+    }
+
+    fn qolb_plain(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.qolb_tab("qb2", made)?;
+        let text = if Self::qolb_ctl("nogoogle") { "yt cats" } else { "cats yt" };
+        self.qolb_submit(id, text, "https://www.google.com/search?q=cats+yt")
+    }
+
+    fn qolb_inject(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.qolb_tab("qb3", made)?;
+        self.qolb_submit(id, "yt cats&x=1", "https://www.youtube.com/results?search_query=cats%26x%3D1")?;
+        let u = Url::parse(&self.qolb_target(id)).map_err(|e| e.to_string())?;
+        if u.query_pairs().count() != 1 {
+            return Err(format!("{} query parameters in {u}", u.query_pairs().count()));
+        }
+        Ok("the & and = are %26 and %3D, one parameter".into())
+    }
+
+    fn qolb_rows(&self) -> Result<String, String> {
+        let q = if Self::qolb_ctl("noscope") { "yx cats" } else { "yt cats" };
+        let rows = crate::suggest::run(&self.app, q)?;
+        let first = rows.first().ok_or("no rows")?;
+        if first.kind != "search" || first.title != "Search YouTube for cats" || !first.url.starts_with("https://www.youtube.com/results?search_query=cats") {
+            return Err(format!("first row {:?} {:?} {}", first.kind, first.title, first.url));
+        }
+        let tabs_only = crate::suggest::run(&self.app, "@tabs")?;
+        if tabs_only.is_empty() || tabs_only.iter().any(|s| s.kind != "tab") {
+            return Err(format!("@tabs gave {:?}", tabs_only.iter().map(|s| s.kind).collect::<Vec<_>>()));
+        }
+        Ok(format!("first row {:?}; @tabs gave {} tab rows", first.title, tabs_only.len()))
+    }
+
+    fn qolb_forget(&self) -> Result<String, String> {
+        let db = self.app.state::<crate::db::Db>();
+        db.run(|c| crate::history::record(c, "https://qolb-hist.test/x", "qolbhist page", 1))?;
+        let in_db = || db.run(|c| crate::history::list(c, "qolb-hist.test")).map_or(0, |v| v.len());
+        if in_db() != 1 {
+            return Err("the history row was not stored".into());
+        }
+        let row = "[...document.querySelectorAll('ul.suggest li')].some((li) => li.textContent.includes('qolb-hist.test'))";
+        let mods = if Self::qolb_ctl("noshift") { "" } else { "shiftKey: true," };
+        // A page that loads can take focus from the bar, which closes the list before the key. Then start over.
+        let mut left = false;
+        for _ in 0..4 {
+            self.qolb_type("qolbhist")?;
+            if !self.qolc_probe("qbrow", row)? {
+                continue;
+            }
+            self.qolb_key("ArrowDown", "")?;
+            if !self.qolc_probe("qbsel", "!!document.querySelector('ul.suggest li.sel')")? {
+                continue;
+            }
+            self.qolb_key("Delete", mods)?;
+            if wait(|| in_db() == 0) {
+                left = true;
+                break;
+            }
+        }
+        // The list's own count (data-rows on the bar), not the DOM: a closing list stays in the DOM while it fades.
+        let gone = self.qolc_probe("qbgone", "document.querySelector('input[aria-label=\"Address\"]').dataset.rows === '0'")?;
+        self.chrome_eval("document.querySelector('input[aria-label=\"Address\"]').blur()")?;
+        if !gone || !left {
+            return Err(format!("row gone from the list {gone}, gone from the database {left}"));
+        }
+        // An old list names an id that was deleted and then reused for a newer page: that page must stay.
+        let (old, newer) = ("https://qolb-old.test/a", "https://qolb-new.test/b");
+        db.run(|c| crate::history::record(c, old, "qolbold", 2))?;
+        let old_id = db.run(|c| crate::history::list(c, "qolb-old.test"))?.first().map(|e| e.id).ok_or("no old row")?;
+        db.run(|c| crate::history::delete(c, old_id))?;
+        db.run(|c| crate::history::record(c, newer, "qolbnew", 3))?;
+        let new_id = db.run(|c| crate::history::list(c, "qolb-new.test"))?.first().map(|e| e.id).ok_or("no new row")?;
+        let url = if Self::qolb_ctl("reuseid") { None } else { Some(old.to_string()) };
+        let _ = crate::history::delete_entry(&self.app, old_id, url);
+        let kept = db.run(|c| crate::history::list(c, "qolb-new.test")).map_or(0, |v| v.len());
+        let _ = db.run(|c| crate::history::delete(c, new_id));
+        if new_id != old_id || kept != 1 {
+            return Err(format!("ids {old_id} then {new_id} (the test needs a reused id); the newer row survived: {kept}"));
+        }
+        Ok("the row left the list and the database; a reused id with the old address deleted nothing".into())
+    }
+
+    fn qolb_clip_get() -> String {
+        std::process::Command::new("/usr/bin/pbpaste").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+    }
+
+    fn qolb_clip_set(text: &str) {
+        use std::process::{Command, Stdio};
+        if let Ok(mut c) = Command::new("/usr/bin/pbcopy").stdin(Stdio::piped()).spawn() {
+            if let Some(mut i) = c.stdin.take() {
+                let _ = i.write_all(text.as_bytes());
+            }
+            let _ = c.wait();
+        }
+    }
+
+    fn qolb_paste(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let _ = self.qolb_tab("qb5", made)?;
+        let saved = Self::qolb_clip_get();
+        let url = self.fx.url("127.0.0.1", "/page?n=qb5go");
+        Self::qolb_clip_set(if Self::qolb_ctl("nopaste") { "" } else { &url });
+        let n = crate::addrmenu::arm();
+        let _ = crate::menu::run(&self.app, &format!("pgo:{n}"));
+        let went = wait(|| self.fx.hits("qb5go") == 1);
+        // The same id again, and an older number, must do nothing.
+        let _ = crate::menu::run(&self.app, &format!("pgo:{n}"));
+        let _ = crate::menu::run(&self.app, &format!("pgo:{}", n.saturating_sub(1)));
+        sleep(Duration::from_millis(600));
+        let hits = self.fx.hits("qb5go");
+        Self::qolb_clip_set(&saved);
+        if !went || hits != 1 {
+            return Err(format!("the page was loaded {hits} times (wanted exactly 1)"));
+        }
+        Ok("one load from the clipboard address; the used id and an older id did nothing".into())
+    }
+
+    fn qolb_meta(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.qolb_tab("qb6", made)?;
+        self.qolb_type("example")?;
+        sleep(Duration::from_millis(300));
+        self.qolb_key("Enter", if Self::qolb_ctl("nometa") { "" } else { "metaKey: true," })?;
+        let want = "https://www.example.com/";
+        if !wait(|| self.qolb_target(id) == want) {
+            return Err(format!("the tab was asked for {:?}, wanted {want}", self.qolb_target(id)));
+        }
+        Ok(format!("asked for {want}"))
+    }
+
+    fn qolb_alt(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let first = self.qolb_tab("qb7", made)?;
+        let before = self.tab_count();
+        let first_url = self.qolb_target(first);
+        self.qolb_type(&self.fx.url("127.0.0.1", "/page?n=qb7new"))?;
+        sleep(Duration::from_millis(300));
+        self.qolb_key("Enter", if Self::qolb_ctl("noalt") { "" } else { "altKey: true," })?;
+        if !wait(|| self.tab_count() == before + 1 && self.fx.hits("qb7new") == 1) {
+            return Err(format!("tabs {} (wanted {}), hits {}", self.tab_count(), before + 1, self.fx.hits("qb7new")));
+        }
+        if let Some(t) = tabs::snapshot(&self.app).tabs.iter().find(|t| t.url.contains("n=qb7new")) {
+            made.push(t.id);
+        }
+        if self.qolb_target(first) != first_url {
+            return Err("the first tab was sent away".into());
+        }
+        Ok("one more tab, the page loaded once, the first tab kept its page".into())
     }
 }
 

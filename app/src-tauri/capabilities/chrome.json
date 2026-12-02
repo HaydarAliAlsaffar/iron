@@ -20,6 +20,7 @@
     "allow-reset-zoom",
     "allow-suggest",
     "allow-autofill",
+    "allow-addr-menu",
     "allow-list-history",
     "allow-delete-history",
     "allow-clear-history",

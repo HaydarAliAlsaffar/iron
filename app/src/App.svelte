@@ -20,7 +20,7 @@
   import { hostOf } from './util';
 
   type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean; pinned: boolean };
-  type Suggestion = { kind: 'tab' | 'bookmark' | 'history'; url: string; title: string; tab_id: number | null };
+  type Suggestion = { kind: 'tab' | 'bookmark' | 'history' | 'search'; url: string; title: string; tab_id: number | null; id: number | null };
   type Bookmark = { id: number; url: string; title: string };
   type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
 
@@ -293,7 +293,50 @@
     }
   }
 
+  // Cmd+Enter: a plain word gets www. and .com. Anything else stays as typed.
+  function dotCom(t: string) {
+    return /^[A-Za-z0-9-]+$/.test(t) ? `www.${t}.com` : t;
+  }
+
+  // Shift+Delete on a history suggestion: forget that page, drop the row.
+  async function forget(s: Suggestion | undefined) {
+    if (!s || s.kind !== 'history' || s.id === null) return;
+    const list = suggestions;
+    try {
+      error = '';
+      // The address goes too: Rust deletes only a row that still has this id and address.
+      await invoke('delete_history', { id: s.id, url: s.url });
+      if (suggestions !== list) return; // the list changed while we waited: leave it
+      suggestions = list.filter((x) => x !== s);
+      sel = Math.min(sel, suggestions.length - 1);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   function keys(e: KeyboardEvent) {
+    if (e.key === 'Enter' && (e.metaKey || e.altKey) && !e.isComposing) {
+      // Cmd+Enter adds .com, Alt+Enter opens in a new tab. A highlighted suggestion keeps its own address.
+      e.preventDefault();
+      const text = sel >= 0 && suggestions[sel] ? suggestions[sel].url : e.metaKey ? dotCom(addr.trim()) : addr;
+      suggestions = [];
+      suggestSeq++;
+      sel = -1;
+      if (e.altKey) {
+        editing = false;
+        addr = current?.url ?? '';
+        call('new_tab', { url: text });
+      } else {
+        submitted = true;
+        open(text);
+      }
+      return;
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && e.shiftKey && sel >= 0 && suggestions[sel]?.kind === 'history') {
+      e.preventDefault();
+      forget(suggestions[sel]);
+      return;
+    }
     if (e.key === 'Escape') {
       if (loading && !suggestions.length) nav('stop_load'); // a first Esc closes the list; with none open it stops the load
       editing = false;
@@ -688,6 +731,7 @@
         <input
           class:idle={!focused}
           aria-label="Address"
+          data-rows={suggestions.length}
           placeholder="Search or enter website name"
           spellcheck="false"
           autocomplete="off"
@@ -710,6 +754,10 @@
           }}
           oninput={typed}
           onkeydown={keys}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            call('addr_menu', { x: e.clientX, y: e.clientY });
+          }}
         />
       </form>
       {#if !focused && shown}
@@ -731,7 +779,7 @@
               <!-- mousedown, not click: the address bar must not lose focus first -->
               <button onmousedown={(e) => { e.preventDefault(); pick(s); }}>
                 <span class="k" title={s.kind} aria-label={s.kind}>
-                  {#if s.kind === 'tab'}{@render icon('M2 4.5h12v8H2zM2 4.5l2-2h3l1 2')}{:else if s.kind === 'bookmark'}{@render icon('M4 2h8v12l-4-3-4 3z')}{:else}{@render icon('M8 3a5 5 0 1 0 0 10A5 5 0 0 0 8 3zM8 5.5V8l2 1.5')}{/if}
+                  {#if s.kind === 'tab'}{@render icon('M2 4.5h12v8H2zM2 4.5l2-2h3l1 2')}{:else if s.kind === 'bookmark'}{@render icon('M4 2h8v12l-4-3-4 3z')}{:else if s.kind === 'search'}{@render icon('M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM10.5 10.5L14 14')}{:else}{@render icon('M8 3a5 5 0 1 0 0 10A5 5 0 0 0 8 3zM8 5.5V8l2 1.5')}{/if}
                 </span>
                 <span class="t">{s.title || s.url}</span>
                 <span class="u">{s.url}</span>

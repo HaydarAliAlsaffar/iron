@@ -827,6 +827,9 @@ pub fn pw_popup(app: &AppHandle, x: f64, y: f64) -> Result<(), String> {
 
 pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
     use crate::tabs;
+    if crate::addrmenu::claims(id) {
+        return crate::addrmenu::run(app, id);
+    }
     #[cfg(target_os = "macos")]
     {
         if id.starts_with("pw:") {

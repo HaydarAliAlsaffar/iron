@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-addr-menu"
+description = "Enables the addr_menu command without any pre-configured scope."
+commands.allow = ["addr_menu"]
+
+[[permission]]
+identifier = "deny-addr-menu"
+description = "Denies the addr_menu command without any pre-configured scope."
+commands.deny = ["addr_menu"]

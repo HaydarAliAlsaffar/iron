@@ -2,6 +2,7 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod addrmenu;
 mod agent;
 mod agent_dev;
 mod agent_tools;
@@ -27,6 +28,7 @@ mod hidden;
 mod history;
 mod home;
 mod ipc_guard;
+mod keywords;
 mod links;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -95,7 +97,7 @@ async fn new_tab(webview: Webview, url: Option<String>) -> Result<u32, String> {
     match url {
         Some(s) => {
             applinks::real_input(); // Ali opened it (a tile, a bookmark): it may ask once with no click
-            tabs::open(webview.app_handle(), nav::parse_input(&s)?)
+            tabs::open(webview.app_handle(), keywords::parse(webview.app_handle(), &s)?)
         }
         None => tabs::open_home(webview.app_handle()),
     }
@@ -170,7 +172,7 @@ async fn navigate(webview: Webview, id: u32, input: String) -> Result<(), String
     if let Some(r) = applinks::typed(webview.app_handle(), id, &input) {
         return r;
     }
-    tabs::navigate(webview.app_handle(), id, nav::parse_input(&input)?)
+    tabs::navigate(webview.app_handle(), id, keywords::parse(webview.app_handle(), &input)?)
 }
 
 #[tauri::command]
@@ -244,10 +246,13 @@ async fn list_history(webview: Webview, query: Option<String>) -> Result<Vec<his
 }
 
 #[tauri::command]
-async fn delete_history(webview: Webview, id: i64) -> Result<(), String> {
+async fn delete_history(webview: Webview, id: i64, url: Option<String>) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
     check_id(id)?;
-    history::delete_entry(webview.app_handle(), id)
+    if url.as_ref().is_some_and(|u| u.len() > nav::MAX_INPUT) {
+        return Err("address too long".into());
+    }
+    history::delete_entry(webview.app_handle(), id, url)
 }
 
 #[tauri::command]
@@ -613,6 +618,19 @@ async fn pw_pair_cancel(webview: Webview, id: u64) -> Result<(), String> {
     confirm::pair_cancel(id)
 }
 
+/// Right-click in the address field: Iron's native menu (Cut, Copy, Paste, Paste and Go, Select All).
+#[tauri::command]
+async fn addr_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    #[cfg(target_os = "macos")]
+    return addrmenu::popup(webview.app_handle(), x, y);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        Err("Not available on Windows yet.".into())
+    }
+}
+
 /// The key button: Iron's native key menu for the active tab (its ASCII host, Fill Password, Lock
 /// Passwords). Opening it runs nothing on the page; only a click on Fill Password starts a fill.
 #[tauri::command]
@@ -779,7 +797,7 @@ fn main() {
             suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,
-            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close,
+            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, sync_app::sync_check, sync_app::sync_check_apply
         ])
         .menu(menu::build)

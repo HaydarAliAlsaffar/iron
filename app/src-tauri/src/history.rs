@@ -83,6 +83,15 @@ pub fn delete(c: &Connection, id: i64) -> rusqlite::Result<usize> {
     c.execute("DELETE FROM history WHERE id = ?1", [id])
 }
 
+/// Delete row `id`, and with `url` only if the row still has that address (ids can be reused after a
+/// delete, so a list that is a little old must not remove a newer page).
+pub fn delete_matching(c: &Connection, id: i64, url: Option<&str>) -> rusqlite::Result<usize> {
+    match url {
+        Some(u) => c.execute("DELETE FROM history WHERE id = ?1 AND url = ?2", params![id, u]),
+        None => delete(c, id),
+    }
+}
+
 pub fn clear(c: &Connection) -> rusqlite::Result<usize> {
     c.execute("DELETE FROM history", [])
 }
@@ -90,7 +99,7 @@ pub fn clear(c: &Connection) -> rusqlite::Result<usize> {
 pub enum Job {
     Visit { url: String },
     Title { url: String, title: String },
-    Delete { id: i64, done: Sender<Result<(), String>> },
+    Delete { id: i64, url: Option<String>, done: Sender<Result<(), String>> },
     Clear { done: Sender<Result<(), String>> },
     /// Answered once every job before it has been applied.
     Flush { done: Sender<()> },
@@ -129,7 +138,7 @@ fn queue(app: &AppHandle) -> &'static SyncSender<Job> {
             db.run(|c| match job {
                 Job::Visit { url } => record(c, url, "", now_ms()),
                 Job::Title { url, title } => set_title(c, url, title),
-                Job::Delete { id, .. } => delete(c, *id).map(|_| ()),
+                Job::Delete { id, url, .. } => delete_matching(c, *id, url.as_deref()).map(|_| ()),
                 Job::Clear { .. } => clear(c).map(|_| ()),
                 Job::Flush { .. } => Ok(()),
             })
@@ -158,9 +167,9 @@ pub fn title(app: &AppHandle, url: &str, title: &str) {
 }
 
 /// Delete one row, in order with the visits. Waits for the worker.
-pub fn delete_entry(app: &AppHandle, id: i64) -> Result<(), String> {
+pub fn delete_entry(app: &AppHandle, id: i64, url: Option<String>) -> Result<(), String> {
     let (done, rx) = channel();
-    queue(app).send(Job::Delete { id, done }).map_err(|_| "history is shutting down".to_string())?;
+    queue(app).send(Job::Delete { id, url, done }).map_err(|_| "history is shutting down".to_string())?;
     rx.recv().map_err(|_| "history is shutting down".to_string())?
 }
 
@@ -283,6 +292,7 @@ mod tests {
         assert_eq!(list(&c, "%").unwrap().len(), 1, "% is plain text, not a wildcard");
         assert_eq!(list(&c, "'; DROP TABLE history;--").unwrap().len(), 0);
         let id = list(&c, "rust").unwrap()[0].id;
+        assert_eq!(delete_matching(&c, id, Some("https://other.test/")).unwrap(), 0, "id with another address");
         assert_eq!(delete(&c, id).unwrap(), 1);
         assert_eq!(delete(&c, id).unwrap(), 0);
         assert_eq!(list(&c, "").unwrap().len(), 1);
