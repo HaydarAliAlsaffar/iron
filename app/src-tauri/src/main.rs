@@ -47,6 +47,7 @@ mod overlay;
 mod session;
 mod shield;
 mod sitezoom;
+mod favicon;
 mod sleep;
 mod suggest;
 mod sync;
@@ -138,6 +139,20 @@ fn tab_guard_ui(webview: &Webview, id: u32) -> Result<(), String> {
 async fn close_tab(webview: Webview, id: u32) -> Result<(), String> {
     tab_guard(&webview, id)?;
     tabs::close(webview.app_handle(), id)
+}
+
+/// Drag a tab to a new place in the strip (the chrome's drop).
+#[tauri::command]
+async fn move_tab(webview: Webview, id: u32, index: usize) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::move_tab(webview.app_handle(), id, index)
+}
+
+/// The picture of a site icon (a data URL), for a host a tab's `fav` named.
+#[tauri::command]
+async fn favicon(webview: Webview, host: String) -> Result<Option<String>, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(favicon::data_url(webview.app_handle(), &host))
 }
 
 #[tauri::command]
@@ -760,7 +775,7 @@ fn main() {
     let mut app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
-            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
+            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
             suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,

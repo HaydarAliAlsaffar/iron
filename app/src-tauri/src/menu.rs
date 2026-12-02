@@ -40,6 +40,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("prev_tab_alt", "Previous Tab", "CmdOrCtrl+Alt+Left", true),
     ("next_tab_ctrl", "Next Tab", "Ctrl+PageDown", true),
     ("prev_tab_ctrl", "Previous Tab", "Ctrl+PageUp", true),
+    ("move_tab_left", "Move Tab Left", "CmdOrCtrl+Shift+PageUp", true),
+    ("move_tab_right", "Move Tab Right", "CmdOrCtrl+Shift+PageDown", true),
     ("tab_1", "Tab 1", "CmdOrCtrl+1", true),
     ("tab_2", "Tab 2", "CmdOrCtrl+2", true),
     ("tab_3", "Tab 3", "CmdOrCtrl+3", true),
@@ -227,7 +229,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 app,
                 "Tabs",
                 &[
-                    "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "next_tab_tab", "prev_tab_tab", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
+                    "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "next_tab_tab", "prev_tab_tab", "move_tab_left", "move_tab_right", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
                     "tab_6", "tab_7", "tab_8", "tab_last",
                 ],
             )?,
@@ -934,6 +936,8 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "forward" | "forward_alt" => tabs::on_active(app, tabs::forward),
         "next_tab" | "next_tab_alt" | "next_tab_ctrl" | "next_tab_tab" => tabs::step(app, 1),
         "prev_tab" | "prev_tab_alt" | "prev_tab_ctrl" | "prev_tab_tab" => tabs::step(app, -1),
+        "move_tab_left" => tabs::move_active(app, -1),
+        "move_tab_right" => tabs::move_active(app, 1),
         "tab_last" => tabs::nth(app, None),
         _ => match id.strip_prefix("tab_").and_then(|n| n.parse::<usize>().ok()) {
             Some(n) if (1..=8).contains(&n) => tabs::nth(app, Some(n - 1)),

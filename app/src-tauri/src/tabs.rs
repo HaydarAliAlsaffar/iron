@@ -131,6 +131,9 @@ pub struct Tab {
     pub home: bool,
     /// The shield mode of the tab's site (off, light or full). Filled in by `snapshot`, never stored.
     pub mode: &'static str,
+    /// The host whose site icon Iron holds (the chrome asks `favicon` for the picture), or empty.
+    /// Filled in by `snapshot`, never stored.
+    pub fav: String,
     /// The video a "Video stuck?" bar waits on (see watchdog.rs). Filled in by `snapshot`, never stored.
     pub stall: Option<String>,
     // How many page commits this tab has had (see `watch`). Sent as `doc`: it changes with every new
@@ -275,7 +278,7 @@ pub struct Tab {
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -404,6 +407,7 @@ pub fn snapshot(app: &AppHandle) -> Snapshot {
     let mut s = with(app, |i| Snapshot { tabs: i.tabs.iter().filter(|t| !t.hidden).cloned().collect(), active: i.active, hidden: i.tabs.iter().filter(|t| t.hidden).count() });
     for t in &mut s.tabs {
         t.mode = crate::shield::mode_of_url(app, &t.url);
+        t.fav = crate::favicon::has(app, &t.url).unwrap_or_default();
         t.stall = crate::watchdog::pending(app, t.id);
         // Selftest control "oneside": one sidebar for every tab, as before 01/12/26.
         if crate::claude::side_control("oneside") {
@@ -1993,6 +1997,9 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 if !hidden && !quiet {
                     crate::history::visit(wv.app_handle(), &url);
                 }
+                if !hidden {
+                    crate::favicon::committed(wv.app_handle(), &url);
+                }
                 // Clicks from before this page may no longer start a download.
                 crate::downloads::committed(wv.app_handle(), wv.label());
                 crate::shield::committed(wv.app_handle(), wv.label(), &url);
@@ -2821,7 +2828,14 @@ pub fn session_snapshot(app: &AppHandle) -> crate::session::Session {
     // Local pages are never saved, so never restored.
     let kept = |t: &&Tab| !t.hidden && t.file.is_none();
     with(app, |i| crate::session::Session {
-        tabs: i.tabs.iter().filter(kept).map(saved_addr).collect(),
+        tabs: {
+            let mut ts: Vec<&Tab> = i.tabs.iter().filter(kept).collect();
+            // Selftest control "sessionsort": the file keeps tabs in the order they were made.
+            if crate::favicon::control("sessionsort") {
+                ts.sort_by_key(|t| t.id);
+            }
+            ts.into_iter().map(saved_addr).collect()
+        },
         active: i.active.and_then(|a| i.tabs.iter().filter(kept).position(|t| t.id == a)).unwrap_or(0),
         closed: i.closed.iter().map(|c| c.1.clone()).collect(),
     })
@@ -3344,6 +3358,38 @@ pub fn step(app: &AppHandle, delta: i32) -> Result<(), String> {
     let n = s.tabs.len() as i32;
     let at = s.tabs.iter().position(|t| Some(t.id) == s.active).ok_or("no tabs")? as i32;
     show_only(app, s.tabs[(at + delta).rem_euclid(n) as usize].id)
+}
+
+/// Put tab `id` at place `index` of the tab strip (0 is the first; past the end means last). Hidden
+/// pages are not in the strip and keep their own places. The session file follows the list order.
+fn move_locked(app: &AppHandle, id: u32, index: usize) -> Result<(), String> {
+    with(app, |i| {
+        let shown: Vec<usize> = i.tabs.iter().enumerate().filter(|(_, t)| !t.hidden).map(|(n, _)| n).collect();
+        let from = shown.iter().position(|&n| i.tabs[n].id == id).ok_or("no such tab")?;
+        let dest = shown[index.min(shown.len() - 1)];
+        let tab = i.tabs.remove(shown[from]);
+        i.tabs.insert(dest, tab);
+        Ok::<(), String>(())
+    })?;
+    push(app);
+    Ok(())
+}
+
+pub fn move_tab(app: &AppHandle, id: u32, index: usize) -> Result<(), String> {
+    let _op = op_lock(app);
+    move_locked(app, id, index)
+}
+
+/// Move the active tab one place left (-1) or right (1). The ends stay put (no wrap, like Chrome).
+pub fn move_active(app: &AppHandle, delta: i32) -> Result<(), String> {
+    let _op = op_lock(app);
+    let s = snapshot(app);
+    let at = s.tabs.iter().position(|t| Some(t.id) == s.active).ok_or("no tabs")?;
+    let to = at as i32 + delta;
+    if to < 0 || to >= s.tabs.len() as i32 {
+        return Ok(());
+    }
+    move_locked(app, s.tabs[at].id, to as usize)
 }
 
 /// Make tab number `n` (0 is the first) active. `None` means the last tab.

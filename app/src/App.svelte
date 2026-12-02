@@ -19,7 +19,7 @@
   import Home from './Home.svelte';
   import { hostOf } from './util';
 
-  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean };
+  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean };
   type Suggestion = { kind: 'tab' | 'bookmark' | 'history'; url: string; title: string; tab_id: number | null };
   type Bookmark = { id: number; url: string; title: string };
   type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
@@ -159,6 +159,33 @@
     }
     if (!editing) addr = url;
   });
+
+  // Site icons: Rust names the host (`fav`), the picture is asked for once per host. Only hosts that an
+  // open tab uses are kept: a host nobody shows is dropped, so a page cannot fill this with pictures.
+  let icons = $state<Record<string, string>>({});
+  const askedIcons = new Set<string>();
+  $effect(() => {
+    const live = new Set(snap.tabs.map((t) => t.fav).filter(Boolean));
+    for (const host of askedIcons) {
+      if (!live.has(host)) {
+        askedIcons.delete(host);
+        delete icons[host];
+      }
+    }
+    for (const host of live) {
+      if (askedIcons.has(host)) continue;
+      askedIcons.add(host);
+      invoke<string | null>('favicon', { host }).then((u) => { if (u && askedIcons.has(host)) icons[host] = u; }, () => {});
+    }
+  });
+
+  // Drag a tab chip to reorder: the drop sends the place it landed on.
+  let dragId = $state<number | null>(null);
+  let overId = $state<number | null>(null);
+  function dropOn(i: number) {
+    if (dragId !== null) call('move_tab', { id: dragId, index: i });
+    dragId = overId = null;
+  }
 
   async function call(cmd: string, args: Record<string, unknown> = {}) {
     try {
@@ -524,10 +551,28 @@
 <svelte:window bind:innerWidth={winW} ondblclick={(e) => { if (e.button === 0 && (e.target as HTMLElement | null)?.getAttribute?.('data-tauri-drag-region') === '') call('title_double_click'); }} />
 
 <nav class="tabbar" aria-label="Tabs" data-tauri-drag-region>
-  {#each snap.tabs as t (t.id)}
-    <div class="tab" class:active={t.id === snap.active} class:agent={t.agent} class:asleep={t.asleep} title={t.asleep ? `Sleeping: ${t.url}` : t.url} transition:slide={{ axis: 'x', duration: T(250), easing: quintOut }}>
+  {#each snap.tabs as t, i (t.id)}
+    <div
+      class="tab"
+      role="presentation"
+      class:active={t.id === snap.active}
+      class:agent={t.agent}
+      class:asleep={t.asleep}
+      class:dragging={t.id === dragId}
+      class:overl={overId === t.id && dragId !== t.id && snap.tabs.findIndex((x) => x.id === dragId) > i}
+      class:overr={overId === t.id && dragId !== t.id && snap.tabs.findIndex((x) => x.id === dragId) < i}
+      title={t.asleep ? `Sleeping: ${t.url}` : t.url}
+      draggable="true"
+      ondragstart={(e) => { dragId = t.id; if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('application/x-iron-tab', String(t.id)); } }}
+      ondragover={(e) => { if (dragId === null) return; e.preventDefault(); overId = t.id; }}
+      ondrop={(e) => { e.preventDefault(); dropOn(i); }}
+      ondragend={() => (dragId = overId = null)}
+      onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
+      onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); call('close_tab', { id: t.id }); } }}
+      transition:slide={{ axis: 'x', duration: T(250), easing: quintOut }}
+    >
       <button class="pick" onclick={() => call('switch_tab', { id: t.id })} oncontextmenu={(e) => { e.preventDefault(); call('tab_menu', { id: t.id, x: e.clientX, y: e.clientY }); }}>
-        <span class="fav">{#if t.asleep}{@render icon('M12.5 9.5A5.5 5.5 0 1 1 6.5 3.5a4.5 4.5 0 0 0 6 6z')}{:else}{@render icon('M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14C6.2 12.3 5.4 10.3 5.4 8S6.2 3.7 8 2z')}{/if}</span>
+        <span class="fav">{#if t.asleep}{@render icon('M12.5 9.5A5.5 5.5 0 1 1 6.5 3.5a4.5 4.5 0 0 0 6 6z')}{:else if t.fav && icons[t.fav]}<img class="ico" src={icons[t.fav]} alt="" draggable="false" />{:else}{@render icon('M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14C6.2 12.3 5.4 10.3 5.4 8S6.2 3.7 8 2z')}{/if}</span>
         <span class="tt">{t.title || (t.lazy ? 'Not loaded' : t.loaded ? '(no title)' : 'Loading...')}</span>
       </button>
       <button class="close" aria-label="Close tab" onclick={() => call('close_tab', { id: t.id })}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button>
@@ -779,6 +824,11 @@
   .pick { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 6px; padding: 0 4px 0 8px; text-align: left; }
   .tab:hover .pick, .tab.active .pick { background: none; }
   .fav { flex: none; width: 16px; height: 16px; color: var(--text-2); opacity: 0.7; }
+  .fav:has(.ico) { opacity: 1; }
+  .ico { display: block; width: 16px; height: 16px; object-fit: contain; }
+  .tab.dragging { opacity: 0.5; }
+  .tab.overl { box-shadow: inset 2px 0 0 var(--accent); }
+  .tab.overr { box-shadow: inset -2px 0 0 var(--accent); }
   .tt { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tab.active .tt { font-weight: 500; }
   .tab.asleep .tt { opacity: 0.6; }

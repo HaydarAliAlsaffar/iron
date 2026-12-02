@@ -191,6 +191,29 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         sleep(Duration::from_millis(3000));
         return s.write_all(&body[body.len() / 2..]);
     }
+    // QoL batch C1: site icons. `kind` picks what comes back; the default is a good PNG (404 under the
+    // `noicon` control). Raw bytes, so it answers before the text routes.
+    if path == "/favicon.ico" {
+        ICON_HITS.fetch_add(1, Ordering::SeqCst);
+        let kind = param(query, "kind").unwrap_or_default();
+        let kind = if kind.is_empty() && crate::favicon::control("noicon") { "missing".to_string() } else { kind };
+        let (status, ctype, body): (&str, &str, Vec<u8>) = match kind.as_str() {
+            "svg" => ("200", "image/svg+xml", b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec()),
+            "big" => ("200", "image/png", [&TEST_PNG[..], &vec![0u8; 70_000][..]].concat()),
+            "html" => ("200", "image/x-icon", b"<!doctype html><title>not an icon</title>".to_vec()),
+            "missing" => ("404", "text/plain", b"nope".to_vec()),
+            "huge" => ("200", "image/png", {
+                let mut b = TEST_PNG.to_vec();
+                b[16..24].copy_from_slice(&[0, 0, 0x40, 0, 0, 0, 0x40, 0]); // 16384 x 16384
+                b
+            }),
+            "redir" => ("302", "text/plain", Vec::new()),
+            _ => ("200", "image/png", TEST_PNG.to_vec()),
+        };
+        let location = if kind == "redir" { format!("Location: {}\r\n", fx.url("127.0.0.1", "/favicon.ico?kind=ok")) } else { String::new() };
+        s.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{location}Connection: close\r\n\r\n", body.len()).as_bytes())?;
+        return s.write_all(&body);
+    }
     let mut extra = String::new();
     let mut ctype = "text/html";
     let mut cache = "no-store";
@@ -632,6 +655,8 @@ const ATTACK_JS: &str = r#"
     ["new_tab", { url: pwn }],
     ["close_tab", { id: victim }],
     ["switch_tab", { id: victim }],
+    ["move_tab", { id: victim, index: 0 }],
+    ["favicon", { host: "example.com" }],
     ["navigate", { id: victim, input: pwn }],
     ["go_back", { id: victim }],
     ["go_forward", { id: victim }],
@@ -972,6 +997,8 @@ const ATTACKED: &[&str] = &[
     "reopen_closed_tab",
     "close_tab",
     "switch_tab",
+    "move_tab",
+    "favicon",
     "navigate",
     "go_back",
     "go_forward",
@@ -1034,6 +1061,21 @@ const ATTACKED: &[&str] = &[
 ];
 const CHANNEL_FETCH: &str = "plugin:__TAURI_CHANNEL__|fetch";
 
+/// Is `msg` Tauri's refusal of `cmd` by the ACL? Older builds said `error: Command <cmd> not allowed by ACL`.
+/// Tauri 2.12 says `error: <name> not allowed on window "<window>", webview "<label>", URL: ...` (the
+/// command is not in the webview's capability) or `error: <name> not allowed. Permissions associated
+/// with this command: ...` (a core plugin command); a plugin command's name is `plugin.command`
+/// (`plugin:app|version` is `app.version`). All of them mean the call never reached the command.
+/// Any other error is not a refusal.
+fn acl_refused(cmd: &str, msg: &str) -> bool {
+    let name = cmd.strip_prefix("plugin:").map_or_else(|| cmd.to_string(), |c| c.replace('|', "."));
+    if msg == format!("error: Command {cmd} not allowed by ACL") {
+        return true;
+    }
+    let Some(rest) = msg.strip_prefix(&format!("error: {name} not allowed")) else { return false };
+    rest.strip_prefix(" on window \"").is_some_and(|r| r.contains("\", webview \"")) || rest.starts_with(". Permissions associated with this command: ")
+}
+
 fn all_denied(r: &Value) -> Result<String, String> {
     let res = r["results"].as_object().ok_or("report has no results")?;
     for (cmd, v) in res {
@@ -1041,8 +1083,7 @@ fn all_denied(r: &Value) -> Result<String, String> {
     }
     let mut bad = vec![];
     for &cmd in ATTACKED {
-        let want = format!("error: Command {cmd} not allowed by ACL");
-        if res.get(cmd).and_then(Value::as_str) != Some(want.as_str()) {
+        if !res.get(cmd).and_then(Value::as_str).is_some_and(|m| acl_refused(cmd, m)) {
             bad.push(cmd.to_string());
         }
     }
@@ -1659,6 +1700,8 @@ impl Run {
             ("prev_tab_alt", "CmdOrCtrl+Alt+Left"),
             ("next_tab_ctrl", "Ctrl+PageDown"),
             ("prev_tab_ctrl", "Ctrl+PageUp"),
+            ("move_tab_left", "CmdOrCtrl+Shift+PageUp"),
+            ("move_tab_right", "CmdOrCtrl+Shift+PageDown"),
             ("tab_1", "CmdOrCtrl+1"),
             ("tab_2", "CmdOrCtrl+2"),
             ("tab_3", "CmdOrCtrl+3"),
@@ -4610,6 +4653,12 @@ const CIC_READ: &str = r##"<!doctype html><meta charset="utf-8"><title>cicread</
 </div>"##;
 
 /// Batch 4: the fixture's root (`/`) redirects to /page?n=home (the fill line's reset to the root).
+/// QoL batch C1: how many times the fixture's /favicon.ico was asked for.
+static ICON_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A 16 by 16 red PNG.
+const TEST_PNG: [u8; 82] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0xF3, 0xFF, 0x61, 0x00, 0x00, 0x00, 0x19, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x9F, 0x12, 0xCC, 0x30, 0x6A, 0xC0, 0xA8, 0x01, 0xA3, 0x06, 0x0C, 0x17, 0x03, 0x00, 0x30, 0xC4, 0xFE, 0x10, 0x1C, 0x27, 0xE4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
 static ROOT_REDIR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // CiC round 4: javascript_tool and the console and request recorder. `pw=1` fills the password
@@ -5158,7 +5207,7 @@ impl Run {
             .iter()
             .filter(|(k, v)| {
                 let cmd = k.split(' ').next().unwrap_or("");
-                v.as_str() != Some(format!("error: Command {cmd} not allowed by ACL").as_str())
+                !v.as_str().is_some_and(|m| acl_refused(cmd, m))
             })
             .map(|(k, v)| format!("{k}: {v}"))
             .collect();
@@ -12493,6 +12542,15 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only the QoL batch C tests, tab icons, drag and middle-click (IRON_ONLY_QOLC=1; IRON_QOLC_CONTROL=<name> fails one line).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_QOLC").is_some() {
+            run.qol_c();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the sidebar-per-tab tests (IRON_ONLY_SIDETAB=1).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_SIDETAB").is_some() {
@@ -12623,6 +12681,13 @@ pub fn spawn(app: AppHandle) {
         }
 
         run.remote_attack(victim);
+        // Developer shortcut: only the ACL attack group (IRON_ONLY_ATTACK=1).
+        if std::env::var_os("IRON_ONLY_ATTACK").is_some() {
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         run.tab_nav_policy();
         sleep(Duration::from_millis(900));
         let r = run.window_open_no_gesture();
@@ -12717,6 +12782,8 @@ pub fn spawn(app: AppHandle) {
         run.claude_act();
         #[cfg(target_os = "macos")]
         run.side_tabs();
+        #[cfg(target_os = "macos")]
+        run.qol_c();
         #[cfg(target_os = "macos")]
         run.headless();
         #[cfg(target_os = "macos")]
@@ -13092,7 +13159,7 @@ impl Run {
         }
         // ...and the chrome cannot call the popover's own commands (the chrome reports what it got as a bookmark).
         let prefix = self.fx.url("127.0.0.1", "/page?n=ovl-acl-");
-        self.chrome_eval(&format!("window.__TAURI_INTERNALS__.invoke('overlay_state').then(() => 'ran', (e) => (String(e).includes('not allowed by ACL') ? 'acl' : 'other')).then((r) => window.__TAURI_INTERNALS__.invoke('add_bookmark', {{ url: '{prefix}' + r, title: 'selftest' }}))"))?;
+        self.chrome_eval(&format!("window.__TAURI_INTERNALS__.invoke('overlay_state').then(() => 'ran', (e) => (/^Command overlay_state not allowed by ACL|^overlay_state not allowed on window .[^.]*., webview ./.test(String(e)) ? 'acl' : 'other')).then((r) => window.__TAURI_INTERNALS__.invoke('add_bookmark', {{ url: '{prefix}' + r, title: 'selftest' }}))"))?;
         let marks = self.take_marks(&prefix);
         self.chrome_eval("window.__TAURI_INTERNALS__.invoke('overlay_hide')")?;
         wait(|| !crate::overlay::is_on());
@@ -15012,7 +15079,7 @@ impl Run {
         let r = self.fx.report("bacl").ok_or(format!("the page did not report ({got})"))?;
         let bad: Vec<String> = ["agent_borrows", "agent_revoke"]
             .iter()
-            .filter(|c| r["results"][**c].as_str() != Some(&format!("error: Command {c} not allowed by ACL")))
+            .filter(|c| !r["results"][**c].as_str().is_some_and(|m| acl_refused(c, m)))
             .map(|c| format!("{c}: {:?}", r["results"][*c]))
             .collect();
         if bad.is_empty() {
@@ -16358,7 +16425,7 @@ impl Run {
         let _ = tabs::close(&self.app, id);
         let r = self.fx.report("pwacl").ok_or(format!("the page did not report ({got})"))?;
         let cmds = ["pw_pair_code", "pw_pair_cancel", "pw_lock", "pw_menu", "pw_pick", "pw_pick_cancel", "pw_save", "pw_save_no", "pw_status"];
-        let bad: Vec<String> = cmds.iter().filter(|c| r["results"][**c].as_str() != Some(&format!("error: Command {c} not allowed by ACL"))).map(|c| format!("{c}: {:?}", r["results"][*c])).collect();
+        let bad: Vec<String> = cmds.iter().filter(|c| !r["results"][**c].as_str().is_some_and(|m| acl_refused(c, m))).map(|c| format!("{c}: {:?}", r["results"][*c])).collect();
         if bad.is_empty() {
             Ok(format!("all {} refused by Tauri's ACL", cmds.len()))
         } else {
@@ -22830,7 +22897,7 @@ impl Run {
         let own = if own.is_empty() { "no answer".to_string() } else { own };
         let own_ok = no_tab && !own.ends_with("resp ok");
         // Page world: the page's own Tauri object, refused by the ACL exactly like any page.
-        let page_ok = page == "error: Command list_tabs not allowed by ACL";
+        let page_ok = acl_refused("list_tabs", &page);
         if both && own_ok && page_ok {
             Ok(format!("iron-user (new_tab, no key): '{own}', no tab opened; page-world user script (list_tabs): '{page}'"))
         } else {
@@ -24887,5 +24954,260 @@ impl Run {
         grants::TEST_LEVELS.lock().unwrap().clear();
         agent::stop();
         res
+    }
+}
+
+// QoL batch C (02/12/26): site icons on tabs, drag to reorder, middle-click closes. Each line has a
+// negative control in IRON_QOLC_CONTROL: `noicon`, `refetch`, `nosniff`, `nomove`, `sessionsort`,
+// `nodrop`, `button0`.
+#[cfg(target_os = "macos")]
+impl Run {
+    fn qol_c(&mut self) {
+        crate::favicon::TEST_HTTP.store(true, Ordering::SeqCst);
+        let mut made: Vec<u32> = vec![];
+        let r = self.qolc_icon(&mut made);
+        self.report("tab icons: a tab on a host that serves /favicon.ico gets it, and the chrome draws it as an image in the tab's icon slot (IRON_QOLC_CONTROL=noicon fails it)", r);
+        let r = self.qolc_cached(&mut made);
+        self.report("tab icons: a second page and a reload on the same host start no new fetch (IRON_QOLC_CONTROL=refetch fails it)", r);
+        let r = self.qolc_hostile();
+        self.report("tab icons: an SVG with script, a 70 KB image, an HTML page called an icon and a 404 are all refused; a closed port is just unreachable (IRON_QOLC_CONTROL=nosniff fails it)", r);
+        let r = self.qolc_redirect();
+        self.report("tab icons: a 302 from /favicon.ico gives no icon and is not followed (one request) (IRON_QOLC_CONTROL=redirect fails it)", r);
+        let r = self.qolc_loopback();
+        self.report("tab icons: a name that resolves to 127.0.0.1 is never connected to (the fixture sees no request) (IRON_QOLC_CONTROL=nofilter fails it)", r);
+        let r = self.qolc_huge();
+        self.report("tab icons: a PNG that says 16384 x 16384 is refused before it is kept (IRON_QOLC_CONTROL=nodims fails it)", r);
+        let r = self.qolc_cap();
+        self.report("tab icons: after saving more hosts than the cap, the table and the host map stay at the cap (IRON_QOLC_CONTROL=nocap fails it)", r);
+        let (r, ids) = self.qolc_move(&mut made);
+        self.report("tab order: move_tab puts a tab at a place, past the end means last, an unknown tab is refused, and move_active steps one place (IRON_QOLC_CONTROL=nomove fails it)", r);
+        let r = self.qolc_session(&ids);
+        self.report("tab order: the session file holds the tabs in the strip's order, not the order they were made (IRON_QOLC_CONTROL=sessionsort fails it)", r);
+        let r = self.qolc_drag(&mut made);
+        self.report("tab order: dragging a tab chip and dropping it on another moves it in the strip (IRON_QOLC_CONTROL=nodrop fails it)", r);
+        let r = self.qolc_middle(&mut made);
+        self.report("tab close: a middle-button click on a tab chip closes that tab; a right-button one does not (IRON_QOLC_CONTROL=button0 fails it)", r);
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+        crate::favicon::TEST_HTTP.store(false, Ordering::SeqCst);
+    }
+
+    /// Run a test in the chrome and ask whether `cond` (a JS expression) holds, up to 6 tries 0.4 s apart.
+    fn qolc_probe(&self, tag: &str, cond: &str) -> Result<bool, String> {
+        let prefix = self.fx.url("127.0.0.1", &format!("/page?n=qolc-{tag}-"));
+        for _ in 0..6 {
+            self.chrome_eval(&format!("(() => {{ let yes = false; try {{ yes = {cond}; }} catch (e) {{}} window.__TAURI_INTERNALS__.invoke('add_bookmark', {{ url: '{prefix}' + (yes ? 'yes' : 'no'), title: 'selftest' }}); }})()"))?;
+            if self.take_marks(&prefix).first().is_some_and(|m| m == "yes") {
+                return Ok(true);
+            }
+            sleep(Duration::from_millis(400));
+        }
+        Ok(false)
+    }
+
+    fn qolc_icon(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.basics_tab("qc1", "/page")?;
+        made.push(id);
+        if !wait(|| tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.fav == "127.0.0.1")) {
+            return Err(format!("the tab list never named an icon host (fetches {}, fixture hits {})", crate::favicon::FETCHES.load(Ordering::SeqCst), ICON_HITS.load(Ordering::SeqCst)));
+        }
+        let cond = "(() => { const t = [...document.querySelectorAll('.tabbar .tab')].find((e) => e.title.includes('n=qc1')); const im = t && t.querySelector('img.ico'); return !!im && im.src.startsWith('data:image/png;base64,') && im.naturalWidth === 16; })()";
+        if !self.qolc_probe("icon", cond)? {
+            return Err("the chrome has no 16 px png <img> in that tab's icon slot".into());
+        }
+        Ok(format!("fetches {}, fixture hits {}", crate::favicon::FETCHES.load(Ordering::SeqCst), ICON_HITS.load(Ordering::SeqCst)))
+    }
+
+    fn qolc_cached(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let (f0, h0) = (crate::favicon::FETCHES.load(Ordering::SeqCst), ICON_HITS.load(Ordering::SeqCst));
+        if f0 == 0 {
+            return Err("no fetch had happened before this line".into());
+        }
+        let id = self.basics_tab("qc2", "/page")?;
+        made.push(id);
+        let first = made[0];
+        tabs::reload(&self.app, first)?;
+        sleep(Duration::from_millis(1800));
+        let (f1, h1) = (crate::favicon::FETCHES.load(Ordering::SeqCst), ICON_HITS.load(Ordering::SeqCst));
+        if f1 != f0 || h1 != h0 {
+            return Err(format!("fetches {f0} -> {f1}, fixture hits {h0} -> {h1}"));
+        }
+        Ok(format!("still {f1} fetch, {h1} fixture hit (the new tab {id} and a reload of {first} made none)"))
+    }
+
+    fn qolc_hostile(&self) -> Result<String, String> {
+        let get = |q: &str| crate::favicon::fetch_for_test(&self.fx.url("127.0.0.1", &format!("/favicon.ico?kind={q}")));
+        let got: Vec<&str> = ["ok", "svg", "big", "html", "missing"].iter().map(|k| get(k)).collect();
+        let closed = crate::favicon::fetch_for_test("http://127.0.0.1:9/favicon.ico");
+        if got != ["icon", "none", "none", "none", "none"] || closed != "unreachable" {
+            return Err(format!("ok/svg/big/html/missing gave {got:?}, a closed port gave {closed}"));
+        }
+        Ok(format!("{got:?}, closed port {closed}"))
+    }
+
+    fn qolc_redirect(&self) -> Result<String, String> {
+        let h0 = ICON_HITS.load(Ordering::SeqCst);
+        let got = crate::favicon::fetch_for_test(&self.fx.url("127.0.0.1", "/favicon.ico?kind=redir"));
+        let hits = ICON_HITS.load(Ordering::SeqCst) - h0;
+        if got != "none" || hits != 1 {
+            return Err(format!("a 302 gave {got} with {hits} requests (want none, 1)"));
+        }
+        Ok("none, 1 request".into())
+    }
+
+    fn qolc_loopback(&self) -> Result<String, String> {
+        // Switch the fixture allowance off: the filter is what stops the connection to 127.0.0.1.
+        crate::favicon::TEST_HTTP.store(false, Ordering::SeqCst);
+        let h0 = ICON_HITS.load(Ordering::SeqCst);
+        let url = self.fx.url("localhost", "/favicon.ico?kind=ok");
+        let got = crate::favicon::fetch_for_test(&url);
+        crate::favicon::TEST_HTTP.store(true, Ordering::SeqCst);
+        let hits = ICON_HITS.load(Ordering::SeqCst) - h0;
+        if got != "unreachable" || hits != 0 {
+            return Err(format!("{url}: {got}, the fixture saw {hits} requests (want unreachable, 0)"));
+        }
+        Ok("unreachable, the fixture saw nothing".into())
+    }
+
+    fn qolc_huge(&self) -> Result<String, String> {
+        let got = crate::favicon::fetch_for_test(&self.fx.url("127.0.0.1", "/favicon.ico?kind=huge"));
+        if got != "none" {
+            return Err(format!("a 16384 x 16384 PNG gave {got}"));
+        }
+        Ok("none".into())
+    }
+
+    fn qolc_cap(&self) -> Result<String, String> {
+        let (rows, known) = crate::favicon::fill_for_test(&self.app, 2100);
+        if rows > 2000 || known > 2000 || rows < 1000 {
+            return Err(format!("{rows} rows and {known} hosts in the map after 2100 saves (cap 2000)"));
+        }
+        Ok(format!("{rows} rows, {known} hosts"))
+    }
+
+    fn qolc_order(&self, ours: &[u32]) -> Vec<u32> {
+        tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).filter(|id| ours.contains(id)).collect()
+    }
+
+    fn qolc_move(&self, made: &mut Vec<u32>) -> (Result<String, String>, Vec<u32>) {
+        let mut ids = vec![];
+        for n in ["qm1", "qm2", "qm3"] {
+            match self.basics_tab(n, "/page") {
+                Ok(id) => {
+                    made.push(id);
+                    ids.push(id);
+                }
+                Err(e) => return (Err(e), ids),
+            }
+        }
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        let r = (|| {
+            let nomove = crate::favicon::control("nomove");
+            let at = |id: u32| tabs::snapshot(&self.app).tabs.iter().position(|t| t.id == id).unwrap_or(usize::MAX);
+            if !nomove {
+                tabs::move_tab(&self.app, c, at(a))?;
+            }
+            let one = self.qolc_order(&ids);
+            if one != [c, a, b] {
+                return Err(format!("after c to a's place: {one:?} (want {:?})", [c, a, b]));
+            }
+            if !nomove {
+                tabs::move_tab(&self.app, c, 9999)?;
+            }
+            let two = self.qolc_order(&ids);
+            if two != [a, b, c] || at(c) != tabs::snapshot(&self.app).tabs.len() - 1 {
+                return Err(format!("after c to 9999: {two:?}, c at {}", at(c)));
+            }
+            if tabs::move_tab(&self.app, 999_999, 0).is_ok() {
+                return Err("an unknown tab was moved".into());
+            }
+            // Final order c, b, a: c first, then step b one place left of a.
+            tabs::move_tab(&self.app, c, at(a))?;
+            tabs::switch(&self.app, a)?;
+            wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(a)).ok_or("a did not become active")?;
+            tabs::move_active(&self.app, 1)?;
+            let three = self.qolc_order(&ids);
+            if three != [c, b, a] {
+                return Err(format!("after move_active(1) on a: {three:?} (want {:?})", [c, b, a]));
+            }
+            tabs::move_active(&self.app, 1)?;
+            if self.qolc_order(&ids) != [c, b, a] || at(a) != tabs::snapshot(&self.app).tabs.len() - 1 {
+                return Err("the last tab moved right (it must stay)".into());
+            }
+            Ok("c, a, b; then a, b, c; unknown refused; then c, b, a and the end stays".to_string())
+        })();
+        // The final order for the session line is c, b, a unless the move was skipped.
+        (r, ids)
+    }
+
+    fn qolc_session(&self, ids: &[u32]) -> Result<String, String> {
+        let dir = std::env::temp_dir().join(format!("iron-qolc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        crate::session::write_atomic(&dir, &tabs::session_snapshot(&self.app)).map_err(|e| e.to_string())?;
+        let loaded = crate::session::load(&dir, &|_| true).ok_or("the file did not load")?;
+        let _ = std::fs::remove_dir_all(&dir);
+        let strip: Vec<String> = tabs::snapshot(&self.app).tabs.iter().filter(|t| ids.contains(&t.id)).map(|t| t.url.clone()).collect();
+        let file: Vec<String> = loaded.tabs.iter().filter(|u| strip.contains(u)).cloned().collect();
+        if strip.len() != 3 || file != strip {
+            return Err(format!("strip order {strip:?}, file order {file:?}"));
+        }
+        Ok("the file's order is the strip's".into())
+    }
+
+    fn qolc_drag(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let mut ids = vec![];
+        for n in ["qd1", "qd2", "qd3"] {
+            let id = self.basics_tab(n, "/page")?;
+            made.push(id);
+            ids.push(id);
+        }
+        sleep(Duration::from_millis(900)); // the chrome draws the new chips
+        let drop = if crate::favicon::control("nodrop") { "" } else { "to.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));" };
+        self.chrome_eval(&format!("(() => {{ const chip = (n) => [...document.querySelectorAll('.tabbar .tab')].find((e) => e.title.includes('n=' + n)); const from = chip('qd3'), to = chip('qd1'); const dt = new DataTransfer(); from.dispatchEvent(new DragEvent('dragstart', {{ bubbles: true, dataTransfer: dt }})); to.dispatchEvent(new DragEvent('dragover', {{ bubbles: true, cancelable: true, dataTransfer: dt }})); {drop} from.dispatchEvent(new DragEvent('dragend', {{ bubbles: true, dataTransfer: dt }})); }})()"))?;
+        let want = [ids[2], ids[0], ids[1]];
+        if !wait(|| self.qolc_order(&ids) == want) {
+            return Err(format!("order {:?}, want {want:?}", self.qolc_order(&ids)));
+        }
+        Ok("qd3 dropped on qd1 now comes first".into())
+    }
+
+    fn qolc_middle(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.basics_tab("qx1", "/page")?;
+        made.push(id);
+        sleep(Duration::from_millis(900));
+        let press = |button: u32| {
+            self.chrome_eval(&format!("(() => {{ const t = [...document.querySelectorAll('.tabbar .tab')].find((e) => e.title.includes('n=qx1')); t.querySelector('.pick').dispatchEvent(new MouseEvent('auxclick', {{ button: {button}, bubbles: true, cancelable: true }})); }})()"))
+        };
+        press(2)?;
+        sleep(Duration::from_millis(700));
+        if !tabs::has_tab(&self.app, id) {
+            return Err("a right-button click closed the tab".into());
+        }
+        press(if crate::favicon::control("button0") { 0 } else { 1 })?;
+        if !wait(|| !tabs::has_tab(&self.app, id)) {
+            return Err("the middle-button click did not close the tab".into());
+        }
+        made.retain(|m| *m != id);
+        Ok("right button: tab stays; middle button: tab closed".into())
+    }
+}
+
+#[cfg(test)]
+mod acl_text_tests {
+    use super::acl_refused;
+
+    #[test]
+    fn only_real_refusals_count() {
+        assert!(acl_refused("list_tabs", "error: Command list_tabs not allowed by ACL"));
+        assert!(acl_refused("list_tabs", "error: list_tabs not allowed on window \"main\", webview \"tab-8\", URL: http://127.0.0.1:1/"));
+        assert!(acl_refused("plugin:app|version", "error: app.version not allowed. Permissions associated with this command: core:app:allow-version"));
+        assert!(acl_refused("plugin:event|listen", "error: event.listen not allowed on window \"main\", webview \"t\", URL: x"));
+        // not refusals: the command ran and failed on its own, another command's refusal, a cut or unprefixed text
+        assert!(!acl_refused("list_tabs", "error: no such tab"));
+        assert!(!acl_refused("list_tabs", "ok"));
+        assert!(!acl_refused("list_tabs", "error: new_tab not allowed on window \"main\", webview \"t\""));
+        assert!(!acl_refused("list_tabs", "error: list_tabs not allowed on window"));
+        assert!(!acl_refused("list_tabs", "list_tabs not allowed on window \"main\", webview \"t\""));
     }
 }

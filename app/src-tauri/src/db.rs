@@ -37,7 +37,7 @@ const MIGRATIONS: &[&str] = &[r#"
         updated_ms INTEGER NOT NULL,
         PRIMARY KEY (origin, kind)
     );
-"#, crate::sync::MIGRATION, "CREATE TABLE site_zoom (site TEXT PRIMARY KEY, zoom REAL NOT NULL);"];
+"#, crate::sync::MIGRATION, "CREATE TABLE site_zoom (site TEXT PRIMARY KEY, zoom REAL NOT NULL);", "CREATE TABLE favicons (host TEXT PRIMARY KEY, data BLOB NOT NULL, fetched_ms INTEGER NOT NULL);"];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
@@ -253,7 +253,7 @@ mod tests {
     fn check_schema(connection: &Connection) {
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
-        for name in ["history", "bookmarks", "downloads", "permissions", "sync_meta", "sync_versions", "sync_removed", "sync_ops", "sync_outbox", "sync_seen", "site_zoom"] {
+        for name in ["history", "bookmarks", "downloads", "permissions", "sync_meta", "sync_versions", "sync_removed", "sync_ops", "sync_outbox", "sync_seen", "site_zoom", "favicons"] {
             let count: i64 = connection.query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
                 [name], |row| row.get(0),

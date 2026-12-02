@@ -7,6 +7,8 @@ const COMMANDS: &[&str] = &[
     "reopen_closed_tab",
     "close_tab",
     "switch_tab",
+    "move_tab",
+    "favicon",
     "navigate",
     "go_back",
     "go_forward",

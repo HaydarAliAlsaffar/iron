@@ -10,6 +10,8 @@
     "allow-reopen-closed-tab",
     "allow-close-tab",
     "allow-switch-tab",
+    "allow-move-tab",
+    "allow-favicon",
     "allow-navigate",
     "allow-go-back",
     "allow-go-forward",
