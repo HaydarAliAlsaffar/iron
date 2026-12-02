@@ -1702,6 +1702,7 @@ impl Run {
             ("prev_tab_ctrl", "Ctrl+PageUp"),
             ("move_tab_left", "CmdOrCtrl+Shift+PageUp"),
             ("move_tab_right", "CmdOrCtrl+Shift+PageDown"),
+            ("tab_search", "CmdOrCtrl+Shift+A"), // Chrome's Search Tabs (QoL batch C part 2, not in STUDY.md)
             ("tab_1", "CmdOrCtrl+1"),
             ("tab_2", "CmdOrCtrl+2"),
             ("tab_3", "CmdOrCtrl+3"),
@@ -8347,7 +8348,7 @@ impl Run {
                 return Err(format!("tab a did not sleep (slept {n})"));
             }
             // A restored tab that never loaded: the session's active one (d) is built, c is not.
-            let session = crate::session::Session { tabs: vec![url("agsleepc"), url("agsleepd")], active: 1, closed: vec![] };
+            let session = crate::session::Session { tabs: vec![url("agsleepc"), url("agsleepd")], active: 1, closed: vec![], pinned: 0 };
             let before: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).collect();
             tabs::restore(&self.app, &session, None)?;
             let added: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).filter(|id| !before.contains(id)).collect();
@@ -12546,6 +12547,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOLC").is_some() {
             run.qol_c();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the QoL batch C part 2 tests, pin, tab menu actions and tab search (IRON_ONLY_QOLC2=1; IRON_QOLC2_CONTROL=<name> fails one line).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_QOLC2").is_some() {
+            run.qol_c2();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -21786,7 +21796,7 @@ impl Run {
             return Err("links were ready before the restore step".into());
         }
         let (r1, r2) = (self.page_url("cold-r1"), self.page_url("cold-r2"));
-        let session = crate::session::Session { tabs: vec![r1.to_string(), r2.to_string()], active: 0, closed: vec![] };
+        let session = crate::session::Session { tabs: vec![r1.to_string(), r2.to_string()], active: 0, closed: vec![], pinned: 0 };
         tabs::restore(&self.app, &session, None)?;
         let link = self.page_url("cold-link");
         crate::links::opened(&self.app, vec![link]);
@@ -25612,6 +25622,345 @@ impl Run {
         }
         made.retain(|m| *m != id);
         Ok("right button: tab stays; middle button: tab closed".into())
+    }
+}
+
+// QoL batch C part 2 (02/12/26): pin a tab, the tab menu's actions, tab search. Negative controls in
+// IRON_QOLC2_CONTROL: `nopinsort`, `nopinsave`, `noclamp`, `nostate`, `closeself`, `closeleft`,
+// `forgetclosed`, `forgetothers`, `losepin` (all in tabs.rs), and `nopin`, `pinui`, `nomenu`, `nofilter` (this test).
+#[cfg(target_os = "macos")]
+impl Run {
+    fn qol_c2(&mut self) {
+        let mut made: Vec<u32> = vec![];
+        let r = self.qolc2_pin(&mut made);
+        self.report("pin: pinning moves a tab to the front, unpinning puts it after the pinned ones, and a pinned Home tab keeps its pin when it opens a page, and closing a pinned tab (Cmd+W) works (IRON_QOLC2_CONTROL=nopin or losepin fails it; nopinsort breaks the code and fails the session line too)", r);
+        let r = self.qolc2_chip(&mut made);
+        self.report("pin: a pinned tab's chip is narrow with no close button (IRON_QOLC2_CONTROL=pinui fails it)", r);
+        let r = self.qolc2_session(&mut made);
+        self.report("pin: the session file saves the pinned count, loads it, and a restore pins the first tabs and keeps them in front (IRON_QOLC2_CONTROL=nopinsave fails it)", r);
+        let r = self.qolc2_move(&mut made);
+        self.report("pin: move_tab cannot carry a tab across the line between pinned and other tabs (IRON_QOLC2_CONTROL=noclamp fails it)", r);
+        let r = self.qolc2_dup(&mut made);
+        self.report("duplicate: the copy opens right after the original and its Back goes to the same earlier page (IRON_QOLC2_CONTROL=nostate fails it)", r);
+        let r = self.qolc2_sealed_dup(&mut made);
+        self.report("duplicate: a sleeping tab that became sealed is copied by address only, with no back list (IRON_QOLC2_CONTROL=sealslept fails it)", r);
+        let r = self.qolc2_menu(&mut made);
+        self.report("tab menu: the item ids pin, duplicate and close to the right; reload all and unpin; an id for another tab than the menu's does nothing (IRON_QOLC2_CONTROL=nomenu fails it)", r);
+        let r = self.qolc2_search(&mut made);
+        self.report("tab search: the menu item opens a box, typing narrows the list, Enter shows that tab, Esc closes it (IRON_QOLC2_CONTROL=nofilter fails it)", r);
+        let r = self.qolc2_right(&mut made);
+        self.report("close tabs to the right: only the tabs after it close, a pinned tab stays, and they are in Recently Closed (IRON_QOLC2_CONTROL=closeleft or forgetclosed fails it; the item is reached through its menu id)", r);
+        let r = self.qolc2_others(&mut made);
+        self.report("close other tabs: only the kept tab and the pinned tabs are left, and the closed ones are in Recently Closed (IRON_QOLC2_CONTROL=closeself or forgetothers fails it)", r);
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+    }
+
+    fn qolc2_ctl(name: &str) -> bool {
+        tabs::qol2_control(name)
+    }
+
+    fn qolc2_tab(&self, id: u32) -> Option<tabs::Tab> {
+        tabs::snapshot(&self.app).tabs.into_iter().find(|t| t.id == id)
+    }
+
+    fn qolc2_strip(&self) -> Vec<u32> {
+        tabs::snapshot(&self.app).tabs.iter().map(|t| t.id).collect()
+    }
+
+    fn qolc2_pins(&self) -> usize {
+        tabs::snapshot(&self.app).tabs.iter().filter(|t| t.pinned).count()
+    }
+
+    fn qolc2_make(&self, names: &[&str], made: &mut Vec<u32>) -> Result<Vec<u32>, String> {
+        let mut ids = vec![];
+        for n in names {
+            let id = self.basics_tab(n, "/page")?;
+            made.push(id);
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    fn qolc2_pin(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let ids = self.qolc2_make(&["pa", "pb", "pc"], made)?;
+        let (a, c) = (ids[0], ids[2]);
+        if !Self::qolc2_ctl("nopin") {
+            tabs::set_pinned(&self.app, c, true)?;
+        }
+        let strip = self.qolc2_strip();
+        if strip.first() != Some(&c) || !self.qolc2_tab(c).is_some_and(|t| t.pinned) {
+            return Err(format!("after pinning c: strip {strip:?}, c is {c}"));
+        }
+        tabs::set_pinned(&self.app, a, true)?;
+        let strip = self.qolc2_strip();
+        if strip[..2] != [c, a] {
+            return Err(format!("a pinned after c should sit second: {strip:?}"));
+        }
+        tabs::set_pinned(&self.app, c, false)?;
+        let strip = self.qolc2_strip();
+        if strip.first() != Some(&a) || self.qolc2_tab(c).is_some_and(|t| t.pinned) || strip[1] != c {
+            return Err(format!("after unpinning c it should be first of the others: {strip:?}"));
+        }
+        // A pinned Home tab that opens a page is replaced whole inside tabs.rs: the pin must survive that.
+        let h = tabs::open_home(&self.app)?;
+        made.push(h);
+        tabs::set_pinned(&self.app, h, true)?;
+        let page = Url::parse(&self.fx.url("127.0.0.1", "/page?n=ph")).map_err(|e| e.to_string())?;
+        tabs::navigate(&self.app, h, page)?;
+        if !wait(|| self.qolc2_tab(h).is_some_and(|t| t.url.contains("n=ph") && t.loaded)) {
+            return Err("the pinned Home tab did not open the page".into());
+        }
+        if !self.qolc2_tab(h).is_some_and(|t| t.pinned) || self.qolc2_strip().iter().position(|i| *i == h) >= Some(self.qolc2_pins()) {
+            return Err(format!("the pinned Home tab {h} lost its pin or its place after opening a page: {:?}", tabs::snapshot(&self.app).tabs.iter().map(|t| (t.id, t.pinned, t.home)).collect::<Vec<_>>()));
+        }
+        tabs::set_pinned(&self.app, h, false)?;
+        tabs::switch(&self.app, a)?;
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(a)).ok_or("a did not become active")?;
+        tabs::close_active(&self.app)?;
+        made.retain(|m| *m != a);
+        if tabs::has_tab(&self.app, a) {
+            return Err("closing the pinned tab did nothing".into());
+        }
+        Ok("c pinned to the front, a pinned after it, c unpinned back after the pinned, a pinned Home tab kept its pin on opening a page, the pinned tab closed".into())
+    }
+
+    fn qolc2_chip(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let id = self.qolc2_make(&["pu"], made)?[0];
+        if !Self::qolc2_ctl("pinui") {
+            tabs::set_pinned(&self.app, id, true)?;
+        }
+        sleep(Duration::from_millis(900));
+        let cond = "(() => { const t = [...document.querySelectorAll('.tabbar .tab')].find((e) => e.title.includes('n=pu')); return !!t && t.classList.contains('pinned') && !t.querySelector('.close') && t.getBoundingClientRect().width < 50; })()";
+        let ok = self.qolc_probe("pinui", cond)?;
+        tabs::set_pinned(&self.app, id, false)?;
+        if !ok {
+            return Err("the chrome has no narrow pinned chip without a close button".into());
+        }
+        Ok("pinned chip: class pinned, under 50 px, no close button".into())
+    }
+
+    fn qolc2_session(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let ids = self.qolc2_make(&["sa", "sb"], made)?;
+        let b = ids[1];
+        tabs::set_pinned(&self.app, b, true)?;
+        let url_b = self.qolc2_tab(b).map(|t| t.url).ok_or("no tab b")?;
+        let snap = tabs::session_snapshot(&self.app);
+        let dir = std::env::temp_dir().join(format!("iron-qolc2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        crate::session::write_atomic(&dir, &snap).map_err(|e| e.to_string())?;
+        let loaded = crate::session::load(&dir, &|_| true).ok_or("the file did not load")?;
+        let _ = std::fs::remove_dir_all(&dir);
+        let strip_pins = self.qolc2_pins();
+        if strip_pins == 0 || loaded.pinned != strip_pins || loaded.tabs.get(loaded.pinned.saturating_sub(1)).is_none_or(|u| *u != url_b) {
+            return Err(format!("strip has {strip_pins} pinned, the file says {} and its last pinned tab is {:?}", loaded.pinned, loaded.tabs.get(loaded.pinned.saturating_sub(1))));
+        }
+        // A restore: two placeholders, the first pinned, added after tabs that are already open.
+        let (r1, r2) = (self.fx.url("127.0.0.1", "/page?n=rs1"), self.fx.url("127.0.0.1", "/page?n=rs2"));
+        let session = crate::session::Session { tabs: vec![r1.clone(), r2.clone()], active: 1, closed: vec![], pinned: 1 };
+        tabs::restore(&self.app, &session, None)?;
+        let strip = tabs::snapshot(&self.app).tabs;
+        for t in strip.iter().filter(|t| t.url == r1 || t.url == r2) {
+            made.push(t.id);
+        }
+        let first_other = strip.iter().position(|t| !t.pinned).unwrap_or(strip.len());
+        let r1_at = strip.iter().position(|t| t.url == r1);
+        let r2_pinned = strip.iter().any(|t| t.url == r2 && t.pinned);
+        if r1_at.is_none_or(|n| n >= first_other || !strip[n].pinned) || r2_pinned || strip.iter().skip(first_other).any(|t| t.pinned) {
+            return Err(format!("after restore: {:?}", strip.iter().map(|t| (t.id, t.pinned, t.url.clone())).collect::<Vec<_>>()));
+        }
+        for id in strip.iter().filter(|t| t.pinned).map(|t| t.id).collect::<Vec<_>>() {
+            tabs::set_pinned(&self.app, id, false)?;
+        }
+        Ok(format!("the file says {} pinned and loads it back; a restore pinned rs1 in front, rs2 not", loaded.pinned))
+    }
+
+    fn qolc2_move(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let ids = self.qolc2_make(&["mv1", "mv2", "mv3"], made)?;
+        let (p, y) = (ids[0], ids[2]);
+        tabs::set_pinned(&self.app, p, true)?;
+        // A pinned tab cannot go past the pinned group, and another one cannot go in front of it.
+        tabs::move_tab(&self.app, p, 9999)?;
+        tabs::move_tab(&self.app, y, 0)?;
+        let strip = self.qolc2_strip();
+        let (at_p, at_y) = (strip.iter().position(|i| *i == p).unwrap_or(99), strip.iter().position(|i| *i == y).unwrap_or(0));
+        let pins = self.qolc2_pins();
+        let result = if at_p >= pins || at_y < pins { Err(format!("after moving: pinned {pins}, p at {at_p}, y at {at_y}, strip {strip:?}")) } else { Ok(format!("p stays in the first {pins}, y stops at place {at_y}")) };
+        tabs::set_pinned(&self.app, p, false)?;
+        result
+    }
+
+    fn qolc2_dup(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let a = self.qolc2_make(&["dp1"], made)?[0];
+        let second = self.fx.url("127.0.0.1", "/page?n=dp2");
+        tabs::navigate(&self.app, a, Url::parse(&second).map_err(|e| e.to_string())?)?;
+        if !wait(|| self.qolc2_tab(a).is_some_and(|t| t.url.contains("n=dp2") && t.loaded)) {
+            return Err("the original did not reach its second page".into());
+        }
+        let d = tabs::duplicate(&self.app, a)?;
+        made.push(d);
+        if !wait(|| self.qolc2_tab(d).is_some_and(|t| t.url.contains("n=dp2") && t.loaded && !t.asleep && !t.lazy)) {
+            return Err(format!("the copy did not come up on the second page: {:?}", self.qolc2_tab(d).map(|t| (t.url, t.loaded, t.asleep, t.lazy))));
+        }
+        let strip = self.qolc2_strip();
+        let (at_a, at_d) = (strip.iter().position(|i| *i == a), strip.iter().position(|i| *i == d));
+        if at_a.map(|n| n + 1) != at_d || tabs::active_id(&self.app) != Some(d) {
+            return Err(format!("the copy {d} should be active and right after {a}: {strip:?}"));
+        }
+        let _ = tabs::back(&self.app, d);
+        if !wait(|| self.qolc2_tab(d).is_some_and(|t| t.url.contains("n=dp1"))) {
+            return Err(format!("Back in the copy did not go to the first page: {:?}", self.qolc2_tab(d).map(|t| t.url)));
+        }
+        if !self.qolc2_tab(a).is_some_and(|t| t.url.contains("n=dp2")) {
+            return Err("the original moved".into());
+        }
+        Ok("copy next to the original, active; Back went to dp1; the original stayed on dp2".into())
+    }
+
+    fn qolc2_sealed_dup(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let a = self.qolc2_make(&["sd1"], made)?[0];
+        let second = self.fx.url("127.0.0.1", "/page?n=sd2");
+        tabs::navigate(&self.app, a, Url::parse(&second).map_err(|e| e.to_string())?)?;
+        if !wait(|| self.qolc2_tab(a).is_some_and(|t| t.url.contains("n=sd2") && t.loaded)) {
+            return Err("the tab did not reach its second page".into());
+        }
+        // Another tab becomes the active one, so `a` can sleep (only tabs from this id up sleep).
+        let other = self.qolc2_make(&["sd3"], made)?[0];
+        tabs::SLEEP_MIN_ID.store(a, Ordering::SeqCst);
+        crate::sleep::set_idle_for_tests(2);
+        sleep(Duration::from_millis(2600));
+        let n = crate::sleep::round_for_tests(&self.app, false);
+        crate::sleep::set_idle_for_tests(0);
+        tabs::SLEEP_MIN_ID.store(0, Ordering::SeqCst);
+        if !self.qolc2_tab(a).is_some_and(|t| t.asleep) {
+            return Err(format!("the tab did not sleep (slept {n}, other {other})"));
+        }
+        tabs::seal_for_test(&self.app, a);
+        let d = tabs::duplicate(&self.app, a)?;
+        made.push(d);
+        if !wait(|| self.qolc2_tab(d).is_some_and(|t| t.url.contains("n=sd2") && t.loaded && !t.lazy)) {
+            return Err(format!("the copy did not load: {:?}", self.qolc2_tab(d).map(|t| (t.url, t.loaded, t.lazy))));
+        }
+        let _ = tabs::back(&self.app, d);
+        sleep(Duration::from_millis(1500));
+        let url = self.qolc2_tab(d).map(|t| t.url).unwrap_or_default();
+        if !url.contains("n=sd2") {
+            return Err(format!("the copy has a back list from a sealed tab: it went back to {url}"));
+        }
+        Ok("the copy loaded sd2 and Back stayed there: no list was copied".into())
+    }
+
+    fn qolc2_menu(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let ids = self.qolc2_make(&["mn1", "mn2", "mn3"], made)?;
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        let act = |tab: u32, popup: u32, action: &str| {
+            let seq = if Self::qolc2_ctl("nomenu") { 0 } else { crate::menu::arm_tab_popup(popup) };
+            crate::menu::run(&self.app, &format!("tabact:{seq}:{tab}:{action}"))
+        };
+        // The popup is for b, the id names c: nothing happens.
+        act(c, b, "pin")?;
+        if self.qolc2_tab(c).is_some_and(|t| t.pinned) {
+            return Err("an id for another tab than the menu's pinned it".into());
+        }
+        act(b, b, "pin")?;
+        if !self.qolc2_tab(b).is_some_and(|t| t.pinned) {
+            return Err("the pin item did not pin".into());
+        }
+        let before = tabs::snapshot(&self.app).tabs.len();
+        act(b, b, "dup")?;
+        let after = tabs::snapshot(&self.app).tabs.len();
+        if after != before + 1 {
+            return Err(format!("the duplicate item made {} tabs, wanted 1", after as i64 - before as i64));
+        }
+        if let Some(d) = tabs::active_id(&self.app) {
+            made.push(d);
+        }
+        let commits = |id: u32| self.qolc2_tab(id).map_or(0, |t| t.commits);
+        let before = commits(c);
+        act(a, a, "reload_all")?;
+        if !wait(|| commits(c) > before) {
+            return Err("the reload all item did not reload the other tabs".into());
+        }
+        act(b, b, "unpin")?;
+        if self.qolc2_tab(b).is_none_or(|t| t.pinned) {
+            return Err("the unpin item did not unpin".into());
+        }
+        Ok("another tab's id did nothing, pin pinned, duplicate added one tab, reload all reloaded mn3, unpin unpinned".into())
+    }
+
+    fn qolc2_search(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let ids = self.qolc2_make(&["sq1", "sq2", "sq3"], made)?;
+        let want = ids[1];
+        sleep(Duration::from_millis(900));
+        crate::menu::run(&self.app, "tab_search")?;
+        sleep(Duration::from_millis(600));
+        if !self.qolc_probe("sqopen", "!!document.querySelector('.tabsearch input')")? {
+            return Err("the search box did not open".into());
+        }
+        let text = if Self::qolc2_ctl("nofilter") { "" } else { "n=sq2" };
+        self.chrome_eval(&format!("(() => {{ const i = document.querySelector('.tabsearch input'); i.value = '{text}'; i.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()"))?;
+        if !self.qolc_probe("sqrows", "document.querySelectorAll('.tabsearch li[role=option]').length === 1")? {
+            return Err("typing n=sq2 did not narrow the list to one row".into());
+        }
+        let key = |k: &str| format!("(() => {{ const i = document.querySelector('.tabsearch input'); i.dispatchEvent(new KeyboardEvent('keydown', {{ key: '{k}', bubbles: true, cancelable: true }})); }})()");
+        self.chrome_eval(&key("Enter"))?;
+        if !wait(|| tabs::active_id(&self.app) == Some(want)) {
+            return Err(format!("Enter did not show the tab: active is {:?}, wanted {want}", tabs::active_id(&self.app)));
+        }
+        if !self.qolc_probe("sqshut", "!document.querySelector('.tabsearch')")? {
+            return Err("the box stayed open after Enter".into());
+        }
+        crate::menu::run(&self.app, "tab_search")?;
+        sleep(Duration::from_millis(600));
+        self.chrome_eval(&key("Escape"))?;
+        if !self.qolc_probe("sqesc", "!document.querySelector('.tabsearch')")? {
+            return Err("Esc did not close the box".into());
+        }
+        Ok("opened, narrowed to one row, Enter showed sq2, Esc closed".into())
+    }
+
+    fn qolc2_right(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let ids = self.qolc2_make(&["cr1", "cr2", "cr3", "cr4"], made)?;
+        let (k, p) = (ids[1], ids[3]);
+        // A pinned tab sits at the front, so it is never "to the right" and always stays.
+        tabs::set_pinned(&self.app, p, true)?;
+        tabs::clear_closed(&self.app);
+        let before = tabs::closed_len(&self.app);
+        let seq = crate::menu::arm_tab_popup(k);
+        crate::menu::run(&self.app, &format!("tabact:{seq}:{k}:close_right"))?;
+        let n = tabs::closed_len(&self.app) - before;
+        let (left, recent) = (self.qolc2_strip(), tabs::recent(&self.app));
+        made.retain(|m| left.contains(m));
+        let has = |id: u32| left.contains(&id);
+        let in_recent = recent.iter().any(|r| r.url.contains("n=cr3"));
+        let res = if !(has(ids[0]) && has(k) && has(p)) || has(ids[2]) || n != tabs::closed_len(&self.app) || !in_recent || n == 0 {
+            Err(format!("closed {n}, strip {left:?}, ids {ids:?}, cr3 in recent {in_recent}, closed stack {}", tabs::closed_len(&self.app)))
+        } else {
+            Ok(format!("closed {n}; cr1, cr2 and the pinned cr4 stayed; cr3 is in Recently Closed"))
+        };
+        tabs::set_pinned(&self.app, p, false)?;
+        res
+    }
+
+    fn qolc2_others(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        // A line that failed earlier may have left a tab pinned: start clean, so only this line's own fault shows.
+        for t in tabs::snapshot(&self.app).tabs.iter().filter(|t| t.pinned) {
+            tabs::set_pinned(&self.app, t.id, false)?;
+        }
+        let ids = self.qolc2_make(&["co1", "co2", "co3"], made)?;
+        let (pin, keep) = (ids[0], ids[1]);
+        tabs::set_pinned(&self.app, pin, true)?;
+        tabs::clear_closed(&self.app);
+        let n = tabs::close_many(&self.app, keep, false)?;
+        let left = self.qolc2_strip();
+        made.retain(|m| left.contains(m));
+        let in_recent = tabs::recent(&self.app).iter().any(|r| r.url.contains("n=co3"));
+        if left != [pin, keep] || n == 0 || tabs::closed_len(&self.app) != n.min(tabs::CLOSED_MAX) || !in_recent {
+            return Err(format!("closed {n}, strip {left:?} (want {:?}), closed stack {}, co3 in recent {in_recent}", [pin, keep], tabs::closed_len(&self.app)));
+        }
+        tabs::set_pinned(&self.app, pin, false)?;
+        Ok(format!("closed {n}; only the pinned co1 and the kept co2 are left; co3 is in Recently Closed"))
     }
 }
 

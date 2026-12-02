@@ -19,7 +19,7 @@
   import Home from './Home.svelte';
   import { hostOf } from './util';
 
-  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean };
+  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean; pinned: boolean };
   type Suggestion = { kind: 'tab' | 'bookmark' | 'history'; url: string; title: string; tab_id: number | null };
   type Bookmark = { id: number; url: string; title: string };
   type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
@@ -185,6 +185,48 @@
   function dropOn(i: number) {
     if (dragId !== null) call('move_tab', { id: dragId, index: i });
     dragId = overId = null;
+  }
+
+  // Tab search (Cmd+Shift+A): a list of the open tabs under the toolbar. Type to narrow it, Enter shows
+  // the chosen tab, Esc or a click elsewhere closes it. It reads the tab list the chrome already has.
+  const SEARCH_ROWS = 8;
+  const SEARCH_INPUT = 44; // the search box above the rows
+  let searchOpen = $state(false);
+  let searchText = $state('');
+  let searchSel = $state(0);
+  let searchInput: HTMLInputElement | undefined = $state();
+  const searchHits = $derived.by(() => {
+    const words = searchText.toLowerCase().split(/\s+/).filter(Boolean);
+    return snap.tabs.filter((t) => words.every((w) => `${t.title} ${t.url}`.toLowerCase().includes(w))).slice(0, SEARCH_ROWS);
+  });
+  const searchH = $derived(searchOpen ? SEARCH_INPUT + Math.max(searchHits.length, 1) * ROW + POP_PAD : 0);
+  async function showSearch() {
+    searchText = '';
+    searchSel = 0;
+    searchOpen = true;
+    await tick();
+    searchInput?.focus();
+  }
+  function closeSearch() {
+    searchOpen = false;
+    input?.blur();
+  }
+  function searchPick(id: number) {
+    searchOpen = false;
+    call('switch_tab', { id });
+  }
+  function searchKeys(e: KeyboardEvent) {
+    const n = searchHits.length;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeSearch();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (searchHits[searchSel]) searchPick(searchHits[searchSel].id);
+    } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && n) {
+      e.preventDefault();
+      searchSel = (searchSel + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+    }
   }
 
   async function call(cmd: string, args: Record<string, unknown> = {}) {
@@ -383,7 +425,7 @@
   const popH = $derived(suggestions.length ? suggestions.length * ROW + POP_PAD : 0);
   // Room for the suggestion list (the page is pushed down; popovers float and need none).
   // Whole pixels: set_overlay takes a u32.
-  const overlay = $derived(Math.ceil(Math.max(0, popH ? POP_TOP + popH - topInset : 0)));
+  const overlay = $derived(Math.ceil(Math.max(0, popH ? POP_TOP + popH - topInset : 0, searchH ? POP_TOP + searchH - topInset : 0)));
   // Ali's panels (rule log, downloads) are about the page they were opened on: another tab, or any new
   // document or address in this one (a navigation or a commit), closes them. The password popovers keep
   // their own rules.
@@ -467,6 +509,7 @@
     const offDownloads = listen('show-downloads', () => (userPop = 'downloads'));
     // Menu shortcuts (Rust sends them): the chrome owns the star, the sidebar and the find bar.
     const offFind = listen('show-find', showFind);
+    const offSearch = listen('show-tab-search', showSearch);
     const offFound = listen<boolean>('find-result', (e) => (findResult = e.payload));
     const offStar = listen('toggle-bookmark', toggleBookmark);
     const offHistory = listen('show-history', () => openPane('history'));
@@ -529,6 +572,7 @@
       offPick.then((f) => f());
       offPwNote.then((f) => f());
       offFind.then((f) => f());
+      offSearch.then((f) => f());
       offFound.then((f) => f());
       offStar.then((f) => f());
       offHistory.then((f) => f());
@@ -558,10 +602,11 @@
       class:active={t.id === snap.active}
       class:agent={t.agent}
       class:asleep={t.asleep}
+      class:pinned={t.pinned}
       class:dragging={t.id === dragId}
       class:overl={overId === t.id && dragId !== t.id && snap.tabs.findIndex((x) => x.id === dragId) > i}
       class:overr={overId === t.id && dragId !== t.id && snap.tabs.findIndex((x) => x.id === dragId) < i}
-      title={t.asleep ? `Sleeping: ${t.url}` : t.url}
+      title={t.pinned ? `${t.title}\n${t.url}` : t.asleep ? `Sleeping: ${t.url}` : t.url}
       draggable="true"
       ondragstart={(e) => { dragId = t.id; if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('application/x-iron-tab', String(t.id)); } }}
       ondragover={(e) => { if (dragId === null) return; e.preventDefault(); overId = t.id; }}
@@ -575,11 +620,40 @@
         <span class="fav">{#if t.asleep}{@render icon('M12.5 9.5A5.5 5.5 0 1 1 6.5 3.5a4.5 4.5 0 0 0 6 6z')}{:else if t.fav && icons[t.fav]}<img class="ico" src={icons[t.fav]} alt="" draggable="false" />{:else}{@render icon('M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14C6.2 12.3 5.4 10.3 5.4 8S6.2 3.7 8 2z')}{/if}</span>
         <span class="tt">{t.title || (t.lazy ? 'Not loaded' : t.loaded ? '(no title)' : 'Loading...')}</span>
       </button>
-      <button class="close" aria-label="Close tab" onclick={() => call('close_tab', { id: t.id })}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button>
+      {#if !t.pinned}<button class="close" aria-label="Close tab" onclick={() => call('close_tab', { id: t.id })}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button>{/if}
     </div>
   {/each}
   <button class="ib plus" title="New tab" aria-label="New tab" onclick={() => call('new_tab')}>{@render icon('M8 3v10M3 8h10')}</button>
 </nav>
+
+{#if searchOpen}
+  <div class="tabsearch" style:top="{POP_TOP}px" style:height="{searchH}px" role="dialog" aria-label="Search tabs" in:scale={{ start: 0.97, duration: T(250), easing: quintOut }}>
+    <input
+      bind:this={searchInput}
+      bind:value={searchText}
+      oninput={() => (searchSel = 0)}
+      onkeydown={searchKeys}
+      onblur={() => (searchOpen = false)}
+      placeholder="Search tabs"
+      aria-label="Search tabs"
+      spellcheck="false"
+      autocomplete="off"
+    />
+    <ul role="listbox" aria-label="Open tabs">
+      {#each searchHits as t, i (t.id)}
+        <li role="option" aria-selected={i === searchSel} class:sel={i === searchSel} style:height="{ROW}px">
+          <!-- mousedown, not click: the box must not lose focus (and close) first -->
+          <button onmousedown={(e) => { e.preventDefault(); searchPick(t.id); }}>
+            <span class="t">{t.title || t.url || 'New tab'}</span>
+            <span class="u">{t.url}</span>
+          </button>
+        </li>
+      {:else}
+        <li class="none" style:height="{ROW}px">No tabs match</li>
+      {/each}
+    </ul>
+  </div>
+{/if}
 
 <header data-tauri-drag-region>
   <div class="grp" data-tauri-drag-region>
@@ -808,6 +882,15 @@
   .load { position: absolute; left: 16px; right: 16px; bottom: 0; height: 2px; border-radius: 1px; background: var(--accent); transform-origin: left; animation: load 1.2s ease-out infinite; }
   @keyframes load { 0% { transform: scaleX(0.05); } 70% { transform: scaleX(0.9); } 100% { transform: scaleX(1); opacity: 0.3; } }
 
+  .tabsearch { position: fixed; left: 50%; transform: translateX(-50%); width: min(520px, calc(100% - 32px)); box-sizing: border-box; padding: 4px; background: var(--popover); border-radius: 12px; box-shadow: var(--shadow); z-index: 6; }
+  .tabsearch input { width: 100%; height: 36px; box-sizing: border-box; margin-bottom: 4px; padding: 0 10px; border: 1px solid var(--hairline); border-radius: 8px; background: none; color: inherit; font: inherit; outline: none; }
+  .tabsearch ul { margin: 0; padding: 0; list-style: none; }
+  .tabsearch li { display: flex; align-items: center; }
+  .tabsearch li button { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 8px; padding: 0 8px; text-align: left; }
+  .tabsearch li.sel { background: color-mix(in srgb, var(--accent) 15%, transparent); border-radius: 6px; }
+  .tabsearch li.none { padding: 0 8px; color: var(--text-2); }
+  .tabsearch .t { flex: 0 1 auto; max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tabsearch .u { flex: 1; min-width: 0; font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pop { position: absolute; left: 0; right: 0; top: calc(100% + 3px); margin: 0; padding: 4px; list-style: none; background: var(--popover); border-radius: 12px; box-shadow: var(--shadow); z-index: 5; transform-origin: top center; }
   .pop li { display: flex; }
   .pop li button { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 8px; padding: 0 8px; text-align: left; }
@@ -826,6 +909,8 @@
   .fav { flex: none; width: 16px; height: 16px; color: var(--text-2); opacity: 0.7; }
   .fav:has(.ico) { opacity: 1; }
   .ico { display: block; width: 16px; height: 16px; object-fit: contain; }
+  .tab.pinned { flex: 0 0 34px; min-width: 34px; }
+  .tab.pinned .tt { display: none; }
   .tab.dragging { opacity: 0.5; }
   .tab.overl { box-shadow: inset 2px 0 0 var(--accent); }
   .tab.overr { box-shadow: inset -2px 0 0 var(--accent); }

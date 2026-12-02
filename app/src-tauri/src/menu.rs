@@ -42,6 +42,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("prev_tab_ctrl", "Previous Tab", "Ctrl+PageUp", true),
     ("move_tab_left", "Move Tab Left", "CmdOrCtrl+Shift+PageUp", true),
     ("move_tab_right", "Move Tab Right", "CmdOrCtrl+Shift+PageDown", true),
+    ("tab_search", "Search Tabs\u{2026}", "CmdOrCtrl+Shift+A", true),
     ("tab_1", "Tab 1", "CmdOrCtrl+1", true),
     ("tab_2", "Tab 2", "CmdOrCtrl+2", true),
     ("tab_3", "Tab 3", "CmdOrCtrl+3", true),
@@ -229,7 +230,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 app,
                 "Tabs",
                 &[
-                    "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "next_tab_tab", "prev_tab_tab", "move_tab_left", "move_tab_right", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
+                    "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "next_tab_tab", "prev_tab_tab", "move_tab_left", "move_tab_right", "tab_search", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
                     "tab_6", "tab_7", "tab_8", "tab_last",
                 ],
             )?,
@@ -670,8 +671,20 @@ fn share_choice(id: &str, latest: u64) -> Option<(u32, bool)> {
     Some((tab.parse().ok()?, on))
 }
 
-/// Pop up the menu of tab `id` at (x, y) logical px in the main window. One item: share the tab with
-/// Claude, or stop sharing it (the id says which, from the tab list in Rust, never from the chrome).
+/// The tab and action in a "tabact:<seq>:<tab>:<action>" id, if it is well formed, for popup `latest`
+/// and the action is one of the known ones.
+fn tabact_choice(id: &str, latest: u64) -> Option<(u32, &str)> {
+    let mut p = id.strip_prefix("tabact:")?.split(':');
+    let (seq, tab, action) = (p.next()?, p.next()?, p.next()?);
+    if p.next().is_some() || seq.parse::<u64>().ok()? != latest || !matches!(action, "pin" | "unpin" | "dup" | "reload_all" | "close_others" | "close_right") {
+        return None;
+    }
+    Some((tab.parse().ok()?, action))
+}
+
+/// Pop up the menu of tab `id` at (x, y) logical px in the main window: pin, duplicate, share with Claude,
+/// reload all, close others, close to the right. The ids say what each does, made in Rust from the tab
+/// list, never taken from the chrome.
 pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("bad position".into());
@@ -682,9 +695,27 @@ pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String>
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let (to, text) = if tab.agent { ("off", "Stop Sharing with Claude") } else { ("on", "Share with Claude") };
     let item = MenuItem::with_id(app, format!("share:{seq}:{id}:{to}"), text, !tab.home && !tab.lazy, None::<&str>).map_err(|e| e.to_string())?;
-    let menu = Menu::with_items(app, &[&item]).map_err(|e| e.to_string())?;
+    // The other items name what they do in the id too (`tabact:<seq>:<tab>:<action>`).
+    let act = |action: &str, text: &str, on: bool| MenuItem::with_id(app, format!("tabact:{seq}:{id}:{action}"), text, on, None::<&str>).map_err(|e| e.to_string());
+    let pin = act(if tab.pinned { "unpin" } else { "pin" }, if tab.pinned { "Unpin Tab" } else { "Pin Tab" }, true)?;
+    let dup = act("dup", "Duplicate", !tab.hidden)?;
+    let reload = act("reload_all", "Reload All Tabs", true)?;
+    let others = act("close_others", "Close Other Tabs", true)?;
+    let right = act("close_right", "Close Tabs to the Right", true)?;
+    let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(app, &[&pin, &dup, &sep, &item, &sep2, &reload, &others, &right]).map_err(|e| e.to_string())?;
     *TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id));
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
+}
+
+/// Selftest: act as if the tab menu of tab `id` was just opened (the real one is a native popup that
+/// waits for a click). Returns its number, which the item ids carry.
+#[cfg(feature = "selftest")]
+pub fn arm_tab_popup(id: u32) -> u64 {
+    let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    *TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id));
+    seq
 }
 
 /// True for a "rulelog:<seq>" id from popup `latest`.
@@ -823,6 +854,21 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         let Some((want, seen)) = agent_choice(rest) else { return Ok(()) };
         return crate::agent::set(app, want, seen).map(|_| ());
     }
+    if id.starts_with("tabact:") {
+        // Only the latest popup, and only for the tab it was opened on.
+        let latest = TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some((seq, popup_tab)) = latest else { return Ok(()) };
+        return match tabact_choice(id, seq) {
+            Some((tab, action)) if tab == popup_tab => match action {
+                "pin" | "unpin" => tabs::set_pinned(app, tab, action == "pin"),
+                "dup" => tabs::duplicate(app, tab).map(|_| ()),
+                "reload_all" => tabs::reload_all(app),
+                "close_others" => tabs::close_many(app, tab, false).map(|_| ()),
+                _ => tabs::close_many(app, tab, true).map(|_| ()),
+            },
+            _ => Ok(()),
+        };
+    }
     if id.starts_with("share:") {
         // Only the latest popup, and only for the tab it was opened on.
         let latest = TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -939,6 +985,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "move_tab_left" => tabs::move_active(app, -1),
         "move_tab_right" => tabs::move_active(app, 1),
         "tab_last" => tabs::nth(app, None),
+        "tab_search" => show_tab_search(app),
         _ => match id.strip_prefix("tab_").and_then(|n| n.parse::<usize>().ok()) {
             Some(n) if (1..=8).contains(&n) => tabs::nth(app, Some(n - 1)),
             _ => Ok(()), // disabled items (inspect)
@@ -964,6 +1011,14 @@ fn show_find(app: &AppHandle) -> Result<(), String> {
     app.emit_to(CHROME, "show-find", ()).map_err(|e| e.to_string())
 }
 
+// Give keyboard focus to the chrome, then tell its UI to open the tab search.
+fn show_tab_search(app: &AppHandle) -> Result<(), String> {
+    if let Some(c) = app.get_webview(CHROME) {
+        c.set_focus().map_err(|e| e.to_string())?;
+    }
+    app.emit_to(CHROME, "show-tab-search", ()).map_err(|e| e.to_string())
+}
+
 // Give keyboard focus to the chrome, then tell its UI to select the address bar.
 fn focus_address(app: &AppHandle) -> Result<(), String> {
     if let Some(c) = app.get_webview(CHROME) {
@@ -974,7 +1029,7 @@ fn focus_address(app: &AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_choice, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, SHORTCUTS};
+    use super::{agent_choice, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, tabact_choice, SHORTCUTS};
 
     #[test]
     fn history_labels_and_ids() {
@@ -989,6 +1044,16 @@ mod tests {
         assert_eq!(hist_choice("2:7", 3), None, "an older list");
         assert_eq!(hist_choice("3:x", 3), None);
         assert_eq!(hist_choice("3", 3), None);
+    }
+
+    #[test]
+    fn tab_action_ids_are_checked() {
+        assert_eq!(tabact_choice("tabact:7:3:dup", 7), Some((3, "dup")));
+        assert_eq!(tabact_choice("tabact:7:3:close_right", 7), Some((3, "close_right")));
+        assert_eq!(tabact_choice("tabact:6:3:dup", 7), None); // stale popup
+        for bad in ["tabact:7:3", "tabact:7:3:", "tabact:7:3:delete", "tabact:7:x:dup", "tabact:7:3:dup:1", "tabact:x:3:dup", "share:7:3:on", "tab_search", ""] {
+            assert_eq!(tabact_choice(bad, 7), None, "{bad}");
+        }
     }
 
     #[test]

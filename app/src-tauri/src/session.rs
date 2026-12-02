@@ -31,6 +31,9 @@ pub struct Session {
     /// Closed tabs for "reopen closed tab", newest last.
     #[serde(default)]
     pub closed: Vec<String>,
+    /// How many of the first `tabs` are pinned (pinned tabs are always first).
+    #[serde(default)]
+    pub pinned: usize,
 }
 
 /// Read a session file's bytes: at most MAX_FILE, else None.
@@ -61,7 +64,9 @@ pub fn parse(bytes: &[u8], ok: &dyn Fn(&str) -> bool) -> Option<Session> {
     let closed: Vec<String> = raw.closed.iter().filter(|u| keep(u)).cloned().collect();
     let closed = closed[closed.len().saturating_sub(MAX_CLOSED)..].to_vec();
     let active = active.unwrap_or_else(|| raw.active.min(tabs.len().saturating_sub(1)));
-    Some(Session { tabs, active, closed })
+    // Dropped tabs shift the rest: count the pinned ones that were kept.
+    let pinned = raw.tabs.iter().take(raw.pinned).filter(|u| *u == HOME || keep(u)).count().min(tabs.len());
+    Some(Session { tabs, active, closed, pinned })
 }
 
 /// session.json, else session.prev.json, else None (the caller opens one new tab).
@@ -111,17 +116,36 @@ fn load_recovery(dir: &Path, ok: &dyn Fn(&str) -> bool) -> Option<Session> {
     read_capped(&dir.join(RECOVERY)).and_then(|b| parse(&b, ok)).filter(|s| !s.tabs.is_empty())
 }
 
-/// Old tabs first, then the newer session's tabs, each address once. The active tab and
-/// the closed stack come from the newer session. At most 2 x 100 tabs.
-pub fn merge(old: &Session, new: &Session) -> Session {
-    let mut tabs: Vec<String> = vec![];
-    for u in old.tabs.iter().chain(&new.tabs) {
-        if !tabs.contains(u) {
-            tabs.push(u.clone());
+/// `a`, then the entries of `b` that `a` does not already have as many times. Two tabs at one
+/// address stay two tabs; the same tab seen in both sessions counts once.
+fn union(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = a.to_vec();
+    for u in b {
+        let in_b = b.iter().take_while(|x| !std::ptr::eq(*x, u)).filter(|x| *x == u).count() + 1;
+        if out.iter().filter(|x| *x == u).count() < in_b {
+            out.push(u.clone());
         }
     }
+    out
+}
+
+/// Old tabs first, then the newer session's tabs. A tab seen in both sessions is matched by
+/// address and counted once, but two tabs at one address stay two. Pinned tabs of either session
+/// come first and stay pinned. The active tab and the closed stack come from the newer session.
+pub fn merge(old: &Session, new: &Session) -> Session {
+    let (op, np) = (old.pinned.min(old.tabs.len()), new.pinned.min(new.tabs.len()));
+    let pins = union(&old.tabs[..op], &new.tabs[..np]);
+    let mut rest = union(&old.tabs[op..], &new.tabs[np..]);
+    // A tab pinned in one session and not in the other is pinned once, not listed again.
+    for u in &pins {
+        if let Some(at) = rest.iter().position(|x| x == u) {
+            rest.remove(at);
+        }
+    }
+    let pinned = pins.len();
+    let tabs: Vec<String> = pins.into_iter().chain(rest).collect();
     let active = new.tabs.get(new.active).and_then(|u| tabs.iter().position(|t| t == u)).unwrap_or(0);
-    Session { tabs, active, closed: new.closed.clone() }
+    Session { tabs, active, closed: new.closed.clone(), pinned }
 }
 
 #[derive(Default)]
@@ -327,7 +351,7 @@ mod tests {
     }
 
     fn session(urls: &[&str], active: usize) -> Session {
-        Session { tabs: urls.iter().map(|s| s.to_string()).collect(), active, closed: vec!["https://closed.test/".into()] }
+        Session { tabs: urls.iter().map(|s| s.to_string()).collect(), active, closed: vec!["https://closed.test/".into()], pinned: 0 }
     }
 
     #[test]
@@ -403,15 +427,24 @@ mod tests {
     }
 
     #[test]
+    fn pinned_count_follows_the_kept_tabs() {
+        // 3 pinned, the second one is dropped: 2 are left; an old file has none; a count too big is cut.
+        let s = parse(br#"{"tabs":["https://a.test/","file:///x","https://b.test/","https://c.test/"],"active":0,"pinned":3}"#, &web).unwrap();
+        assert_eq!((s.tabs.len(), s.pinned), (3, 2));
+        assert_eq!(parse(br#"{"tabs":["https://a.test/"]}"#, &web).unwrap().pinned, 0);
+        assert_eq!(parse(br#"{"tabs":["https://a.test/"],"pinned":9}"#, &web).unwrap().pinned, 1);
+    }
+
+    #[test]
     fn counts_and_lengths_are_capped() {
         let tabs: Vec<String> = (0..300).map(|n| format!("https://e.test/{n}")).collect();
         let closed: Vec<String> = (0..60).map(|n| format!("https://c.test/{n}")).collect();
-        let json = serde_json::to_vec(&Session { tabs, active: 0, closed }).unwrap();
+        let json = serde_json::to_vec(&Session { tabs, active: 0, closed, pinned: 0 }).unwrap();
         let s = parse(&json, &web).unwrap();
         assert_eq!(s.tabs.len(), MAX_TABS);
         assert_eq!(s.closed.len(), MAX_CLOSED);
         assert_eq!(s.closed.last().unwrap(), "https://c.test/59", "newest are kept");
-        let long = Session { tabs: vec![format!("https://e.test/{}", "a".repeat(5000))], active: 0, closed: vec![] };
+        let long = Session { tabs: vec![format!("https://e.test/{}", "a".repeat(5000))], active: 0, closed: vec![], pinned: 0 };
         assert!(parse(&serde_json::to_vec(&long).unwrap(), &web).unwrap().tabs.is_empty());
     }
 
@@ -423,6 +456,19 @@ mod tests {
         assert_eq!(m.tabs, ["https://a.test/", "https://b.test/", "https://c.test/"]);
         assert_eq!(m.active, 2);
         assert_eq!(m.closed, new.closed);
+    }
+
+    #[test]
+    fn merge_keeps_pins_and_two_tabs_at_one_address() {
+        let s = Session { pinned: 2, ..session(&["https://p1.test/", "https://p2.test/", "https://x.test/", "https://x.test/"], 3) };
+        let m = merge(&s, &s.clone());
+        assert_eq!(m.tabs, s.tabs, "all four tabs, both x tabs");
+        assert_eq!(m.pinned, 2);
+        // The newer run also pinned the x address: one x moves to the front, the other stays.
+        let newer = Session { pinned: 3, ..session(&["https://p1.test/", "https://p2.test/", "https://x.test/", "https://x.test/"], 3) };
+        let m = merge(&s, &newer);
+        assert_eq!((m.pinned, m.tabs.len()), (3, 4));
+        assert_eq!(m.tabs[2], "https://x.test/");
     }
 
     #[test]
@@ -442,7 +488,7 @@ mod tests {
         let d = Dir::new();
         let missing = d.0.join("nope");
         assert!(write_atomic(&missing, &session(&["https://a.test/"], 0)).is_err());
-        let huge = Session { tabs: (0..400).map(|n| format!("https://e.test/{n}/{}", "a".repeat(3000))).collect(), active: 0, closed: vec![] };
+        let huge = Session { tabs: (0..400).map(|n| format!("https://e.test/{n}/{}", "a".repeat(3000))).collect(), active: 0, closed: vec![], pinned: 0 };
         assert!(write_atomic(&d.0, &huge).is_err(), "over 1 MB would be read back as corrupt");
     }
 }

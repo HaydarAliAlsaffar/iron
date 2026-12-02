@@ -1,5 +1,12 @@
 # Handoff
 
+## QoL batch C part 2: pin, tab menu actions, tab search (02/12/26)
+- Done: C4 pin (flag, session count, front chip with no close button, move_tab keeps the groups apart), C5 Duplicate (copies the back list), Close Other Tabs, Close Tabs to the Right, Reload All Tabs in the native tab menu, C7 tab search (Cmd+Shift+A). Details in MODULES.md "Pin, tab menu actions and tab search".
+- No new chrome command, so no build.rs, capability or ATTACKED change. New menu shortcut `tab_search` is in `menu::SHORTCUTS` and the STUDY list.
+- Selftest: `IRON_ONLY_QOLC2=1` 9/9; each control fails its own line (`nopinsort` also fails the session line: the same code). The group is not in the full run (its last line closes every other tab). Tab search filters the chrome's own tab list, not `suggest` (suggest drops a second tab with the same address, which Duplicate makes). `IRON_ONLY_ATTACK` and `IRON_ONLY_BASICS` pass. cargo test 466 (467 with selftest); npm run check 0 errors.
+- Hand checks for Ali: right-click a tab: Pin, Duplicate (press Back in the copy), Close Other Tabs, Close to the Right, then Cmd+Shift+T brings the closed ones back; quit and reopen to see pins stay; Cmd+Shift+A, type, Enter, Esc.
+- Not done: a keyboard key for Pin or Duplicate; the crash-offer merge drops pins.
+
 ## QoL batch C fix round 1: icon fetch hardening (02/12/26)
 - Fixed (Codex adversarial review): (1) public addresses only, at connect time, by a resolver hook in ureq (`PublicOnly`); no redirects. (2) table capped at 2000 rows and 8 MB, host map at 2000, chrome keeps pictures only for open tabs. (3) one worker thread, queue of 32, started with `Builder::spawn` (no panic if it cannot start). (4) header size check, 256 x 256 at most (PNG, GIF, JPEG, WebP, ICO).
 - Selftest: IRON_ONLY_QOLC 11/11; new lines 302, loopback name, 16384 px PNG, table cap; controls `redirect`, `nofilter`, `nodims`, `nocap` each fail only their line. `IRON_ONLY_ATTACK=1` runs only the ACL attack group.

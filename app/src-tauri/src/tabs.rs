@@ -28,7 +28,7 @@ const MAX_LEFT: u32 = 480;
 const MAX_TOP: u32 = 400;
 
 /// Most closed tabs we remember for "reopen closed tab".
-const CLOSED_MAX: usize = 25;
+pub(crate) const CLOSED_MAX: usize = 25;
 /// Closed tabs the home screen can list (url and title, newest first).
 const RECENT_MAX: usize = 10;
 /// Most tabs open at once. Stops a page that opens tabs in a loop.
@@ -216,6 +216,9 @@ pub struct Tab {
     /// Sleeping (Phase 7 item 4): the view is closed to save memory, and `lazy` is set too, so the tab
     /// is treated like a restored one that was never shown. The chrome draws a mark.
     pub asleep: bool,
+    /// Pinned: sits at the front as a narrow icon chip with no close button, and is saved in the session.
+    /// Pinned tabs are always before the others (`set_pinned`, `move_locked`, `restore` keep it so).
+    pub pinned: bool,
     /// WebKit's saved back and forward list for a sleeping tab (`mac::take_state`). Memory only.
     #[serde(skip)]
     slept: Option<Vec<u8>>,
@@ -278,7 +281,7 @@ pub struct Tab {
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -2838,6 +2841,8 @@ pub fn session_snapshot(app: &AppHandle) -> crate::session::Session {
         },
         active: i.active.and_then(|a| i.tabs.iter().filter(kept).position(|t| t.id == a)).unwrap_or(0),
         closed: i.closed.iter().map(|c| c.1.clone()).collect(),
+        // Pinned tabs are always first, so a count says which ones (a local page is not saved, so not counted).
+        pinned: if qol2_control("nopinsave") { 0 } else { i.tabs.iter().filter(kept).filter(|t| t.pinned).count() },
     })
 }
 
@@ -2859,6 +2864,14 @@ pub fn restore(app: &AppHandle, session: &crate::session::Session, replace: Opti
                 i.next
             })
             .collect()
+    });
+    // The first `pinned` saved tabs were pinned. Tabs already open (a restore after a crash offer) stay
+    // behind them: a stable sort keeps every other order.
+    with(app, |i| {
+        for t in i.tabs.iter_mut().filter(|t| ids.iter().take(session.pinned).any(|p| *p == t.id)) {
+            t.pinned = true;
+        }
+        i.tabs.sort_by_key(|t| !t.pinned);
     });
     let Some(&active_id) = ids.get(session.active.min(ids.len().saturating_sub(1))) else { return Ok(()) };
     // Build the active tab before touching anything else. Undo everything if that fails.
@@ -3366,7 +3379,10 @@ fn move_locked(app: &AppHandle, id: u32, index: usize) -> Result<(), String> {
     with(app, |i| {
         let shown: Vec<usize> = i.tabs.iter().enumerate().filter(|(_, t)| !t.hidden).map(|(n, _)| n).collect();
         let from = shown.iter().position(|&n| i.tabs[n].id == id).ok_or("no such tab")?;
-        let dest = shown[index.min(shown.len() - 1)];
+        // Pinned and other tabs stay apart: a pinned tab moves only among the pinned, the rest only after them.
+        let pins = shown.iter().filter(|&&n| i.tabs[n].pinned).count();
+        let (lo, hi) = if qol2_control("noclamp") { (0, shown.len() - 1) } else if i.tabs[shown[from]].pinned { (0, pins - 1) } else { (pins, shown.len() - 1) };
+        let dest = shown[index.clamp(lo, hi)];
         let tab = i.tabs.remove(shown[from]);
         i.tabs.insert(dest, tab);
         Ok::<(), String>(())
@@ -3390,6 +3406,144 @@ pub fn move_active(app: &AppHandle, delta: i32) -> Result<(), String> {
         return Ok(());
     }
     move_locked(app, s.tabs[at].id, to as usize)
+}
+
+/// Selftest negative controls for the QoL C2 group (IRON_QOLC2_CONTROL=<name>): `nopinsort` pins a tab
+/// without moving it, `nopinsave` leaves the pinned count out of the session, `nostate` makes a
+/// duplicate without the back list, `closeself` lets Close Other Tabs close the kept tab too, `noclamp`
+/// lets move_tab cross the pinned line, `closeleft` makes Close Tabs to the Right close the left side
+/// (and the kept tab), `forgetclosed` and `forgetothers` empty Recently Closed after Close Tabs to the
+/// Right and after Close Other Tabs, `sealslept` lets a sleeping sealed tab hand its list to a copy, `losepin` drops the pin when a Home tab opens a page.
+#[cfg(feature = "selftest")]
+pub fn qol2_control(name: &str) -> bool {
+    std::env::var("IRON_QOLC2_CONTROL").is_ok_and(|v| v == name)
+}
+#[cfg(not(feature = "selftest"))]
+pub fn qol2_control(_: &str) -> bool {
+    false
+}
+
+/// Pin or unpin tab `id`. A pinned tab goes to the end of the pinned group (the front of the strip),
+/// an unpinned one to the start of the others, like Chrome.
+pub fn set_pinned(app: &AppHandle, id: u32, on: bool) -> Result<(), String> {
+    let _op = op_lock(app);
+    with(app, |i| {
+        let at = i.tabs.iter().position(|t| t.id == id && !t.hidden).ok_or("no such tab")?;
+        let mut tab = i.tabs.remove(at);
+        tab.pinned = on;
+        let to = if qol2_control("nopinsort") { at } else { i.tabs.iter().position(|t| !t.hidden && !t.pinned).unwrap_or(i.tabs.len()) };
+        i.tabs.insert(to, tab);
+        Ok::<(), String>(())
+    })?;
+    push(app);
+    Ok(())
+}
+
+/// WebKit's saved back and forward list and address of a live tab (on the main thread, as sleep does).
+#[cfg(target_os = "macos")]
+fn live_state(app: &AppHandle, id: u32) -> Option<(Vec<u8>, String)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    webview(app, id).ok()?.with_webview(move |pw| {
+        let _ = tx.send(crate::mac::take_state(pw.inner()).zip(crate::mac::current_url(pw.inner())));
+    }).ok()?;
+    rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live_state(_: &AppHandle, _: u32) -> Option<(Vec<u8>, String)> {
+    None
+}
+
+/// Duplicate tab `id`: a new active tab right after it (after the pinned ones if it is pinned) with the
+/// same back and forward list, when WebKit gives one. The copy is built like a woken sleeping tab
+/// (`materialize`): the saved list goes into a blank view and WebKit loads the page once. A tab Iron
+/// cannot read the list of (not loaded yet, failed, or a page that Iron filled a password in, whose
+/// list would carry form text) is copied as its address only.
+pub fn duplicate(app: &AppHandle, id: u32) -> Result<u32, String> {
+    let _op = op_lock(app);
+    if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
+        return Err(TOO_MANY.into());
+    }
+    let src = with(app, |i| i.tabs.iter().find(|t| t.id == id && !t.hidden && t.file.is_none()).cloned()).ok_or("no such tab")?;
+    let addr = saved_addr(&src);
+    // A sealed tab (a password was filled) never hands its list on, awake or asleep (`sealslept`: only a live one is checked).
+    let state = if src.home || qol2_control("nostate") || (src.sealed && !qol2_control("sealslept")) {
+        None
+    } else if src.slept.is_some() {
+        src.slept.clone().zip(src.slept_url.clone())
+    } else if !src.lazy && src.loaded && !src.failed && !src.crashed && !src.sealed {
+        live_state(app, id)
+    } else {
+        None
+    };
+    let new = with(app, |i| {
+        let at = i.tabs.iter().position(|t| t.id == id)?;
+        let url = Url::parse(&addr).ok();
+        let nid = match &url {
+            Some(u) => reserve(i, u, Some(id), vec![], false),
+            None => {
+                i.next += 1;
+                i.tabs.push(Tab::blank(i.next));
+                i.next
+            }
+        };
+        let mut tab = i.tabs.pop()?;
+        if src.home {
+            tab = Tab::home(nid);
+        } else {
+            tab.title = src.title.clone();
+            tab.url = addr.clone();
+            tab.zoom = src.zoom;
+            tab.lazy = true;
+            if let Some((bytes, expect)) = state {
+                (tab.asleep, tab.slept, tab.slept_url) = (true, Some(bytes), Some(expect));
+            }
+        }
+        let to = if src.pinned { i.tabs.iter().position(|t| !t.hidden && !t.pinned).unwrap_or(i.tabs.len()) } else { at + 1 };
+        i.tabs.insert(to, tab);
+        Some(nid)
+    });
+    let nid = new.ok_or("that tab changed, try again")?;
+    if let Err(e) = show_only(app, nid) {
+        if let Some(w) = app.get_webview(&label(nid)) {
+            let _ = w.close();
+            crate::shield::forget(app, &label(nid));
+        }
+        with(app, |i| i.tabs.retain(|t| t.id != nid));
+        push(app);
+        return Err(e);
+    }
+    Ok(nid)
+}
+
+/// Close every tab of the strip that is not pinned and not `id`, or with `right`, every unpinned tab
+/// after it. The kept tab becomes the active one first, so no close picks another tab to show. Each
+/// close is the normal one (`close_locked`), so Recently Closed and Home fill as for any close.
+/// Hidden pages stay.
+pub fn close_many(app: &AppHandle, id: u32, right: bool) -> Result<usize, String> {
+    let _op = op_lock(app);
+    let shown: Vec<(u32, bool)> = with(app, |i| i.tabs.iter().filter(|t| !t.hidden).map(|t| (t.id, t.pinned)).collect());
+    let at = shown.iter().position(|t| t.0 == id).ok_or("no such tab")?;
+    show_only(app, id)?;
+    let victims: Vec<u32> = shown.iter().enumerate().filter(|(n, t)| !t.1 && if right { (*n > at) != qol2_control("closeleft") } else { t.0 != id || qol2_control("closeself") }).map(|(_, t)| t.0).collect();
+    for v in &victims {
+        close_locked(app, *v)?;
+    }
+    if qol2_control(if right { "forgetclosed" } else { "forgetothers" }) {
+        with(app, |i| (i.closed.clear(), i.recent.clear()));
+    }
+    Ok(victims.len())
+}
+
+/// Reload every tab that has a page (placeholders and sleeping tabs load when shown; Home has no page).
+pub fn reload_all(app: &AppHandle) -> Result<(), String> {
+    let _op = op_lock(app);
+    let ids: Vec<u32> = with(app, |i| i.tabs.iter().filter(|t| !t.hidden && !t.lazy && !t.home).map(|t| t.id).collect());
+    for id in ids {
+        // One tab that cannot reload (a refused address) must not stop the rest.
+        let _ = reload_with(app, id, false);
+    }
+    Ok(())
 }
 
 /// Make tab number `n` (0 is the first) active. `None` means the last tab.
@@ -3444,8 +3598,11 @@ fn navigate_tab(app: &AppHandle, id: u32, url: Url, ali: bool) -> Result<(), Str
 // the webview. On an error it is a home tab again.
 fn leave_home(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
     let _op = op_lock(app);
+    // The whole tab is replaced below, so a pin must be carried over by hand (a lost pin would break
+    // "pinned tabs come first").
+    let pinned = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.pinned));
     let woke = with(app, |i| {
-        i.tabs.iter_mut().find(|t| t.id == id && t.home).map(|t| *t = Tab { target: url.as_str().to_string(), lazy: true, ..Tab::blank(id) }).is_some()
+        i.tabs.iter_mut().find(|t| t.id == id && t.home).map(|t| *t = Tab { target: url.as_str().to_string(), lazy: true, pinned: pinned && !qol2_control("losepin"), ..Tab::blank(id) }).is_some()
     });
     if !woke {
         return Err("that tab changed, try again".into());
@@ -3456,7 +3613,7 @@ fn leave_home(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
             let _ = w.close();
             crate::shield::forget(app, &label(id));
         }
-        with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| *t = Tab::home(id)));
+        with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| *t = Tab { pinned, ..Tab::home(id) }));
         push(app);
         return Err(e);
     }
