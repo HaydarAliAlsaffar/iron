@@ -14,6 +14,7 @@
     "allow-go-back",
     "allow-go-forward",
     "allow-reload",
+    "allow-stop-load",
     "allow-reset-zoom",
     "allow-suggest",
     "allow-autofill",

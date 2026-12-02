@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Spike 20</title>
+<p>Spike 20 passkey probe. Nothing here is saved.</p>
+<script>
+// Every call is aborted after `ms`, so no system sheet stays up and nothing can finish without a click.
+function rnd(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return a; }
+async function caps() {
+  const r = { origin: location.origin, secure: window.isSecureContext, focus: document.hasFocus(),
+    pkc: typeof PublicKeyCredential, creds: typeof navigator.credentials };
+  try { r.uvpaa = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(); } catch (e) { r.uvpaa = e.name + ": " + e.message; }
+  try { r.conditional = await PublicKeyCredential.isConditionalMediationAvailable(); } catch (e) { r.conditional = e.name + ": " + e.message; }
+  return JSON.stringify(r);
+}
+async function probe(kind, ms) {
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms), t0 = performance.now();
+  const act = navigator.userActivation ? navigator.userActivation.isActive : "n/a";
+  const pk = kind === "get"
+    ? { challenge: rnd(32), rpId: location.hostname, timeout: ms, userVerification: "discouraged", allowCredentials: [] }
+    : { challenge: rnd(32), rp: { id: location.hostname, name: "Iron spike 20" },
+        user: { id: rnd(16), name: "iron-spike20-" + Date.now(), displayName: "Iron spike 20" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+        authenticatorSelection: { userVerification: "discouraged", residentKey: "discouraged" }, attestation: "none", timeout: ms };
+  try {
+    const c = await navigator.credentials[kind]({ publicKey: pk, signal: ac.signal });
+    return JSON.stringify({ kind, ok: true, type: c && c.type, ms: Math.round(performance.now() - t0), act, focus: document.hasFocus() });
+  } catch (e) {
+    return JSON.stringify({ kind, ok: false, name: e.name, message: e.message, aborted: ac.signal.aborted, ms: Math.round(performance.now() - t0), act, focus: document.hasFocus() });
+  } finally { clearTimeout(t); }
+}
+</script>

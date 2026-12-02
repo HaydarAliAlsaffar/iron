@@ -1,5 +1,16 @@
 # Handoff
 
+## QoL batch A: swipe and keys (02/12/26)
+- What: two-finger swipe back and forward on every visible tab; Cmd+[ and Cmd+] (Back, Forward); Ctrl+Tab and Ctrl+Shift+Tab (tabs); Cmd+. (Stop Loading); Cmd+Shift+R (Reload Without Cache); the reload button becomes a stop X while a page loads; Esc in the address bar stops a load when no suggestion list is open. Details: DECISIONS last row, MODULES "QoL batch A".
+- The swipe is WebKit's own back or forward, so on_navigation (agent refusal, frozen tab, scripted-page block, POST-again stop) sees it like the Back button. Claude tabs keep the swipe (Ali's own gesture). The swipe itself cannot be driven by a test: the selftest checks the switch is on, and that Cmd+[ passes on_navigation.
+- Not done: Esc while the page has focus (needs a field-focus check). A Stop pressed before the request leaves the browser leaves WebKit's isLoading true (measured; the next load works; the chrome shows loaded).
+- Checks: cargo test 441 pass with and without selftest; npm run check 0 errors; IRON_ONLY_BASICS all pass (5 new qol lines); controls nogesture, nostop, softreload each fail only their line; AGENT_ACT ALL PASS; HEADLESS only the known zoom pill line. Not run: the ACL attack group (the new `stop_load` command is added to its two lists).
+- Hand checks for Ali: swipe two fingers on a page and on a Claude-shared tab; Cmd+[ and Cmd+]; Ctrl+Tab; Cmd+. on a slow page; Cmd+Shift+R on a cached page; the stop X while loading.
+## QoL G1 and G2: import cap and History menu (02/12/26)
+- G1 was already built (29/11/26: Import from Brave brings history and bookmarks, with tests). Only change: history cap 100,000 to 50,000. Chrome not added (more than 20 lines: brave.rs is tied to Brave's folder, running check and profile picker). The alert wording is the existing one ("History: N entries. Bookmarks: N added, M skipped.").
+- G2: History menu now has Recently Closed and the last 10 pages. Refills on tab-list changes only. See MODULES "History menu list".
+- Hand check for Ali: visit a few pages, open History: the newest 10 are listed, click one (new tab); close a tab, Recently Closed lists it, click it (it reopens).
+
 ## YouTube "Ad blockers are not allowed" dialog (01/12/26)
 - Cause: the lists were fresh, but uBO's two key YouTube rules in quick-fixes (`rpnt` line 25, uBO's anti-detection script; `rmnt` line 77) used scriptlets our converter never shipped (uBO runs them in its ISOLATED world, and the converter dropped all of those). adblock-rust skips a rule whose scriptlet is missing, with no error. Proven: in 7c5e5ef those rules were silent no-ops (the control build has no anti-detection script, and a handler named onAbnormalityDetected runs); after the fix the script is in the page and that handler is dropped. Likely, not seen here: the live abnormality check is what raised Ali's dialog (Iron stripped the ad payload, which YouTube treats as abnormal). Details: DECISIONS last row.
 - Fix: the converter keeps `remove-node-text` and `trusted-replace-node-text` (resources regenerated from the same uBO 1.77.0 source; 1.77.4 is byte-identical for these files). Site cosmetic exceptions (`youtube.com#@#.video-ads`) now turn off the generic hide on that site (`unless-domain`, CONVERT_VERSION 4).

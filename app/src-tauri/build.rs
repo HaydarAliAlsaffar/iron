@@ -11,6 +11,7 @@ const COMMANDS: &[&str] = &[
     "go_back",
     "go_forward",
     "reload",
+    "stop_load",
     "reset_zoom",
     "suggest",
     "autofill",

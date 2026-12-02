@@ -167,6 +167,12 @@ async fn reload(webview: Webview, id: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn stop_load(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::stop(webview.app_handle(), id)
+}
+
+#[tauri::command]
 async fn reset_zoom(webview: Webview, id: u32) -> Result<(), String> {
     tab_guard(&webview, id)?;
     tabs::zoom_reset(webview.app_handle(), id)
@@ -744,7 +750,7 @@ fn main() {
     let mut app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
-            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, navigate, go_back, go_forward, reload, reset_zoom,
+            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
             suggest, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo,

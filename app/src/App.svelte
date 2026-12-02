@@ -226,6 +226,7 @@
 
   function keys(e: KeyboardEvent) {
     if (e.key === 'Escape') {
+      if (loading && !suggestions.length) nav('stop_load'); // a first Esc closes the list; with none open it stops the load
       editing = false;
       addr = current?.url ?? '';
       suggestions = [];
@@ -362,7 +363,7 @@
     untrack(() => leaveClaude(t, u, d));
   });
 
-  function nav(cmd: 'go_back' | 'go_forward' | 'reload') {
+  function nav(cmd: 'go_back' | 'go_forward' | 'reload' | 'stop_load') {
     if (snap.active !== null && !current?.home) call(cmd, { id: snap.active });
   }
 
@@ -479,7 +480,11 @@
       <span class="div"></span>
       <button class="ib" title="Forward" aria-label="Forward" onclick={() => nav('go_forward')}>{@render icon('M6 3l5 5-5 5')}</button>
       <span class="div"></span>
-      <button class="ib" title="Reload" aria-label="Reload" onclick={() => nav('reload')}>{@render icon('M13 8a5 5 0 1 1-1.6-3.7M13 2.5V5h-2.5')}</button>
+      {#if loading}
+        <button class="ib" title="Stop" aria-label="Stop" onclick={() => nav('stop_load')}>{@render icon('M4 4l8 8M12 4l-8 8')}</button>
+      {:else}
+        <button class="ib" title="Reload" aria-label="Reload" onclick={() => nav('reload')}>{@render icon('M13 8a5 5 0 1 1-1.6-3.7M13 2.5V5h-2.5')}</button>
+      {/if}
     </div>
   </div>
 

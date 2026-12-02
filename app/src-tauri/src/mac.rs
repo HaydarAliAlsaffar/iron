@@ -168,6 +168,26 @@ pub fn stop_loading(ptr: *mut c_void) {
     }
 }
 
+/// Reload and skip the cache (Cmd+Shift+R). Main thread.
+pub fn reload_from_origin(ptr: *mut c_void) {
+    if let Some(wk) = unsafe { ptr.cast::<WKWebView>().as_ref() } {
+        unsafe { wk.reloadFromOrigin() };
+    }
+}
+
+/// Two-finger swipe back and forward on the view (A1). The swipe goes through WebKit's own back and
+/// forward, so every navigation check in tabs.rs `on_navigation` sees it like the Back button. Main thread.
+pub fn allow_gestures(ptr: *mut c_void) {
+    if let Some(wk) = unsafe { ptr.cast::<WKWebView>().as_ref() } {
+        unsafe { wk.setAllowsBackForwardNavigationGestures(true) };
+    }
+}
+
+/// Is the swipe on? (Selftest.) Main thread.
+pub fn gestures_allowed(ptr: *mut c_void) -> bool {
+    unsafe { ptr.cast::<WKWebView>().as_ref() }.is_some_and(|wk| unsafe { wk.allowsBackForwardNavigationGestures() })
+}
+
 /// Load a local page with WebKit read access to `access` (tabs.rs passes the file's folder; WebKit
 /// widens a single file to its folder anyway). Not loadRequest, which sets no read scope. Main thread.
 pub fn load_file(ptr: *mut c_void, file: &std::path::Path, access: &std::path::Path) {

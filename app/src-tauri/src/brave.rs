@@ -1001,7 +1001,7 @@ fn run(app: &AppHandle) -> Result<Option<String>, String> {
 // ---- History and bookmarks ----
 
 /// Most history rows read (newest first), bookmark nodes walked, and folder depth followed.
-const MAX_HISTORY: i64 = 100_000;
+const MAX_HISTORY: i64 = 50_000;
 const MAX_URL_CHARS: usize = crate::nav::MAX_INPUT;
 const MAX_NODES: usize = 200_000;
 const MAX_DEPTH: usize = 32;

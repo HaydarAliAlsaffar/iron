@@ -46,6 +46,8 @@ struct Fixture {
     bseen: Mutex<Vec<BHit>>,
     /// Real popups: every /echo request as (n, method, body).
     echo: Mutex<Vec<(String, String, String)>>,
+    /// QoL batch A: every /cachey request as (n, its Cache-Control request header).
+    cachey: Mutex<Vec<(String, String)>>,
 }
 
 /// One request a borrowed-page check sent: its `n` and `k`, the host it reached, when, and which
@@ -172,8 +174,11 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         let (n, k) = (param(query, "n").unwrap_or_default(), if path == "/bpage" { "doc".into() } else { param(query, "k").unwrap_or_default() });
         fx.bseen.lock().unwrap().push(BHit { n, k, host, names: test_cookie_names(&header(&head, "cookie")), at: Instant::now() });
     }
-    if matches!(path, "/page" | "/attack" | "/pwsubmit" | "/sleepmedia" | "/sleepheavy" | "/sleepshield") {
+    if matches!(path, "/page" | "/attack" | "/pwsubmit" | "/sleepmedia" | "/sleepheavy" | "/sleepshield" | "/slow") {
         *fx.hits.lock().unwrap().entry(param(query, "n").unwrap_or_default()).or_default() += 1;
+    }
+    if path == "/cachey" {
+        fx.cachey.lock().unwrap().push((param(query, "n").unwrap_or_default(), header(&head, "cache-control")));
     }
     // A slow download: headers and half the body, a pause, then the rest. It stays running
     // long enough for a second download of the same URL to try to start.
@@ -203,6 +208,11 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             (302, String::new())
         }
         ("GET", "/page") => (200, format!("<!doctype html><title>{}</title>ok", param(query, "n").unwrap_or_default())),
+        // A page the browser may keep for an hour: a plain reload may use it, a hard reload must ask again.
+        ("GET", "/cachey") => {
+            cache = "max-age=3600";
+            (200, format!("<!doctype html><title>{}</title>cachey", param(query, "n").unwrap_or_default()))
+        }
         // Clear Data for This Site: `set=1` stores a cookie and a local storage value; every load reports what the page can see.
         ("GET", "/cspage") => {
             let set = param(query, "set").is_some();
@@ -616,6 +626,7 @@ const ATTACK_JS: &str = r#"
     ["go_back", { id: victim }],
     ["go_forward", { id: victim }],
     ["reload", { id: victim }],
+    ["stop_load", { id: victim }],
     ["reset_zoom", { id: victim }],
     ["reopen_closed_tab", {}],
     ["suggest", { query: "a" }],
@@ -921,6 +932,7 @@ const ATTACKED: &[&str] = &[
     "go_back",
     "go_forward",
     "reload",
+    "stop_load",
     "reset_zoom",
     "suggest",
     "list_history",
@@ -1591,6 +1603,12 @@ impl Run {
             ("reload", "CmdOrCtrl+R"),
             ("back", "CmdOrCtrl+Left"),
             ("forward", "CmdOrCtrl+Right"),
+            ("back_alt", "CmdOrCtrl+["),             // Chrome's own Back key (QoL batch A, not in STUDY.md)
+            ("forward_alt", "CmdOrCtrl+]"),
+            ("reload_hard", "CmdOrCtrl+Shift+R"),
+            ("stop", "CmdOrCtrl+."),
+            ("next_tab_tab", "Ctrl+Tab"),
+            ("prev_tab_tab", "Ctrl+Shift+Tab"),
             ("next_tab", "CmdOrCtrl+Shift+]"),
             ("prev_tab", "CmdOrCtrl+Shift+["),
             ("next_tab_alt", "CmdOrCtrl+Alt+Right"),
@@ -11386,6 +11404,16 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only the History menu line (IRON_ONLY_HISTMENU=1; IRON_HISTMENU_CONTROL=nosync is the negative control).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_HISTMENU").is_some() {
+            let r = run.history_menu_one();
+            run.report("history menu: the last 10 pages (titles cut to 50) and Recently Closed list, a click opens each in a new tab, and a click from an older list does nothing", r);
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the Phase 7 item 6 tests, sync (IRON_ONLY_SYNC=1).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_SYNC").is_some() {
@@ -20396,6 +20424,151 @@ impl Run {
         self.report("basics: the print operation's view has a size", r);
         let r = self.basics_shortcuts();
         self.report("basics: Cmd+D bookmarks and unbookmarks, Cmd+Y shows History, Cmd+Shift+L toggles the sidebar", r);
+        let r = self.qol_back_keys();
+        self.report("qol: Cmd+[ goes back and Cmd+] forward through the navigation check; Cmd+] with nothing ahead does nothing", r);
+        let r = self.qol_tab_keys();
+        self.report("qol: Ctrl+Tab and Ctrl+Shift+Tab cycle the tabs and wrap", r);
+        let r = self.qol_stop();
+        self.report("qol: Stop (Cmd+.) cancels a slow load, the old page stays and the tab is not marked failed", r);
+        let r = self.qol_hard_reload();
+        self.report("qol: Reload Without Cache asks the server again; a plain reload does not say no-cache", r);
+        let r = self.qol_gestures();
+        self.report("qol: swipe back and forward is on for a normal tab", r);
+    }
+
+    fn qol_view_bool(&self, id: u32, f: fn(*mut std::ffi::c_void) -> bool) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let Some(w) = self.app.get_webview(&format!("tab-{id}")) else { return false };
+        let _ = w.with_webview(move |pw| {
+            let _ = tx.send(f(pw.inner()));
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+    }
+
+    fn qol_back_keys(&self) -> Result<String, String> {
+        let u = |n: &str| Url::parse(&self.fx.url("127.0.0.1", &format!("/page?n={n}"))).unwrap();
+        let url_of = |id: u32| tabs::snapshot(&self.app).tabs.iter().find(|t| t.id == id).map(|t| t.url.clone()).unwrap_or_default();
+        let id = tabs::open(&self.app, u("qb1"))?;
+        let at = |n: &str| wait(|| tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded) && url_of(id).ends_with(&format!("n={n}")));
+        let mut steps = vec![at("qb1")];
+        tabs::navigate(&self.app, id, u("qb2"))?;
+        steps.push(at("qb2"));
+        crate::menu::run(&self.app, "forward_alt")?; // no page ahead: nothing moves
+        sleep(Duration::from_millis(400));
+        steps.push(url_of(id).ends_with("n=qb2"));
+        let before = tabs::nav_requests(&self.app, id);
+        crate::menu::run(&self.app, "back_alt")?;
+        steps.push(at("qb1"));
+        // The back went through on_navigation, where the agent, POST and typed-mark checks live.
+        steps.push(tabs::nav_requests(&self.app, id) > before);
+        crate::menu::run(&self.app, "forward_alt")?;
+        // (A page WebKit brings back from its own cache may not report Finished: the address is enough.)
+        steps.push(wait(|| url_of(id).ends_with("n=qb2")));
+        let last = url_of(id);
+        let _ = tabs::close(&self.app, id);
+        if steps.iter().all(|&b| b) {
+            Ok("Cmd+] with nothing ahead stayed; Cmd+[ went to page 1 and the navigation check saw it; Cmd+] went to page 2".into())
+        } else {
+            Err(format!("steps {steps:?}, url {last}"))
+        }
+    }
+
+    fn qol_tab_keys(&self) -> Result<String, String> {
+        let ids: Vec<u32> = ["qt1", "qt2", "qt3"].iter().map(|n| self.basics_tab(n, "/page")).collect::<Result<_, _>>()?;
+        let active = || tabs::snapshot(&self.app).active;
+        let first = tabs::snapshot(&self.app).tabs.first().map(|t| t.id);
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        // New tabs go last, in order: the middle one's neighbours are the other two.
+        tabs::switch(&self.app, ids[1])?;
+        crate::menu::run(&self.app, "next_tab_tab")?;
+        got.push(active());
+        want.push(Some(ids[2]));
+        crate::menu::run(&self.app, "prev_tab_tab")?;
+        crate::menu::run(&self.app, "prev_tab_tab")?;
+        got.push(active());
+        want.push(Some(ids[0]));
+        // The last tab wraps to the first, and the first back to the last.
+        for _ in 0..3 {
+            crate::menu::run(&self.app, "next_tab_tab")?;
+        }
+        got.push(active());
+        want.push(first);
+        crate::menu::run(&self.app, "prev_tab_tab")?;
+        got.push(active());
+        want.push(Some(ids[2]));
+        for id in ids {
+            let _ = tabs::close(&self.app, id);
+        }
+        if got == want {
+            Ok("next went to the next tab, previous back and on; the last tab wrapped to the first and back".into())
+        } else {
+            Err(format!("got {got:?}, wanted {want:?}"))
+        }
+    }
+
+    fn qol_stop(&self) -> Result<String, String> {
+        let id = self.basics_tab("qs1", "/page")?;
+        let slow = Url::parse(&self.fx.url("127.0.0.1", "/slow?n=qs2")).unwrap();
+        tabs::navigate(&self.app, id, slow)?;
+        // Stop once the request is at the server (the page answers 1.5 s later): a stop before the
+        // request leaves leaves WebKit's isLoading stuck on.
+        let started = wait(|| self.fx.hits("qs2") > 0) && self.qol_view_bool(id, crate::mac::is_loading);
+        crate::menu::run(&self.app, "stop")?;
+        let mut trace = Vec::new();
+        let stopped = wait(|| {
+            let l = self.qol_view_bool(id, crate::mac::is_loading);
+            trace.push((l, tabs::snapshot(&self.app).tabs.iter().find(|t| t.id == id).map(|t| (t.url.clone(), t.loaded))));
+            !l
+        });
+        println!("INFO   stop trace: {} samples, first {:?}", trace.len(), trace.first());
+        // The slow page answers 1.5 s after the request: wait past it.
+        sleep(Duration::from_millis(2500));
+        println!("INFO   stop: server saw the slow request: {}", self.fx.spans.lock().unwrap().iter().any(|s| s.0 == "qs2"));
+        let t = tabs::snapshot(&self.app).tabs.into_iter().find(|t| t.id == id);
+        let after = Url::parse(&self.fx.url("127.0.0.1", "/page?n=qs3")).unwrap();
+        tabs::navigate(&self.app, id, after)?;
+        sleep(Duration::from_millis(1500));
+        println!("INFO   stop: next load: loading {}, url {:?}", self.qol_view_bool(id, crate::mac::is_loading), tabs::snapshot(&self.app).tabs.iter().find(|t| t.id == id).map(|t| t.url.clone()));
+        let _ = tabs::close(&self.app, id);
+        let t = t.ok_or("tab gone")?;
+        if started && stopped && t.url.ends_with("n=qs1") && !t.failed && t.loaded {
+            Ok("the slow load was cut, the first page stayed, nothing marked failed".into())
+        } else {
+            Err(format!("started {started}, stopped {stopped}, url {}, failed {}, loaded {}", t.url, t.failed, t.loaded))
+        }
+    }
+
+    fn qol_hard_reload(&self) -> Result<String, String> {
+        let id = self.basics_tab("qh1", "/cachey")?;
+        let heads = |n: &str| self.fx.cachey.lock().unwrap().iter().filter(|h| h.0 == n).map(|h| h.1.clone()).collect::<Vec<_>>();
+        let first = heads("qh1").len();
+        let reloaded = |k: usize| wait(|| heads("qh1").len() >= k && tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded));
+        tabs::reload(&self.app, id)?;
+        sleep(Duration::from_millis(800));
+        let soft = heads("qh1");
+        let soft_no_cache = soft.iter().skip(first).any(|h| h.to_ascii_lowercase().contains("no-cache"));
+        crate::menu::run(&self.app, "reload_hard")?;
+        let got = reloaded(first + 1);
+        sleep(Duration::from_millis(500));
+        let all = heads("qh1");
+        let hard_no_cache = all.iter().skip(soft.len()).any(|h| h.to_ascii_lowercase().contains("no-cache"));
+        let _ = tabs::close(&self.app, id);
+        if got && hard_no_cache && !soft_no_cache {
+            Ok(format!("the hard reload sent no-cache; the plain reload did not (requests seen: {all:?})"))
+        } else {
+            Err(format!("got {got}, hard no-cache {hard_no_cache}, soft no-cache {soft_no_cache}, requests {all:?}"))
+        }
+    }
+
+    fn qol_gestures(&self) -> Result<String, String> {
+        let id = self.basics_tab("qg1", "/page")?;
+        let on = self.qol_view_bool(id, crate::mac::gestures_allowed);
+        let _ = tabs::close(&self.app, id);
+        if on {
+            Ok("allowsBackForwardNavigationGestures is true on a new tab".into())
+        } else {
+            Err("gestures are off on a normal tab".into())
+        }
     }
 
 
@@ -20432,6 +20605,69 @@ impl Run {
             return Err(format!("no report from {host} for {n}"));
         }
         Ok((id, self.fx.latest(n).unwrap_or_default()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn history_menu_one(&self) -> Result<String, String> {
+        let sync = || {
+            if std::env::var("IRON_HISTMENU_CONTROL").is_ok_and(|v| v == "nosync") {
+                return;
+            }
+            crate::menu::sync_history(&self.app);
+        };
+        let tab_urls = || tabs::snapshot(&self.app).tabs.into_iter().map(|t| t.url).collect::<Vec<_>>();
+        // 12 pages, so only the newest 10 show; one title is long and one carries control and bidi characters.
+        let now = crate::db::now_ms() + 1_000_000;
+        self.app.state::<crate::db::Db>().run(|c| {
+            for i in 0..12i64 {
+                let title = match i {
+                    11 => "L".repeat(120),
+                    10 => "Evil\u{202E}\ntitle".to_string(),
+                    _ => format!("Hist {i}"),
+                };
+                crate::history::record(c, &self.fx.url("127.0.0.1", &format!("/page?n=histmenu{i}")), &title, now + i)?;
+            }
+            Ok(())
+        })?;
+        sync();
+        let (visited, _) = crate::menu::history_items(&self.app);
+        let texts: Vec<&str> = visited.iter().map(|v| v.0.as_str()).collect();
+        let long = "L".repeat(50) + "\u{2026}";
+        if visited.len() != 10 || texts[0] != long || texts[1] != "Eviltitle" || texts[2] != "Hist 9" || texts[9] != "Hist 2" {
+            return Err(format!("page items: {texts:?}"));
+        }
+        // A click opens the page in a new tab.
+        let before = tab_urls().len();
+        crate::menu::run(&self.app, &visited[2].1)?;
+        if !wait(|| self.fx.hits("histmenu9") >= 1) || tab_urls().len() != before + 1 {
+            return Err(format!("the click did not open its page: {:?}", tab_urls()));
+        }
+        // An older list's id does nothing: change the list, then press the id from before.
+        self.app.state::<crate::db::Db>().run(|c| crate::history::record(c, &self.fx.url("127.0.0.1", "/page?n=histmenunew"), "New", now + 100))?;
+        sync();
+        let n = tab_urls().len();
+        crate::menu::run(&self.app, &visited[3].1)?;
+        std::thread::sleep(Duration::from_millis(300));
+        if tab_urls().len() != n {
+            return Err("a click from an older list opened a tab".into());
+        }
+        // Recently Closed: close a page and reopen it from the menu.
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", "/page?n=histclosed")).unwrap())?;
+        if !wait(|| self.fx.hits("histclosed") >= 1) {
+            return Err("the page to close did not load".into());
+        }
+        tabs::close(&self.app, id)?;
+        sync();
+        let (_, closed) = crate::menu::history_items(&self.app);
+        let Some(item) = closed.iter().find(|c| c.0.contains("histclosed")) else { return Err(format!("not in Recently Closed: {closed:?}")) };
+        crate::menu::run(&self.app, &item.1)?;
+        if !wait(|| tab_urls().iter().any(|u| u.contains("histclosed"))) {
+            return Err("the closed tab did not reopen".into());
+        }
+        for t in tabs::snapshot(&self.app).tabs.into_iter().filter(|t| t.url.contains("histmenu") || t.url.contains("histclosed")) {
+            let _ = tabs::close(&self.app, t.id);
+        }
+        Ok(format!("{} page items, labels cut and cleaned, click opened one, a stale id did nothing, a closed tab reopened", visited.len()))
     }
 
     #[cfg(target_os = "macos")]

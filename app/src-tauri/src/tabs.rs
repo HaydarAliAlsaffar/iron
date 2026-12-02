@@ -1976,6 +1976,13 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
         return Err(e.to_string());
     }
     crate::shield::tab_built(app, &label(id));
+    // Swipe back and forward on a visible tab. A hidden page has no one to swipe.
+    #[cfg(target_os = "macos")]
+    if hidden.is_none() && !crate::links::control("nogesture") {
+        if let Some(w) = app.get_webview(&label(id)) {
+            let _ = w.with_webview(|pw| crate::mac::allow_gestures(pw.inner()));
+        }
+    }
     // A popover that is open stays above the new page.
     crate::overlay::raise(app);
     // A hidden page's view goes out of sight in the same step it was made (it never takes focus).
@@ -3365,6 +3372,33 @@ pub fn print(_: &AppHandle) -> Result<(), String> {
 }
 
 pub fn reload(app: &AppHandle, id: u32) -> Result<(), String> {
+    reload_with(app, id, false)
+}
+
+/// Cmd+Shift+R: reload skipping the cache. A failed, file or home tab reloads as for Reload.
+pub fn reload_hard(app: &AppHandle, id: u32) -> Result<(), String> {
+    reload_with(app, id, true)
+}
+
+/// Stop the load of tab `id` (Cmd+. and the stop button). The page stays as far as it got; the
+/// load's watch is cancelled so the tab is not marked failed.
+pub fn stop(app: &AppHandle, id: u32) -> Result<(), String> {
+    // WebKit sends no "Finished" for a stopped load, so mark it done here.
+    with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| (t.watches, t.loaded) = (t.watches + 1, true)));
+    if !crate::links::control("nostop") {
+        stop_loading(app, id);
+    }
+    push(app);
+    Ok(())
+}
+
+/// Selftest: how many navigation requests tab `id` has passed through `on_navigation`.
+#[cfg(feature = "selftest")]
+pub fn nav_requests(app: &AppHandle, id: u32) -> u32 {
+    with(app, |i| i.tabs.iter().find(|t| t.id == id).map_or(0, |t| t.requests as u32))
+}
+
+fn reload_with(app: &AppHandle, id: u32, hard: bool) -> Result<(), String> {
     let w = webview(app, id)?;
     let retry = with(app, |i| i.tabs.iter().find(|t| t.id == id).filter(|t| t.failed || t.url.is_empty()).map(|t| if t.crashed && !t.url.is_empty() { t.url.clone() } else { t.target.clone() }));
     // A local page (the tab has not committed a web page since it was handed over) always reloads
@@ -3383,6 +3417,8 @@ pub fn reload(app: &AppHandle, id: u32) -> Result<(), String> {
             check_target(app, &url)?;
             w.navigate(url)
         }
+        #[cfg(target_os = "macos")]
+        None if hard && !crate::links::control("softreload") => w.with_webview(|pw| crate::mac::reload_from_origin(pw.inner())),
         None => w.reload(),
     }
     .map_err(|e| e.to_string())?;

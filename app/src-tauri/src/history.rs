@@ -62,6 +62,13 @@ pub fn list(c: &Connection, query: &str) -> rusqlite::Result<Vec<Entry>> {
     rows.collect()
 }
 
+/// The `n` pages visited last, newest first (the History menu).
+pub fn latest(c: &Connection, n: i64) -> rusqlite::Result<Vec<Entry>> {
+    let mut stmt = c.prepare("SELECT id, url, title, visit_count, last_visit_ms FROM history ORDER BY last_visit_ms DESC, id DESC LIMIT ?1")?;
+    let rows = stmt.query_map([n], |r| Ok(Entry { id: r.get(0)?, url: r.get(1)?, title: r.get(2)?, visit_count: r.get(3)?, last_visit_ms: r.get(4)? }))?;
+    rows.collect()
+}
+
 /// The `n` most visited pages, most visits first (ties: most recent first). For the home screen.
 pub fn top(c: &Connection, n: i64) -> rusqlite::Result<Vec<Entry>> {
     let mut stmt = c.prepare(
@@ -242,6 +249,17 @@ mod tests {
         // A hostile text can only ever be data: it is never part of the SQL.
         record(&c, "https://x.test/'; DROP TABLE history; --", "", 300).unwrap();
         assert_eq!(top(&c, 100).unwrap().len(), 13);
+    }
+
+    #[test]
+    fn latest_is_newest_first_and_capped() {
+        let c = db();
+        for n in 0..12 {
+            record(&c, &format!("https://s{n}.test/"), "", n).unwrap();
+        }
+        let rows = latest(&c, 10).unwrap();
+        assert_eq!((rows.len(), rows[0].url.as_str(), rows[9].url.as_str()), (10, "https://s11.test/", "https://s2.test/"));
+        assert!(latest(&db(), 10).unwrap().is_empty());
     }
 
     #[test]

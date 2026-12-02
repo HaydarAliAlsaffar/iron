@@ -28,6 +28,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("zoom_reset", "Actual Size", "CmdOrCtrl+0", true),
     ("back", "Back", "CmdOrCtrl+Left", true),
     ("forward", "Forward", "CmdOrCtrl+Right", true),
+    ("back_alt", "Back", "CmdOrCtrl+[", true),
+    ("forward_alt", "Forward", "CmdOrCtrl+]", true),
+    ("reload_hard", "Reload Without Cache", "CmdOrCtrl+Shift+R", true),
+    ("stop", "Stop Loading", "CmdOrCtrl+.", true),
+    ("next_tab_tab", "Next Tab", "Ctrl+Tab", true),
+    ("prev_tab_tab", "Previous Tab", "Ctrl+Shift+Tab", true),
     ("next_tab", "Next Tab", "CmdOrCtrl+Shift+]", true),
     ("prev_tab", "Previous Tab", "CmdOrCtrl+Shift+[", true),
     ("next_tab_alt", "Next Tab", "CmdOrCtrl+Alt+Right", true),
@@ -137,7 +143,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     for id in ["find", "find_next", "find_prev"] {
         edit.append(&item(app, id)?)?;
     }
-    let view = submenu(app, "View", &["reload", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "inspect"])?;
+    let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "inspect"])?;
     // shortcut: Mac only, add WebView2 when Phase 2c starts
     if cfg!(target_os = "macos") {
         view.append(&sep()?)?;
@@ -192,11 +198,15 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         file.append(&Submenu::with_id(app, PROFILE_MENU, "Profile", true)?)?;
         file.append(&Submenu::with_id(app, SYNC_MENU, "Sync", true)?)?;
     }
-    let history = submenu(app, "History", &["back", "forward", "history"])?;
+    let history = submenu(app, "History", &["back", "forward", "back_alt", "forward_alt", "history"])?;
     #[cfg(target_os = "macos")]
     {
         history.append(&sep()?)?;
         history.append(&MenuItem::with_id(app, CLEAR_SITE, "Clear Data for This Site\u{2026}", false, None::<&str>)?)?;
+        // Filled by `sync_history`: Recently Closed, then the last pages visited below it.
+        history.append(&sep()?)?;
+        history.append(&Submenu::with_id(app, HIST_CLOSED, "Recently Closed", false)?)?;
+        history.append(&sep()?)?;
     }
     Menu::with_items(
         app,
@@ -210,7 +220,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 app,
                 "Tabs",
                 &[
-                    "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
+                    "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "next_tab_tab", "prev_tab_tab", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
                     "tab_6", "tab_7", "tab_8", "tab_last",
                 ],
             )?,
@@ -227,9 +237,105 @@ pub fn sync_anysite(app: &AppHandle) {
     }
 }
 
+const HIST_CLOSED: &str = "hist_closed_menu";
+const HIST_OPEN: &str = "hist_open:";
+const HIST_REOPEN: &str = "hist_reopen:";
+const HIST_ITEMS: i64 = 10;
+const HIST_LABEL: usize = 50;
+/// What the History menu shows now: (sequence, visited (url, label), closed (tab id, label)). Item ids carry
+/// the sequence, so a click queued from an older list never opens a different page.
+type HistShown = (u64, Vec<(String, String)>, Vec<(u32, String)>);
+static HIST: Mutex<HistShown> = Mutex::new((0, Vec::new(), Vec::new()));
+
+/// Menu text for a page: its title (else the address), page text made safe, cut to HIST_LABEL characters.
+fn hist_label(title: &str, url: &str) -> String {
+    let t = crate::bookmarks::clean_title(if title.trim().is_empty() { url } else { title });
+    let t = t.trim();
+    match t.char_indices().nth(HIST_LABEL) {
+        Some((i, _)) => format!("{}\u{2026}", &t[..i]),
+        None if t.is_empty() => "Untitled".into(),
+        None => t.to_string(),
+    }
+}
+
+/// "<seq>:<n>" (the rest of a hist id) when seq is the list on show.
+fn hist_choice(rest: &str, latest: u64) -> Option<u32> {
+    let (seq, n) = rest.split_once(':')?;
+    (seq.parse::<u64>().ok()? == latest).then(|| n.parse().ok())?
+}
+
+/// Open a History menu item (a "hist_open:" or "hist_reopen:" id): a visited page in a new tab, or a
+/// closed tab again. Anything not from the list on show does nothing.
+fn hist_click(app: &AppHandle, id: &str) -> Result<(), String> {
+    let (latest, visited) = {
+        let st = HIST.lock().unwrap_or_else(|e| e.into_inner());
+        (st.0, st.1.clone())
+    };
+    #[cfg(target_os = "macos")]
+    show_or_skip(app)?;
+    if let Some(n) = id.strip_prefix(HIST_OPEN).and_then(|r| hist_choice(r, latest)) {
+        let url = visited.get(n as usize).map(|v| v.0.clone()).ok_or("not in the list")?;
+        if !crate::history::recordable(&url) {
+            return Err("not a web address".into());
+        }
+        return crate::tabs::open(app, Url::parse(&url).map_err(|e| e.to_string())?).map(|_| ());
+    }
+    if let Some(n) = id.strip_prefix(HIST_REOPEN).and_then(|r| hist_choice(r, latest)) {
+        return crate::tabs::reopen_recent(app, n).map(|_| ());
+    }
+    Ok(())
+}
+
+/// Refill History > Recently Closed and the last pages visited. Called with the tab list changes (no
+/// timer): two small reads, and the menu is only touched when what it shows has changed.
+#[cfg(target_os = "macos")]
+pub fn sync_history(app: &AppHandle) {
+    let visited: Vec<(String, String)> = app.state::<crate::db::Db>().run(|c| crate::history::latest(c, HIST_ITEMS)).unwrap_or_default().into_iter().map(|e| (hist_label(&e.title, &e.url), e.url)).map(|(label, url)| (url, label)).collect();
+    let closed: Vec<(u32, String)> = crate::tabs::recent(app).into_iter().take(HIST_ITEMS as usize).map(|r| (r.id, hist_label(&r.title, &r.url))).collect();
+    let mut st = HIST.lock().unwrap_or_else(|e| e.into_inner());
+    if st.1 == visited && st.2 == closed {
+        return;
+    }
+    let Some(hist) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu().filter(|s| s.get(CLEAR_SITE).is_some()).cloned())) else { return };
+    let Some(sub) = hist.get(HIST_CLOSED).and_then(|k| k.as_submenu().cloned()) else { return };
+    let seq = st.0 + 1;
+    let fill = || -> tauri::Result<()> {
+        for old in sub.items()? {
+            sub.remove(&old)?;
+        }
+        for (id, label) in &closed {
+            sub.append(&MenuItem::with_id(app, format!("{HIST_REOPEN}{seq}:{id}"), label, true, None::<&str>)?)?;
+        }
+        sub.set_enabled(!closed.is_empty())?;
+        for old in hist.items()? {
+            if old.id().as_ref().starts_with(HIST_OPEN) {
+                hist.remove(&old)?;
+            }
+        }
+        for (n, (_, label)) in visited.iter().enumerate() {
+            hist.append(&MenuItem::with_id(app, format!("{HIST_OPEN}{seq}:{n}"), label, true, None::<&str>)?)?;
+        }
+        Ok(())
+    };
+    match fill() {
+        Ok(()) => *st = (seq, visited, closed),
+        Err(e) => eprintln!("menu: history: {e}"),
+    }
+}
+
+/// (text, id) of the page items in History, then of Recently Closed (selftest).
+#[cfg(all(feature = "selftest", target_os = "macos"))]
+pub fn history_items(app: &AppHandle) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let pairs = |s: &Submenu<Wry>, prefix: &str| s.items().unwrap_or_default().iter().filter_map(|k| k.as_menuitem().filter(|m| m.id().as_ref().starts_with(prefix)).and_then(|m| Some((m.text().ok()?, m.id().as_ref().to_string())))).collect::<Vec<_>>();
+    let Some(hist) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu().filter(|s| s.get(CLEAR_SITE).is_some()).cloned())) else { return Default::default() };
+    let closed = hist.get(HIST_CLOSED).and_then(|k| k.as_submenu().cloned()).map(|s| pairs(&s, HIST_REOPEN)).unwrap_or_default();
+    (pairs(&hist, HIST_OPEN), closed)
+}
+
 /// Enable History > Clear Data for This Site only while the shown tab is a web page. Called whenever the tab list changes; the item is only touched when the answer changes.
 #[cfg(target_os = "macos")]
 pub fn sync_clear_site(app: &AppHandle, snap: &crate::tabs::Snapshot) {
+    sync_history(app);
     static LAST: AtomicBool = AtomicBool::new(false);
     let on = site_in(snap).is_some();
     if LAST.swap(on, Ordering::SeqCst) == on {
@@ -719,6 +825,9 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         crate::agent_tools::note(if crate::grants::anysite() { "turned on Let Claude Visit Any Site" } else { "turned off Let Claude Visit Any Site" }, "", "");
         return r;
     }
+    if id.starts_with(HIST_OPEN) || id.starts_with(HIST_REOPEN) {
+        return hist_click(app, id);
+    }
     match id {
         DARK_PAGES => {
             let r = crate::dark::set_enabled(app, !crate::dark::is_on());
@@ -775,10 +884,12 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "zoom_in" => tabs::on_active(app, tabs::zoom_in),
         "zoom_out" => tabs::on_active(app, tabs::zoom_out),
         "zoom_reset" => tabs::on_active(app, tabs::zoom_reset),
-        "back" => tabs::on_active(app, tabs::back),
-        "forward" => tabs::on_active(app, tabs::forward),
-        "next_tab" | "next_tab_alt" | "next_tab_ctrl" => tabs::step(app, 1),
-        "prev_tab" | "prev_tab_alt" | "prev_tab_ctrl" => tabs::step(app, -1),
+        "reload_hard" => tabs::on_active(app, tabs::reload_hard),
+        "stop" => tabs::on_active(app, tabs::stop),
+        "back" | "back_alt" => tabs::on_active(app, tabs::back),
+        "forward" | "forward_alt" => tabs::on_active(app, tabs::forward),
+        "next_tab" | "next_tab_alt" | "next_tab_ctrl" | "next_tab_tab" => tabs::step(app, 1),
+        "prev_tab" | "prev_tab_alt" | "prev_tab_ctrl" | "prev_tab_tab" => tabs::step(app, -1),
         "tab_last" => tabs::nth(app, None),
         _ => match id.strip_prefix("tab_").and_then(|n| n.parse::<usize>().ok()) {
             Some(n) if (1..=8).contains(&n) => tabs::nth(app, Some(n - 1)),
@@ -815,7 +926,22 @@ fn focus_address(app: &AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_choice, dark_choice, log_choice, pw_choice, share_choice, shield_choice, SHORTCUTS};
+    use super::{agent_choice, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, SHORTCUTS};
+
+    #[test]
+    fn history_labels_and_ids() {
+        assert_eq!(hist_label("Hello", "https://a.test/"), "Hello");
+        assert_eq!(hist_label("", "https://a.test/x"), "https://a.test/x");
+        assert_eq!(hist_label("a\u{202E}b\n", "https://a.test/"), "ab");
+        assert_eq!(hist_label("\n", "\n"), "Untitled");
+        let long = hist_label(&"\u{e9}".repeat(80), "https://a.test/");
+        assert_eq!(long.chars().count(), 51);
+        assert!(long.ends_with('\u{2026}'));
+        assert_eq!(hist_choice("3:7", 3), Some(7));
+        assert_eq!(hist_choice("2:7", 3), None, "an older list");
+        assert_eq!(hist_choice("3:x", 3), None);
+        assert_eq!(hist_choice("3", 3), None);
+    }
 
     #[test]
     fn pw_ids_are_checked() {
