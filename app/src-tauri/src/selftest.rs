@@ -858,6 +858,8 @@ const ATTACK_JS: &str = r#"
     ["find", { text: "x", backwards: false }],
     ["find_close", {}],
     ["clear_browsing_data", { range: "all", history: true, cookies: true, cache: true }],
+    ["get_settings", {}],
+    ["set_setting", { name: "dark", on: true }],
     ["site_perms", { tab: victim }],
     ["site_perm_set", { site: "https://example.com", perm: "camera", decision: "allow" }],
     ["site_perm_reset", { site: "https://example.com" }],
@@ -1160,6 +1162,8 @@ const ATTACKED: &[&str] = &[
     "suggest",
     "web_suggest",
     "web_suggest_setting",
+    "get_settings",
+    "set_setting",
     "addr_menu",
     "list_history",
     "delete_history",
@@ -12581,6 +12585,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_CLEAR").is_some() {
             run.clear_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the Settings pane lines (IRON_ONLY_SETTINGS=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_SETTINGS").is_some() {
+            run.settings_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24333,6 +24346,10 @@ impl Run {
 #[cfg(target_os = "macos")]
 #[path = "selftest_clear.rs"]
 mod clear_group;
+// ---- Settings pane (IRON_ONLY_SETTINGS), in selftest_settings.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_settings.rs"]
+mod settings_group;
 // ---- Sign In with Passkey (IRON_ONLY_PASSKEY), in selftest_passkey.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_passkey.rs"]

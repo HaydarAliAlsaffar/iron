@@ -82,6 +82,8 @@ const COMMANDS: &[&str] = &[
     "find",
     "find_close",
     "clear_browsing_data",
+    "get_settings",
+    "set_setting",
     "overlay_show",
     "overlay_hide",
     "overlay_state",

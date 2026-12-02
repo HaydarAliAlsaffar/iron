@@ -85,6 +85,8 @@
     "allow-find",
     "allow-find-close",
     "allow-clear-browsing-data",
+    "allow-get-settings",
+    "allow-set-setting",
     "allow-overlay-show",
     "allow-site-perms",
     "allow-site-perm-set",

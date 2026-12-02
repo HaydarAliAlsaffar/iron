@@ -10,6 +10,7 @@
   import HistoryView from './HistoryView.svelte';
   import SyncCheckView from './SyncCheckView.svelte';
   import ClearDataView from './ClearDataView.svelte';
+  import SettingsView from './SettingsView.svelte';
   import FindBar from './FindBar.svelte';
   import BookmarksView from './BookmarksView.svelte';
   import ClaudePanel from './ClaudePanel.svelte';
@@ -34,10 +35,10 @@
   let bookmarks: Bookmark[] = $state([]);
   // Sidebar: hidden by default. `pane` is the list it shows.
   let sidebar = $state(false);
-  let pane = $state<'bookmarks' | 'history' | 'claude' | 'sync' | 'clear'>('bookmarks');
+  let pane = $state<'bookmarks' | 'history' | 'claude' | 'sync' | 'clear' | 'settings'>('bookmarks');
   // Claude (its toolbar button) and "Sync needs a check" (File > Sync) have no tab in the switch;
   // closing the sidebar ends them.
-  const solo = $derived(pane === 'claude' || pane === 'sync' || pane === 'clear');
+  const solo = $derived(pane === 'claude' || pane === 'sync' || pane === 'clear' || pane === 'settings');
   $effect(() => {
     if (!sidebar && solo) pane = 'bookmarks';
   });
@@ -625,6 +626,10 @@
       sidebar = true;
       pane = 'clear';
     });
+    const offSettings = listen('show-settings', () => {
+      sidebar = true;
+      pane = 'settings';
+    });
     const offSync = listen('show-sync-check', () => {
       sidebar = true;
       pane = 'sync';
@@ -692,6 +697,7 @@
       offSidebar.then((f) => f());
       offSync.then((f) => f());
       offClear.then((f) => f());
+      offSettings.then((f) => f());
       offNote.then((f) => f());
       clearTimeout(noteTimer);
       offSave.then((f) => f());
@@ -931,7 +937,7 @@
 {#if sidebar}
   <aside in:fly={{ x: -SIDEBAR_W, duration: T(220), easing: quintOut }} out:fly={{ x: -SIDEBAR_W, duration: T(180), easing: quintOut }} style:top="{topInset}px" style:width="{SIDEBAR_W}px">
     {#if solo}
-      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : pane === 'clear' ? 'Clear Browsing Data' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
+      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : pane === 'clear' ? 'Clear Browsing Data' : pane === 'settings' ? 'Settings' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
     {:else}
     <div class="seg" role="tablist" aria-label="Sidebar">
       <button role="tab" aria-selected={pane === 'bookmarks'} class:on={pane === 'bookmarks'} onclick={() => (pane = 'bookmarks')}>Bookmarks</button>
@@ -944,6 +950,8 @@
       <BookmarksView onopen={open} onchange={loadBookmarks} />
     {:else if pane === 'clear'}
       <ClearDataView />
+    {:else if pane === 'settings'}
+      <SettingsView />
     {:else if pane === 'sync'}
       <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
     {:else if pane === 'claude' && owner !== null && chats[owner]}

@@ -68,7 +68,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("inspect", "Inspect", "CmdOrCtrl+Alt+C", false),
 ];
 
-const DARK_PAGES: &str = "dark_pages";
+pub const DARK_PAGES: &str = "dark_pages";
 /// History > Clear Data for This Site (mac/sitedata.rs). Enabled only while a web tab is shown.
 #[cfg(target_os = "macos")]
 const CLEAR_SITE: &str = "clear_site";
@@ -138,6 +138,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         true,
         &[
             &PredefinedMenuItem::about(app, None, None)?,
+            &sep()?,
+            &MenuItem::with_id(app, "settings", "Settings\u{2026}", true, Some("CmdOrCtrl+,"))?,
             &sep()?,
             &PredefinedMenuItem::hide(app, None)?,
             &PredefinedMenuItem::hide_others(app, None)?,
@@ -421,12 +423,26 @@ pub fn sync_site_perms(app: &AppHandle) {
     }
 }
 
+/// Tell the Settings pane (if open) to re-read.
+pub fn changed(app: &AppHandle) {
+    let _ = app.emit_to(CHROME, "settings-changed", ());
+}
+
+/// Put the Dark Pages check mark in step with the real state.
+pub fn sync_dark(app: &AppHandle) {
+    if let Some(c) = check_item(app, DARK_PAGES) {
+        let _ = c.set_checked(crate::dark::is_on());
+    }
+    changed(app);
+}
+
 /// Put the Ask Where to Save check mark in step with the saved choice.
 #[cfg(target_os = "macos")]
 pub fn sync_ask(app: &AppHandle) {
     if let Some(c) = check_item(app, ASK_SAVE) {
         let _ = c.set_checked(crate::downloads::ask_on());
     }
+    changed(app);
 }
 
 /// Put the Search Suggestions check mark in step with the saved choice.
@@ -435,6 +451,7 @@ pub fn sync_suggest(app: &AppHandle) {
     if let Some(c) = check_item(app, WEB_SUGGEST) {
         let _ = c.set_checked(crate::websuggest::is_on());
     }
+    changed(app);
 }
 
 /// Put the Sleep Background Tabs check mark in step with the saved choice (read after the menu was built).
@@ -443,6 +460,7 @@ pub fn sync_sleep(app: &AppHandle) {
     if let Some(c) = check_item(app, SLEEP_TABS) {
         let _ = c.set_checked(crate::sleep::is_on());
     }
+    changed(app);
 }
 
 /// Fill File > Profile from profiles.json: a check item per profile (the running one checked), New
@@ -1065,9 +1083,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         DARK_PAGES => {
             let r = crate::dark::set_enabled(app, !crate::dark::is_on());
             // The native item flips itself on click: put it back in step with the real state.
-            if let Some(c) = check_item(app, DARK_PAGES) {
-                let _ = c.set_checked(crate::dark::is_on());
-            }
+            sync_dark(app);
             r
         }
         #[cfg(target_os = "macos")]
@@ -1134,6 +1150,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             app.emit_to(CHROME, "show-find", text).map_err(|e| e.to_string())
         }
         "clear_data" => app.emit_to(CHROME, "show-clear", ()).map_err(|e| e.to_string()),
+        "settings" => app.emit_to(CHROME, "show-settings", ()).map_err(|e| e.to_string()),
         "print" => tabs::print(app),
         "save_page" => tabs::save_page(app),
         #[cfg(target_os = "macos")]

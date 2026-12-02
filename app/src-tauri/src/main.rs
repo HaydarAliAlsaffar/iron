@@ -54,6 +54,7 @@ mod sitezoom;
 mod favicon;
 mod sleep;
 mod suggest;
+mod settings;
 mod websuggest;
 mod sync;
 mod sync_app;
@@ -798,6 +799,20 @@ async fn pw_save_no(webview: Webview, id: u64) -> Result<(), String> {
     }
 }
 
+/// The Settings pane: every switch's state. Chrome only.
+#[tauri::command]
+async fn get_settings(webview: Webview) -> Result<settings::Settings, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(settings::get())
+}
+
+/// The Settings pane: flip one switch the way its menu item does. Chrome only.
+#[tauri::command]
+async fn set_setting(webview: Webview, name: String, on: bool) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    settings::set(webview.app_handle(), &name, on)
+}
+
 /// Find text in the active page (the find bar). Chrome only. True if there is a match.
 #[tauri::command]
 async fn find(webview: Webview, text: String, backwards: bool) -> Result<tabs::FindOut, String> {
@@ -903,7 +918,7 @@ fn main() {
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day,
-            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data,
+            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply
         ])
         .menu(menu::build)
