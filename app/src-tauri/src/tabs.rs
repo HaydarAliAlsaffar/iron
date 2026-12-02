@@ -1897,7 +1897,9 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
     // A borrowed sign-in's page (Phase 4 step 3): the exact host it may load, taken once here.
     let lent_host = hidden.and_then(|(_, gen)| crate::hidden::host_of(gen));
     let commit_host = lent_host.clone();
-    let b = WebviewBuilder::new(label(id), WebviewUrl::External(url));
+    // Files dropped on a page go to the page (drop zones, file inputs), as in Chrome. Tauri's own
+    // drop handler would take every drop for the app and the site would see nothing.
+    let b = WebviewBuilder::new(label(id), WebviewUrl::External(url)).disable_drag_drop_handler();
     #[cfg(target_os = "macos")]
     let b = b.user_agent(SAFARI_UA);
     let b = b
