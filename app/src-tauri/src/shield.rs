@@ -485,6 +485,10 @@ pub fn forget(app: &AppHandle, label: &str) {
     if let Some(id) = label.strip_prefix("tab-").and_then(|s| s.parse().ok()).filter(|_| !crate::agent_tools::read_control("refkeep")) {
         crate::agent_tools::forget_refs(id);
     }
+    // Its GIF recording goes with the view (a close, a sleep, a park).
+    if let Some(id) = label.strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) {
+        crate::agent_tools::drop_recordings(&[id]);
+    }
     if let Some(s) = shield(app) {
         lock(&s.tops).remove(label);
     }

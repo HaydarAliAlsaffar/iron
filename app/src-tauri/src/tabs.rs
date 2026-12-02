@@ -1391,6 +1391,8 @@ pub fn end_job(app: &AppHandle, job: u64) {
 /// script left running outlives the task. Selftest controls `keepcap` and `noreload` skip a step.
 fn stop_capture(app: &AppHandle, ids: Vec<u32>) {
     crate::agent_tools::forget_secrets(&ids);
+    // CiC round 5: their GIF recordings go too.
+    crate::agent_tools::drop_recordings(&ids);
     #[cfg(target_os = "macos")]
     if !ids.is_empty() {
         let (keep, reload) = (crate::agent_tools::dev_control("keepcap"), !crate::agent_tools::dev_control("noreload"));

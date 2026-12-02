@@ -634,6 +634,8 @@ fn admit(s: UnixStream, stop: &Arc<AtomicBool>) {
         // Borrowed sign-ins are keyed to this connection (hidden.rs), and `watch` needs its socket.
         ME.with(|m| *m.borrow_mut() = s.try_clone().ok().map(|stream| Me { id, stream, watch: None }));
         serve(s, &busy, Session::new(Instant::now()));
+        // Its GIF recordings and export count go with it (CiC round 5 fix round 1).
+        crate::agent_tools::forget_owner(0, id);
     });
     if spawned.is_err() {
         log("could not start a connection thread".into());
@@ -821,6 +823,9 @@ pub fn side_ended(job: u64) {
     });
     input_barrier();
     crate::confirm::wake();
+    if job != 0 {
+        crate::agent_tools::forget_owner(job, 0);
+    }
 }
 
 /// Close job `job`'s socket: its calls stop, every connection is shut and the file goes (only if it
@@ -978,6 +983,7 @@ fn write_reply(s: &mut UnixStream, out: &[u8]) -> bool {
 
 /// Read, answer, read again, until the client goes, breaks a bound, or Stop shuts the socket.
 fn serve(mut s: UnixStream, busy: &AtomicBool, mut session: Session) {
+    session.peer = s.try_clone().ok();
     let mut lines = Lines::default();
     let mut chunk = vec![0u8; 16 * 1024];
     loop {
@@ -1052,11 +1058,13 @@ pub struct Session {
     job: u64,
     /// The hidden stores the answer being sent took its text from (`Reply.gens`).
     gens: Vec<u64>,
+    /// A second handle to the client's socket, so a batch can see that it hung up (`serve` sets it).
+    peer: Option<UnixStream>,
 }
 
 impl Session {
     pub fn new(now: Instant) -> Session {
-        Session { ready: false, bucket: Bucket::new(now, RATE), bad: 0, last_shot: None, job: 0, gens: Vec::new() }
+        Session { ready: false, bucket: Bucket::new(now, RATE), bad: 0, last_shot: None, job: 0, gens: Vec::new(), peer: None }
     }
 
     fn sidebar(now: Instant, job: u64) -> Session {
@@ -1109,34 +1117,200 @@ fn call_ok(params: Option<&Value>) -> bool {
 /// the text. A second `screenshot` within a second of the last one is refused (per connection).
 fn tool_result(s: &mut Session, params: Option<&Value>, now: Instant) -> Value {
     let seen = mark(s.job);
-    // A sidebar job: a stopped or ended job gets nothing, nor does one whose init line is not checked.
-    // There is no call cap (CiC round 2).
-    if s.job != 0 {
-        let refuse = |text: &str| json!({"content": [{"type": "text", "text": text}], "isError": true});
-        if stopped(seen) {
-            return refuse(crate::confirm::STOPPED);
-        }
-        match side_call(s.job) {
-            SideCall::Go => {}
-            SideCall::Gone => return refuse(crate::confirm::STOPPED),
-            SideCall::Unchecked => return refuse(UNCHECKED),
-        }
+    if let Some(why) = job_gate(s.job, seen) {
+        return json!({"content": [text_item(why)], "isError": true});
     }
     let p = params.and_then(Value::as_object);
     let name = p.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
+    let args = p.and_then(|p| p.get("arguments"));
+    s.gens.clear();
+    if name == "browser_batch" {
+        return batch(s, args, seen);
+    }
+    let (content, error, gens) = one_call(s, name, args, seen, now, false);
+    s.gens = gens;
+    json!({"content": content, "isError": error})
+}
+
+/// A sidebar job: a stopped or ended job gets nothing, nor does one whose init line is not checked.
+/// There is no call cap (CiC round 2).
+fn job_gate(job: u64, seen: u64) -> Option<&'static str> {
+    if job == 0 {
+        return None;
+    }
+    if stopped(seen) {
+        return Some(crate::confirm::STOPPED);
+    }
+    match side_call(job) {
+        SideCall::Go => None,
+        SideCall::Gone => Some(crate::confirm::STOPPED),
+        SideCall::Unchecked => Some(UNCHECKED),
+    }
+}
+
+fn text_item(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+/// One tool call: its MCP content (the text, then the picture if any), whether it is an error, and
+/// the hidden stores its text came from. A second `screenshot` within a second of the last one is
+/// refused, or in a batch (`wait`) waited out in short slices that hear Stop.
+fn one_call(s: &mut Session, name: &str, args: Option<&Value>, seen: u64, now: Instant, wait: bool) -> (Vec<Value>, bool, Vec<u64>) {
+    let mut now = now;
     if name == "screenshot" {
-        if s.last_shot.is_some_and(|t| now.saturating_duration_since(t) < SHOT_GAP) {
-            return json!({"content": [{"type": "text", "text": crate::agent_tools::TOO_FAST}], "isError": true});
+        if let Some(t) = s.last_shot.filter(|t| now.saturating_duration_since(*t) < SHOT_GAP) {
+            if !wait {
+                return (vec![text_item(crate::agent_tools::TOO_FAST)], true, Vec::new());
+            }
+            if !pause_until(t + SHOT_GAP, seen) {
+                return (vec![text_item(crate::confirm::STOPPED)], true, Vec::new());
+            }
+            now = Instant::now();
         }
         s.last_shot = Some(now);
     }
-    let r = crate::agent_tools::call(name, p.and_then(|p| p.get("arguments")), seen);
-    s.gens = r.gens;
-    let mut content = vec![json!({"type": "text", "text": r.text})];
+    let r = crate::agent_tools::call(name, args, seen);
+    let mut content = vec![text_item(&r.text)];
     if let Some(img) = r.image {
         content.push(json!({"type": "image", "data": img, "mimeType": "image/jpeg"}));
     }
-    json!({"content": content, "isError": r.error})
+    (content, r.error, r.gens)
+}
+
+/// Sleep until `t` in 50 ms slices. False if `seen` was stopped meanwhile.
+fn pause_until(t: Instant, seen: u64) -> bool {
+    loop {
+        if stopped(seen) {
+            return false;
+        }
+        let left = t.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// `browser_batch`: the most actions in one call.
+pub const MAX_BATCH: usize = 50;
+/// A batch's reply budget: pictures, and bytes of text (Iron's own lines included).
+pub const BATCH_IMAGES: usize = 2;
+pub const BATCH_TEXT: usize = 100_000;
+pub const BLIND: &str = "In a batch, coordinates must come from a screenshot taken before the batch. A screenshot of this tab or a navigate earlier in this batch means Claude has not seen the page these coordinates point at. End the batch there, look at the screenshot, then send the next actions.";
+const BAD_BATCH: &str = "Bad arguments for this tool. browser_batch takes {actions: [{name, input}, ...]}: 1 to 50 actions, each a tool name other than browser_batch and that tool's own input. Nothing ran.";
+
+/// `browser_batch` takes `{actions: [{name, input}]}`: 1 to `MAX_BATCH` items, each exactly a known
+/// tool's name (never browser_batch: no nesting) and an object. The whole list is checked before
+/// anything runs.
+pub fn parse_batch(args: Option<&Value>) -> Result<Vec<(&str, &Value)>, &'static str> {
+    let m = args.and_then(Value::as_object).filter(|m| m.len() == 1).ok_or(BAD_BATCH)?;
+    let items = m.get("actions").and_then(Value::as_array).filter(|a| (1..=MAX_BATCH).contains(&a.len())).ok_or(BAD_BATCH)?;
+    let known = crate::agent_tools::list();
+    let known: Vec<&str> = known.as_array().map(|l| l.iter().filter_map(|t| t["name"].as_str()).collect()).unwrap_or_default();
+    items
+        .iter()
+        .map(|it| {
+            let o = it.as_object().filter(|o| o.len() == 2).ok_or(BAD_BATCH)?;
+            let name = o.get("name").and_then(Value::as_str).filter(|n| *n != "browser_batch" && known.contains(n)).ok_or(BAD_BATCH)?;
+            let input = o.get("input").filter(|i| i.is_object()).ok_or(BAD_BATCH)?;
+            Ok((name, input))
+        })
+        .collect()
+}
+
+/// Selftest negative control `IRON_BATCH_CONTROL=<what>`. Always false in a normal build.
+fn batch_control(what: &str) -> bool {
+    cfg!(feature = "selftest") && std::env::var("IRON_BATCH_CONTROL").is_ok_and(|v| v == what)
+}
+
+/// A computer action aimed by pixels in the latest screenshot (coordinate, start_coordinate, region).
+fn aims_by_pixels(name: &str, input: &Value) -> bool {
+    name == "computer" && ["coordinate", "start_coordinate", "region"].iter().any(|k| input.get(k).is_some())
+}
+
+/// Run a checked batch in order with the call's one stop mark: every action takes the same path as a
+/// call of its own (its tool's checks and questions, the screenshot gap, one rate token each), and
+/// the first error, a Stop or the client hanging up ends the batch. Each action's result follows a
+/// line Iron writes with a number the page cannot guess, so page text cannot pass for the next
+/// action's result.
+/// Fix round 1: coordinates are refused once the batch took a screenshot of that tab or navigated
+/// (Claude wrote them before it saw that picture); each action's hidden stores are checked as it
+/// ends, so a torn-down store blanks only that action; the reply holds at most 2 pictures and about
+/// 100 KB of text, later results are cut (the action still ran).
+fn batch(s: &mut Session, args: Option<&Value>, seen: u64) -> Value {
+    let list = match parse_batch(args) {
+        Ok(l) => l,
+        Err(e) => return json!({"content": [text_item(e)], "isError": true}),
+    };
+    let tag = crate::sync::new_id().chars().take(8).collect::<String>();
+    let n = list.len();
+    let shot0 = crate::agent_tools::shot_mark();
+    let (mut navigated, mut images, mut text) = (false, 0usize, 0usize);
+    let mut content = vec![];
+    let mut failed = false;
+    for (i, (name, input)) in list.into_iter().enumerate() {
+        if i > 0 {
+            // The client went away: nobody will read the rest.
+            if s.peer.as_ref().is_some_and(hung_up) {
+                failed = true;
+                break;
+            }
+            // Each action after the first takes its own rate token (the line took the first one).
+            while !s.bucket.take(Instant::now()) {
+                if !pause_until(Instant::now() + Duration::from_millis(50), seen) {
+                    break;
+                }
+            }
+        }
+        let tab = input.get("tabId").and_then(Value::as_u64).and_then(|t| u32::try_from(t).ok());
+        let blind = aims_by_pixels(name, input) && (navigated || tab.is_some_and(|t| crate::agent_tools::shot_after(t, shot0))) && !batch_control("blind");
+        let gate = job_gate(s.job, seen).or_else(|| stopped(seen).then_some(crate::confirm::STOPPED)).or_else(|| blind.then_some(BLIND));
+        let (mut shots_from, mut frames_from) = (u64::MAX, u64::MAX);
+        let (mut items, mut error) = match gate {
+            Some(why) => (vec![text_item(why)], true),
+            None => {
+                (shots_from, frames_from) = (crate::agent_tools::shot_mark(), crate::agent_tools::frame_mark());
+                let (items, error, gens) = one_call(s, name, Some(input), seen, Instant::now(), true);
+                // Text from a hidden page torn down since: only this action's result goes.
+                if gens.iter().all(|&g| crate::hidden::is_live(g)) {
+                    for g in gens {
+                        if !s.gens.contains(&g) {
+                            s.gens.push(g);
+                        }
+                    }
+                    (items, error)
+                } else {
+                    (vec![text_item(crate::agent_tools::GONE)], true)
+                }
+            }
+        };
+        if matches!(name, "navigate" | "open_url") {
+            navigated = true;
+        }
+        let pics = items.iter().filter(|v| v["type"] == "image").count();
+        let chars: usize = items.iter().filter_map(|v| v["text"].as_str()).map(str::len).sum::<usize>() + 120;
+        if (images + pics > BATCH_IMAGES || text + chars > BATCH_TEXT) && !batch_control("nobudget") {
+            // Fix round 2: Claude never sees a cut picture, so no screenshot this action took counts
+            // for coordinates (any tab: no argument parsing to get wrong) or stays a GIF frame.
+            if pics > 0 && !batch_control("cutkeeps") {
+                crate::agent_tools::forget_shots_since(shots_from);
+                crate::agent_tools::forget_frames_since(seen, frames_from);
+            }
+            items = vec![text_item(&format!("Iron batch {tag}: the result of action {} was cut (a batch gives at most {BATCH_IMAGES} pictures and about 100 KB of text). Call the tool on its own to see it.", i + 1))];
+        } else {
+            (images, text) = (images + pics, text + chars);
+        }
+        error = error || gate.is_some();
+        content.push(text_item(&format!("Iron batch {tag}, action {} of {n} ({name}): {}", i + 1, if error { "error" } else { "done" })));
+        content.append(&mut items);
+        if error {
+            content.push(text_item(&format!("Iron batch {tag}: stopped at action {} of {n}; the {} after it did not run.", i + 1, n - i - 1)));
+            failed = true;
+            break;
+        }
+    }
+    crate::agent_tools::note("browser_batch", "", &format!("{n} action(s){}", if failed { ", stopped" } else { "" }));
+    json!({"content": content, "isError": failed})
 }
 
 /// One line in, at most one message out. Notifications (no id) never get an answer. Every line
@@ -1269,7 +1443,7 @@ mod tests {
         // The good calls.
         assert_eq!(run(&mut s, r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#).unwrap()["result"], json!({}));
         let tools = run(&mut s, r#"{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{}}"#).unwrap()["result"]["tools"].clone();
-        assert_eq!(tools.as_array().map(|t| t.len()), Some(17));
+        assert_eq!(tools.as_array().map(|t| t.len()), Some(20));
         assert_eq!(tools[0]["name"], "list_tabs");
         assert_eq!(tools[1]["name"], "open_url");
         assert_eq!(tools[4]["name"], "screenshot");
@@ -1284,6 +1458,62 @@ mod tests {
         assert_eq!(r["result"]["content"][0]["text"], "Iron only opens http and https addresses.");
         let r = run(&mut s, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"list_tabs","arguments":{"all":true}}}"#).unwrap();
         assert_eq!((r["result"]["isError"].clone(), r["result"]["content"][0]["text"].clone()), (json!(true), json!("Bad arguments for this tool.")));
+    }
+
+    #[test]
+    fn batch_list_is_checked_before_anything_runs() {
+        let a = |v: Value| parse_batch(Some(&v)).map(|l| l.len());
+        let item = json!({"name": "list_tabs", "input": {}});
+        assert_eq!(a(json!({"actions": [item.clone(), item.clone()]})), Ok(2));
+        assert_eq!(a(json!({"actions": vec![item.clone(); MAX_BATCH]})), Ok(MAX_BATCH));
+        for bad in [
+            json!({"actions": vec![item.clone(); MAX_BATCH + 1]}),
+            json!({"actions": []}),
+            json!({"actions": [item.clone(), {"name": "browser_batch", "input": {"actions": [item.clone()]}}]}),
+            json!({"actions": [{"name": "no_such_tool", "input": {}}]}),
+            json!({"actions": [{"name": "list_tabs"}]}),
+            json!({"actions": [{"name": "list_tabs", "input": []}]}),
+            json!({"actions": [{"name": "list_tabs", "input": {}, "extra": 1}]}),
+            json!({"actions": [item.clone()], "more": true}),
+            json!([item.clone()]),
+        ] {
+            assert_eq!(a(bad.clone()), Err(BAD_BATCH), "{bad}");
+        }
+        assert_eq!(parse_batch(None), Err(BAD_BATCH));
+        // Which actions aim by screenshot pixels (refused after an in-batch screenshot or navigate).
+        assert!(aims_by_pixels("computer", &json!({"action": "left_click", "coordinate": [1, 2], "tabId": 1})));
+        assert!(aims_by_pixels("computer", &json!({"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [3, 4], "tabId": 1})));
+        assert!(aims_by_pixels("computer", &json!({"action": "zoom", "region": [0, 0, 5, 5], "tabId": 1})));
+        assert!(!aims_by_pixels("computer", &json!({"action": "left_click", "ref": "ref_123456789", "tabId": 1})));
+        assert!(!aims_by_pixels("click", &json!({"tab": 1, "id": "ref_123456789"})));
+        // A bad list runs nothing: one error item, no action lines.
+        let mut s = Session::new(Instant::now());
+        let r = tool_result(&mut s, Some(&json!({"name": "browser_batch", "arguments": {"actions": [item.clone(), {"name": "browser_batch", "input": {}}]}})), Instant::now());
+        assert_eq!((r["isError"].clone(), r["content"].as_array().map(Vec::len)), (json!(true), Some(1)));
+    }
+
+    #[test]
+    fn batch_stops_at_the_first_error_with_iron_lines_around_each_result() {
+        // No app here, so the first action fails ("Iron is not ready.") and the second never runs.
+        let mut s = Session::new(Instant::now());
+        let item = json!({"name": "list_tabs", "input": {}});
+        let r = tool_result(&mut s, Some(&json!({"name": "browser_batch", "arguments": {"actions": [item.clone(), item.clone(), item]}})), Instant::now());
+        let c = r["content"].as_array().unwrap();
+        assert_eq!(r["isError"], true);
+        assert_eq!(c.len(), 3, "{c:?}");
+        let (head, tail) = (c[0]["text"].as_str().unwrap(), c[2]["text"].as_str().unwrap());
+        assert!(head.starts_with("Iron batch ") && head.ends_with("action 1 of 3 (list_tabs): error"), "{head}");
+        assert_eq!(c[1]["text"], "Iron is not ready.");
+        assert!(tail.ends_with("stopped at action 1 of 3; the 2 after it did not run."), "{tail}");
+        // The tag is the same in both lines and differs per batch.
+        let tag = |t: &str| t.split_whitespace().nth(2).unwrap().trim_end_matches([',', ':']).to_string();
+        assert_eq!(tag(head), tag(tail));
+        let r2 = tool_result(&mut s, Some(&json!({"name": "browser_batch", "arguments": {"actions": [{"name": "list_tabs", "input": {}}]}})), Instant::now());
+        assert_ne!(tag(r2["content"][0]["text"].as_str().unwrap()), tag(head));
+        // A sidebar job that is not live (ended, or never started) gets the stop answer and nothing runs.
+        let mut side = Session::sidebar(Instant::now(), 0x7123_0001);
+        let r3 = tool_result(&mut side, Some(&json!({"name": "browser_batch", "arguments": {"actions": [{"name": "list_tabs", "input": {}}]}})), Instant::now());
+        assert_eq!((r3["isError"].clone(), r3["content"].as_array().map(Vec::len), r3["content"][0]["text"].clone()), (json!(true), Some(1), json!(crate::confirm::STOPPED)));
     }
 
     #[test]
@@ -1506,7 +1736,7 @@ mod tests {
         let mut r = std::io::BufReader::new(s.try_clone().unwrap());
         (&s).write_all(format!("{INIT}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}\n").as_bytes()).unwrap();
         assert_eq!(read_reply(&mut r)["id"], 1);
-        assert_eq!(read_reply(&mut r)["result"]["tools"].as_array().map(Vec::len), Some(17));
+        assert_eq!(read_reply(&mut r)["result"]["tools"].as_array().map(Vec::len), Some(20));
         // A second connection while the first is open is closed at once.
         let two = UnixStream::connect(&path).unwrap();
         two.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1576,7 +1806,7 @@ mod tests {
         a.write_all(format!("{INIT}\n").as_bytes()).unwrap();
         assert_eq!(read_reply(&mut r)["result"]["serverInfo"]["name"], "iron");
         a.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n\xff\xfe\n").unwrap();
-        assert_eq!(read_reply(&mut r)["result"]["tools"].as_array().map(|t| t.len()), Some(17));
+        assert_eq!(read_reply(&mut r)["result"]["tools"].as_array().map(|t| t.len()), Some(20));
         assert_eq!(read_reply(&mut r)["error"]["code"], PARSE_ERROR, "bad UTF-8 gets a parse error");
         // Over 1 MB with no newline: the server closes.
         let w = a.try_clone().unwrap();

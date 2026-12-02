@@ -12676,6 +12676,15 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only CiC round 5, resize_window, browser_batch and gif_creator (IRON_ONLY_CIC_R5=1; selftest_r5.rs; IRON_GIF_CONTROL=keeprec fails the gif and Stop lines).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_CIC_R5").is_some() {
+            run.cic_r5();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the agent approval lines (IRON_ONLY_APPROVALS=1; selftest_approvals.rs).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_APPROVALS").is_some() {
@@ -18449,8 +18458,8 @@ impl Run {
             bad.push(format!("screenshot: {:?}", shot.text));
         }
         let names: Vec<String> = crate::agent_tools::list().as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
-        // A new tool must keep the redaction (no typing, keys, drags or options on a password field).
-        if names != ["list_tabs", "open_url", "read_page", "scroll", "screenshot", "click", "type", "computer", "navigate", "form_input", "tabs_close", "upload_file", "find", "get_page_text", "javascript_tool", "read_console_messages", "read_network_requests"] {
+        // A new tool must keep the redaction (no typing, keys, drags or options on a password field). CiC round 5: resize_window runs no page script, browser_batch runs the other tools with their own checks, gif_creator keeps the masked screenshots.
+        if names != ["list_tabs", "open_url", "read_page", "scroll", "screenshot", "click", "type", "computer", "navigate", "form_input", "tabs_close", "upload_file", "find", "get_page_text", "javascript_tool", "read_console_messages", "read_network_requests", "resize_window", "browser_batch", "gif_creator"] {
             bad.push(format!("tools {names:?}: a new one may run page script (it must refuse a sealed tab)"));
         }
         // CiC round 4: javascript_tool refuses this sealed tab before anything reaches the page.
@@ -18470,7 +18479,7 @@ impl Run {
             p => bad.push(format!("popup {p:?}: sealed {}", p.as_ref().is_ok_and(|p| tabs::is_sealed(&self.app, *p)))),
         }
         if bad.is_empty() {
-            Ok("sidebar page text without the password; share and list_tabs work; read_page shows the field as [hidden] as type=text and as a button input (no name as a button); type refused; masked in the screenshot; 17 tools, javascript_tool refused; the popup sealed and shareable".into())
+            Ok("sidebar page text without the password; share and list_tabs work; read_page shows the field as [hidden] as type=text and as a button input (no name as a button); type refused; masked in the screenshot; 20 tools, javascript_tool refused; the popup sealed and shareable".into())
         } else {
             Err(bad.join("; "))
         }
@@ -24354,6 +24363,10 @@ mod settings_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_passkey.rs"]
 mod passkey_group;
+// ---- CiC round 5: resize_window, browser_batch, gif_creator (IRON_ONLY_CIC_R5), in selftest_r5.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_r5.rs"]
+mod cic_r5_group;
 // ---- Agent approvals (IRON_ONLY_APPROVALS), in selftest_approvals.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_approvals.rs"]

@@ -30,6 +30,15 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Url};
 
+// CiC round 5: resize_window and gif_creator (browser_batch is in agent.rs).
+#[path = "agent_extra.rs"]
+mod extra;
+pub use extra::{drop_recordings, forget_frames_since, forget_owner, frame_mark};
+#[cfg(feature = "selftest")]
+pub use extra::{frames_of, GIF_BUSY, REC_ENDED};
+#[cfg(feature = "selftest")]
+pub use extra::{HOLD_PUBLISH_MS as GIF_HOLD_MS, TEST_DIR as GIF_TEST_DIR};
+
 /// Longest wait for a page to commit and load.
 const SETTLE: Duration = Duration::from_secs(10);
 /// How often a waiting tool looks at the tab and the Stop count.
@@ -793,6 +802,61 @@ pub fn list() -> Value {
                 "required": ["tabId"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "resize_window",
+            "description": "Resize the Iron window that holds a shared tab (its inner size, in points). Useful for testing responsive designs. The size is kept on the window's own screen and at least 640 x 400; the result gives the real size. A full-screen window is not resized.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "width": {"type": "number", "minimum": 1, "maximum": 100000},
+                    "height": {"type": "number", "minimum": 1, "maximum": 100000},
+                    "tabId": {"type": "integer", "minimum": 0}
+                },
+                "required": ["width", "height", "tabId"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "browser_batch",
+            "description": "Run several tool calls in order in one call. Each item is {name, input}, with input exactly what you would pass to that tool alone. The batch stops at the first error. Each action gets the same checks and questions as when called alone; screenshots come back between the results, at most 2 pictures and about 100 KB of text per batch (past that a result says it was cut). At most 50 actions; browser_batch cannot be nested. Coordinates (computer coordinate, start_coordinate and region) must come from a screenshot taken before this call: after a screenshot of that tab or any navigate inside the batch, a computer action with coordinates is refused and ends the batch. Refs, keys, typing and waits still work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": crate::agent::MAX_BATCH,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "A tool name such as computer, navigate or find."},
+                                "input": {"type": "object", "description": "That tool's input."}
+                            },
+                            "required": ["name", "input"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["actions"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "gif_creator",
+            "description": "Record a shared tab as an animated GIF. start_recording starts it: from then on each full screenshot of that tab (screenshot, or computer screenshot without scale) is a frame, at most 50. Take a screenshot right after starting and right before stopping. stop_recording stops it and keeps the frames; export saves the GIF as a new file in the user's Downloads folder (`filename`: letters, digits, space, dot, dash and underscore, at most 64); clear drops the frames. Iron does not draw overlays (`options` is accepted and ignored). A Stop, the end of the task, unsharing or closing the tab ends the recording.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start_recording", "stop_recording", "export", "clear"]},
+                    "tabId": {"type": "integer", "minimum": 0},
+                    "download": {"type": "boolean", "description": "For export: true (Iron always saves to Downloads)."},
+                    "filename": {"type": "string", "maxLength": 68},
+                    "options": {"type": "object"}
+                },
+                "required": ["action", "tabId"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -887,6 +951,14 @@ fn call_tool(name: &str, args: Option<&Value>, seen: u64) -> Reply {
         },
         "read_network_requests" => match parse_network(args) {
             Ok(a) => with_app(|app| read_network(app, seen, &a)).unwrap_or_else(Reply::err),
+            Err(e) => parse_err(e, args, seen),
+        },
+        "resize_window" => match extra::parse_resize(args) {
+            Ok(a) => with_app(|app| extra::resize_window(app, seen, &a)).unwrap_or_else(Reply::err),
+            Err(e) => parse_err(e, args, seen),
+        },
+        "gif_creator" => match extra::parse_gif(args) {
+            Ok(g) => with_app(|app| extra::gif_creator(app, seen, &g)).unwrap_or_else(Reply::err),
             Err(e) => parse_err(e, args, seen),
         },
         _ => Reply::err(UNKNOWN),
@@ -2061,6 +2133,7 @@ fn screenshot(app: &AppHandle, seen: u64, s: &Shot) -> Result<Reply, &'static st
         _ => None,
     };
     // Secret fields on screen are painted over first; if that cannot be done, there is no picture.
+    let epoch = shot_epoch();
     let (jpeg, view, full) = take_picture(app, &r.bound, tab, crop, s.scale, seen).map_err(|e| if e == NO_ANSWER { NO_PICTURE } else { e })?;
     same_page(app, &r, seen)?;
     let (w, h) = jpeg_size(&jpeg).ok_or(NO_PICTURE)?;
@@ -2079,7 +2152,11 @@ fn screenshot(app: &AppHandle, seen: u64, s: &Shot) -> Result<Reply, &'static st
         // computer's coordinates are pixels in the full-size picture, whatever the scale.
         let (fw, fh) = if s.scale < 1.0 { (full.round(), (full * f64::from(h) / f64::from(w)).round()) } else { (f64::from(w), f64::from(h)) };
         if !act_control("noshot") {
-            note_shot(tab, t.nav, fw, fh, view);
+            note_shot(tab, t.nav, fw, fh, view, epoch);
+        }
+        // gif_creator: the same picture is a frame if this caller records the tab (full size only).
+        if s.scale >= 1.0 {
+            extra::frame(tab, seen, &jpeg);
         }
         (data["width"], data["height"]) = (json!(fw as u32), json!(fh as u32));
         if s.scale < 1.0 {
@@ -2947,20 +3024,63 @@ pub fn act_control(what: &str) -> bool {
 /// The latest screenshot of each tab (at most 64): its page (commit count), the full-size picture's
 /// width and height in pixels and the page's CSS width and height then. Coordinates Claude sends are
 /// pixels in that picture (a scaled one counts at its full size).
-type ShotNote = (u32, u32, f64, f64, [f64; 2]);
+/// The last field is the screenshot's number (`SHOT_GEN`), so a batch can tell a screenshot taken
+/// inside it from one Claude saw before it (CiC round 5 fix round 1, `shot_after`).
+type ShotNote = (u32, u32, f64, f64, [f64; 2], u64);
 static SHOTS: Mutex<VecDeque<ShotNote>> = Mutex::new(VecDeque::new());
+static SHOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn shots() -> MutexGuard<'static, VecDeque<ShotNote>> {
     SHOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn note_shot(tab: u32, nav: u32, iw: f64, ih: f64, view: [f64; 2]) {
+/// Window resizes so far (fix round 2): a screenshot whose picture was taken before a resize that
+/// cleared the notes must not land after it. Changed only under the `shots` lock.
+static RESIZES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read before a screenshot's picture is taken, and passed to `note_shot`.
+fn shot_epoch() -> u64 {
+    RESIZES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The window was resized: no earlier screenshot counts for coordinates in any tab, including one
+/// still being taken (`note_shot` drops it). Selftest control `IRON_ACT_CONTROL=resizekeep` keeps them.
+pub fn forget_all_shots() {
+    if act_control("resizekeep") {
+        return;
+    }
+    let mut s = shots();
+    RESIZES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+/// Screenshots numbered `from` or later stop counting: a batch cut their pictures from its reply,
+/// so Claude never saw them (fix round 2).
+pub fn forget_shots_since(from: u64) {
+    shots().retain(|x| x.5 < from);
+}
+
+fn note_shot(tab: u32, nav: u32, iw: f64, ih: f64, view: [f64; 2], epoch: u64) {
     let mut s = shots();
     s.retain(|x| x.0 != tab);
+    if shot_epoch() != epoch {
+        return;
+    }
     if s.len() >= 64 {
         s.pop_front();
     }
-    s.push_back((tab, nav, iw, ih, view));
+    let n = SHOT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    s.push_back((tab, nav, iw, ih, view, n));
+}
+
+/// The number the next screenshot will get: taken at a batch's start.
+pub fn shot_mark() -> u64 {
+    SHOT_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Is tab `tab`'s latest screenshot one taken at or after `mark` (so Claude has not seen it)?
+pub fn shot_after(tab: u32, mark: u64) -> bool {
+    shots().iter().any(|x| x.0 == tab && x.5 >= mark)
 }
 
 /// (picture width, page CSS width) of tab `tab`'s screenshot on page `nav`, or NO_SHOT.
@@ -4947,10 +5067,22 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_names_the_seventeen_tools() {
+    fn a_batch_tells_its_own_screenshots_from_older_ones() {
+        let tab = 9_902;
+        note_shot(tab, 1, 100.0, 100.0, [50.0, 50.0], shot_epoch());
+        let mark = shot_mark();
+        assert!(!shot_after(tab, mark), "a screenshot from before the batch");
+        note_shot(tab, 1, 100.0, 100.0, [50.0, 50.0], shot_epoch());
+        assert!(shot_after(tab, mark), "a screenshot inside the batch");
+        assert!(!shot_after(tab + 1, mark), "another tab");
+        shots().retain(|x| x.0 != tab);
+    }
+
+    #[test]
+    fn tools_list_names_the_twenty_tools() {
         let l = list();
         let names: Vec<&str> = l.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, ["list_tabs", "open_url", "read_page", "scroll", "screenshot", "click", "type", "computer", "navigate", "form_input", "tabs_close", "upload_file", "find", "get_page_text", "javascript_tool", "read_console_messages", "read_network_requests"]);
+        assert_eq!(names, ["list_tabs", "open_url", "read_page", "scroll", "screenshot", "click", "type", "computer", "navigate", "form_input", "tabs_close", "upload_file", "find", "get_page_text", "javascript_tool", "read_console_messages", "read_network_requests", "resize_window", "browser_batch", "gif_creator"]);
         assert!(l.as_array().unwrap().iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
         let tools: Vec<String> = names.iter().map(|n| format!("mcp__iron__{n}")).collect();
         assert!(crate::claude::init_ok(&tools, &["iron".to_string()]), "the sidebar allows exactly these");

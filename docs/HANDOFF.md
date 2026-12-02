@@ -1,5 +1,11 @@
 # Handoff
 
+## CiC round 5: resize_window, browser_batch, gif_creator (02/12/26)
+- Done: three CiC tools (tools 17 to 20). browser_batch in agent.rs (same path and limits as single calls, 50 max, no nesting); resize_window and gif_creator in agent_extra.rs; the GIF encoder is macOS ImageIO (mac/gif.rs), no crate added. Details in MODULES "CiC round 5", choices in DECISIONS 02/12/26.
+- Checks: cargo test 517 pass; cargo check and cargo check --features selftest clean of new warnings; IRON_ONLY_CIC_R5 6/6 several runs in a row (control keeprec fails 2 lines); IRON_ONLY_AGENT_ACT 57/57; IRON_ONLY_CLAUDE_ACT 20/20. The PW group's tool-list tripwire was updated but the PW group was not run.
+- Fix round 2 (Codex): GIF temp file plus publish under the Stop gate (recording number and tab re-checked); resize and cut batch pictures drop old screenshots; resize re-checks the tab on the main thread. IRON_ONLY_CIC_R5 11/11 two runs; controls resizekeep, cutkeeps, publishany each fail only their line.
+- Open: no click circles or labels on the GIF; full-screen refusal has no selftest (needs a visible window).
+
 ## Site permissions and QR code (02/12/26)
 - Done: info button in the address bar opens a site panel (Camera and Microphone: Ask, Allow, Block; Reset permissions; All sites with Remove); History > Site Permissions; File > Create QR Code (popover with Copy image and Save). Details in MODULES "Site permissions and QR code".
 - Ambiguity decided: no site permissions were stored before, so a store was added (permissions table, new kinds, no schema change). Allow is not used in Claude tabs.

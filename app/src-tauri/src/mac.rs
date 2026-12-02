@@ -10,6 +10,8 @@ pub mod channel;
 pub mod cookies;
 // The password fill (Phase 5 step 4): Ali's click, Touch ID, the helper, the seal.
 pub mod fill;
+// gif_creator's encoder (CiC round 5), on the system's ImageIO.
+pub mod gif;
 // shortcut: `Verified::describe` and `Unpacked::files` are used only by the selftest; drop the allow when they get a normal caller.
 #[allow(dead_code)]
 pub mod crx;
