@@ -179,6 +179,9 @@ pub struct Tab {
     /// job runs only it sees the tab, and it sees only its own tabs (step 7).
     #[serde(skip)]
     job: u64,
+    /// The tab whose Claude sidebar this tab shares (0: its own). Set when a sidebar job opens the
+    /// tab, to the tab the chat lives in; kept after the job ends, cleared when that tab closes.
+    pub side: u32,
     /// The job shared or opened this tab itself (not one Ali had shared): it is unshared when the job ends.
     #[serde(skip)]
     added: bool,
@@ -260,7 +263,7 @@ pub struct Tab {
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -390,8 +393,17 @@ pub fn snapshot(app: &AppHandle) -> Snapshot {
     for t in &mut s.tabs {
         t.mode = crate::shield::mode_of_url(app, &t.url);
         t.stall = crate::watchdog::pending(app, t.id);
+        // Selftest control "oneside": one sidebar for every tab, as before 01/12/26.
+        if crate::claude::side_control("oneside") {
+            t.side = u32::MAX;
+        }
     }
     s
+}
+
+/// The tab whose Claude sidebar tab `id` shows: the tab it shares a sidebar with, else itself.
+pub fn owner_of(app: &AppHandle, id: u32) -> u32 {
+    with(app, |i| i.tabs.iter().find(|t| t.id == id).map_or(id, |t| if t.side != 0 { t.side } else { id }))
 }
 
 /// Every tab, hidden pages too (layout and show/hide need their views). Never for the chrome.
@@ -1280,6 +1292,8 @@ pub fn ask_stopped(app: &AppHandle, id: u32) -> Option<String> {
 pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) -> Result<u32, String> {
     let hidden = store != 0;
     let job = crate::agent::job_of(seen);
+    // The new tab shows its job's sidebar (the chat lives in the tab Ali asked from).
+    let side = crate::claude::job_owner(job);
     let _op = op_lock(app);
     check_target(app, &url)?;
     if url.as_str().len() > MAX_URL {
@@ -1303,8 +1317,10 @@ pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) 
             return Err(AGENT_FULL.into());
         }
         i.next += 1;
+        // The owner may have closed since `job_owner` (its close clears `side` under this lock).
+        let side = if i.tabs.iter().any(|t| t.id == side) { side } else { 0 };
         // A tab the sidebar job opens is that job's own, from its first moment.
-        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, allowed: Some(origin), once, job, added: job != 0, opened: true, hidden, store, ..Tab::blank(i.next) });
+        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, allowed: Some(origin), once, job, side, added: job != 0, opened: true, hidden, store, ..Tab::blank(i.next) });
         Ok(i.next)
     })?;
     // The store goes to `build` as it was taken here, never read back from the list, so a page torn
@@ -2314,6 +2330,13 @@ fn claude_popup(i: &mut Inner, opener: u32, url: &Url, same: bool, now: Instant)
     let allowed = t.allowed.clone().filter(|a| !t.once && (blank || origin.as_deref() == Some(a.as_str())));
     let park = !blank && (allowed.is_none() || !same);
     let (job, guard) = (t.job, if popup_control("noguardcopy") { None } else { t.guard });
+    // A job's new tab shows the same sidebar as its opener (Ali's tabs keep their own).
+    let side = match (job, t.side) {
+        (0, _) => 0,
+        _ if crate::claude::side_control("nogroup") => 0,
+        (_, 0) => opener,
+        (_, s) => s,
+    };
     if !popup_gap_ok() {
         return Err("refused: too soon after the last popup");
     }
@@ -2327,7 +2350,7 @@ fn claude_popup(i: &mut Inner, opener: u32, url: &Url, same: bool, now: Instant)
     }
     let freeze = next_freeze();
     let t = i.tabs.iter_mut().find(|t| t.id == id).expect("reserved above");
-    (t.agent, t.job, t.added, t.opened) = (true, job, job != 0, true);
+    (t.agent, t.job, t.side, t.added, t.opened) = (true, job, side, job != 0, true);
     if park {
         (t.lazy, t.url, t.frozen, t.freeze) = (true, url.as_str().to_string(), true, freeze);
         // A frame of another site asked: even the opener's own site asks, never a standing grant alone.
@@ -2877,6 +2900,10 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
         let idx = i.tabs.iter().position(|t| t.id == id)?;
         let shown_before = i.tabs[..idx].iter().filter(|t| !t.hidden).count();
         let gone = i.tabs.remove(idx);
+        // Its sidebar goes with it: tabs that shared it get their own again.
+        for t in i.tabs.iter_mut().filter(|t| t.side == id) {
+            t.side = 0;
+        }
         // A hidden page leaves no trace: no closed stack, no Home entry. Its store is let go with the
         // store's last page (release_store looks).
         if gone.hidden {
@@ -2903,6 +2930,11 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
     if let Some(gen) = freed {
         release_store(app, gen);
     }
+    // Its Claude job ends the way Stop ends it: its tool calls stop before this close returns
+    // (`tab_closing`, a leaf lock and an atomic), the kill and cleanup on a thread (the operation
+    // lock is held here).
+    crate::claude::tab_closing(id);
+    std::thread::spawn(move || crate::claude::tab_gone(id));
     match next {
         Some(n) => show_only(app, n),
         // The last tab closed: show the home screen, never a blank window.

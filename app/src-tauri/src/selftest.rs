@@ -4011,9 +4011,11 @@ impl Run {
         if let Some(report_tab) = tabs::active_id(&self.app).filter(|&t| t != id) {
             let _ = tabs::close(&self.app, report_tab);
         }
-        self.chrome_eval("document.querySelector('button[aria-label=\"Ask Claude\"]').click()")?;
+        // The sidebar belongs to its tab (01/12/26): back in that tab first, then close it there.
         tabs::switch(&self.app, id)?;
         wait(|| tabs::active_id(&self.app) == Some(id));
+        sleep(Duration::from_millis(800));
+        self.chrome_eval("document.querySelector('button[aria-label=\"Ask Claude\"]').click()")?;
         sleep(Duration::from_millis(200));
 
         // 8. A finished answer is dropped when the tab gets a new document at the same address (a
@@ -11439,6 +11441,8 @@ impl Run {
             self.fake_replies(4, 20);
             let asked = self.shown().is_ok();
             let mine: Vec<(u32, u64, bool)> = tabs::group(&self.app).into_iter().filter(|g| !before.contains(&g.id)).map(|g| (g.id, g.job, g.sleeping)).collect();
+            // 01/12/26: both show the opener's Claude sidebar (`side`; IRON_CLAUDE_CONTROL=nogroup fails it).
+            let sides: Vec<u32> = tabs::snapshot(&self.app).tabs.iter().filter(|t| mine.iter().any(|m| m.0 == t.id)).map(|t| t.side).collect();
             crate::claude::cancel();
             let end = self.side_end(&ev)?;
             let gone = self.side_gone(&rec);
@@ -11449,8 +11453,8 @@ impl Run {
             for t in tabs::snapshot(&self.app).tabs.iter().filter(|t| !before.contains(&t.id)) {
                 let _ = tabs::close(&self.app, t.id);
             }
-            if !asked || mine.len() != 2 || mine.iter().any(|(_, j, _)| *j != job) || loaded.len() != 1 || closed.is_none() || !kept || gone.is_err() {
-                return Err(format!("asked {asked}, job {job}, new tabs (id, job, sleeping) {mine:?}, parked closed {}, loaded kept {kept}, end {end:?}, cleanup {gone:?}", closed.is_some()));
+            if !asked || mine.len() != 2 || mine.iter().any(|(_, j, _)| *j != job) || sides != [pt, pt] || loaded.len() != 1 || closed.is_none() || !kept || gone.is_err() {
+                return Err(format!("asked {asked}, job {job}, new tabs (id, job, sleeping) {mine:?}, their sidebar owners {sides:?} (want {pt}), parked closed {}, loaded kept {kept}, end {end:?}, cleanup {gone:?}", closed.is_some()));
             }
             // Fix round 2: Stop (not the job's end) while the other site's tab asks closes it too.
             sleep(Duration::from_millis(900));
@@ -11473,7 +11477,7 @@ impl Run {
             if !asked || parked.len() != 1 || closed.is_none() || gone.is_err() {
                 return Err(format!("Stop: asked {asked}, new tabs {parked:?}, closed {}, end {end:?}, cleanup {gone:?}", closed.is_some()));
             }
-            Ok("both new tabs belonged to the job; at its end the loaded one stayed as a normal tab and the one still asking closed; Stop closed one still asking too".into())
+            Ok("both new tabs belonged to the job and showed its sidebar; at its end the loaded one stayed as a normal tab and the one still asking closed; Stop closed one still asking too".into())
         })();
         let _ = tabs::close(&self.app, pt);
         res
@@ -11633,17 +11637,296 @@ impl Run {
         }
     }
 
+    // Since 01/12/26 closing the tab a job was asked from ends it (`side_tabs`), so the "no shared
+    // tab left" end is checked on a job asked from Home: the only tab it has is one it opened.
     fn side_tab_closed(&self) -> Result<String, String> {
-        let id = tabs::open(&self.app, Url::parse(&self.fx.url("localhost", "/agentside?n=close")).unwrap())?;
-        if wait_for(Duration::from_secs(15), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded) && tabs::active_id(&self.app) == Some(id)).is_none() {
-            return Err("the page did not load".into());
-        }
-        let (ev, rec) = self.side_start(id, serde_json::json!({"steps": [{"call": "read_page", "args": {"tabId": id}}], "then": "hang"}))?;
-        self.fake_replies(2, 10);
+        let home = tabs::open_home(&self.app)?;
+        let _ = tabs::switch(&self.app, home);
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(home)).ok_or("Home did not become the active tab")?;
+        let url = self.fx.url("localhost", "/agentside?n=close");
+        let (ev, rec) = self.side_start(home, serde_json::json!({"steps": [{"call": "open_url", "args": {"url": url}}], "then": "hang"}))?;
+        let Some(id) = self.loaded_tab("n=close") else {
+            crate::claude::cancel();
+            let _ = self.side_end(&ev);
+            let _ = tabs::close(&self.app, home);
+            return Err("the job's tab did not load".into());
+        };
         tabs::close(&self.app, id)?;
-        match (self.side_end(&ev)?, self.side_gone(&rec)) {
+        let r = match (self.side_end(&ev)?, self.side_gone(&rec)) {
             (Some(crate::claude::Event::Error(m)), Ok(())) if m == crate::claude::NO_TABS => Ok(format!("{m:?}, nothing left")),
             (e, g) => Err(format!("end {e:?}, cleanup {g:?}")),
+        };
+        let _ = tabs::close(&self.app, home);
+        r
+    }
+
+    /// The sidebar belongs to a tab (01/12/26, IRON_ONLY_SIDETAB=1). Each line has a negative control
+    /// in IRON_CLAUDE_CONTROL: `oneside`, `nogroup`, `closekeep`, `busyhere`.
+    fn side_tabs(&mut self) {
+        let fake = match self.ensure_fake() {
+            Ok(f) => f,
+            Err(e) => return self.report("sidebar per tab: setup", Err(e)),
+        };
+        *crate::claude::test::BIN.lock().unwrap() = Some(fake);
+        agent::kill(&self.app);
+        let side = grants::origin_key(&Url::parse(&self.fx.url("localhost", "/")).unwrap()).unwrap_or_default();
+        grants::TEST_LEVELS.lock().unwrap().push((side, grants::Level::Act));
+        let a = tabs::open(&self.app, Url::parse(&self.fx.url("localhost", "/agentside?n=sta")).unwrap());
+        let b = tabs::open(&self.app, Url::parse(&self.fx.url("127.0.0.1", "/page?n=stb")).unwrap());
+        let (Ok(a), Ok(b)) = (a, b) else { return self.report("sidebar per tab: setup", Err("could not open the tabs".into())) };
+        let mut made = vec![a, b];
+        let r = self.side_tab_hides(a, b);
+        self.report("sidebar per tab: a sidebar opened in tab A is hidden in tab B and back in A with its chat and draft; Bookmarks stay window-wide (IRON_CLAUDE_CONTROL=oneside fails it)", r);
+        let (r, job) = self.side_tab_group(a, &mut made);
+        self.report("sidebar per tab: a tab Claude opens in A's job shows A's sidebar and chat (IRON_CLAUDE_CONTROL=nogroup fails it)", r);
+        let r = match job {
+            Some((ev, rec, c)) => self.side_tab_close(a, c, &ev, &rec),
+            None => Err("no job: its start failed in the line before".into()),
+        };
+        self.report("sidebar per tab: closing A ends A's job (process gone), its tabs leave the group, and its chat goes (IRON_CLAUDE_CONTROL=closekeep fails it)", r);
+        // Whatever the lines above left: no job.
+        crate::claude::cancel();
+        wait(|| !crate::claude::test::busy());
+        let r = self.side_tab_busy(b, &mut made);
+        self.report("sidebar per tab: while a job runs in tab A, the sidebar in tab B says Claude is busy there, and Switch goes to A's sidebar with Stop (IRON_CLAUDE_CONTROL=busyhere fails it)", r);
+        crate::claude::cancel();
+        wait(|| !crate::claude::test::busy());
+        let r = self.side_tab_revoke(&mut made);
+        crate::claude::test::HOLD_GONE_MS.store(0, Ordering::SeqCst);
+        self.report("sidebar per tab: when A closes, its job's tool calls are refused before the close returns, while the kill is still pending (IRON_CLAUDE_CONTROL=norevoke fails it)", r);
+        crate::claude::cancel();
+        wait(|| !crate::claude::test::busy());
+        let r = self.side_tab_reg(&mut made);
+        crate::claude::test::HOLD_REG_MS.store(0, Ordering::SeqCst);
+        self.report("sidebar per tab: a job asked from Claude's tab C whose owner A closes before the job is registered is refused, nothing runs (IRON_CLAUDE_CONTROL=noregcheck fails it)", r);
+        crate::claude::cancel();
+        wait(|| !crate::claude::test::busy());
+        *crate::claude::test::BIN.lock().unwrap() = None;
+        grants::TEST_LEVELS.lock().unwrap().clear();
+        agent::kill(&self.app);
+        for id in made {
+            let _ = tabs::close(&self.app, id);
+        }
+        let _ = self.chrome_reload();
+    }
+
+    /// The first loaded tab whose address has `needle`, waiting up to 15 s.
+    fn loaded_tab(&self, needle: &str) -> Option<u32> {
+        let mut found = None;
+        wait_for(Duration::from_secs(15), || {
+            found = tabs::snapshot(&self.app).tabs.iter().find(|t| t.url.contains(needle) && t.loaded).map(|t| t.id);
+            found.is_some()
+        });
+        found
+    }
+
+    /// The Claude pane Ali sees (an outgoing pane keeps its DOM, marked inert, in this hidden window).
+    const SIDE_PANE: &'static str = "document.querySelector('aside:not([inert]) .claude')";
+
+    fn side_tab_show(&self, id: u32) -> Result<(), String> {
+        tabs::switch(&self.app, id)?;
+        wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(id)).ok_or("the tab did not become active")?;
+        sleep(Duration::from_millis(800)); // the tab list update reaches the chrome
+        Ok(())
+    }
+
+    // A check in the chrome on the pane Ali sees (`p`) and whether the sidebar is open (`open`, the
+    // Sidebar button's aria-pressed), reported as a bookmark `<prefix><step>-yes|no-<open>-<pane text>`.
+    fn side_tab_check(&self, prefix: &str, step: &str, cond: &str) -> Result<Vec<String>, String> {
+        let pane = Self::SIDE_PANE;
+        self.chrome_eval(&format!("(() => {{ const p = {pane}; const open = document.querySelector('button[aria-label=\"Sidebar\"]')?.getAttribute('aria-pressed') === 'true'; const yes = (() => {{ try {{ return {cond}; }} catch {{ return false; }} }})(); window.__TAURI_INTERNALS__.invoke('add_bookmark', {{ url: '{prefix}{step}-' + (yes ? 'yes' : 'no') + '-' + open + '-' + encodeURIComponent(p ? p.textContent.slice(0, 120) : 'no pane'), title: 'selftest' }}); }})()"))?;
+        Ok(self.take_marks(prefix))
+    }
+
+    // Line 1: ask in A from the pane, leave a draft, go to B (no sidebar), come back (all there).
+    fn side_tab_hides(&self, a: u32, b: u32) -> Result<String, String> {
+        let prefix = self.fx.url("127.0.0.1", "/page?n=sidetab-hide-");
+        let fake = self.fake();
+        if wait_for(Duration::from_secs(15), || tabs::snapshot(&self.app).tabs.iter().filter(|t| t.id == a || t.id == b).all(|t| t.loaded)).is_none() {
+            return Err("the pages did not load".into());
+        }
+        self.chrome_reload()?;
+        self.side_tab_show(a)?;
+        std::fs::write(fake.with_extension("mode"), "stream").map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(fake.with_extension("rec"));
+        self.chrome_eval("document.querySelector('button[aria-label=\"Ask Claude\"]').click()")?;
+        self.chrome_eval("(() => { const go = (n) => { const t = document.querySelector('aside:not([inert]) .claude textarea'); if (!t) { if (n > 0) setTimeout(() => go(n - 1), 100); return; } t.value = 'Tab A question'; t.dispatchEvent(new Event('input', { bubbles: true })); setTimeout(() => document.querySelector('aside:not([inert]) .claude .send').click(), 100); }; go(50); })()")?;
+        let rec = self.claude_rec()?;
+        if !wait(|| !crate::claude::test::busy()) {
+            return Err("the answer did not finish".into());
+        }
+        sleep(Duration::from_millis(600));
+        self.claude_gone(&rec)?;
+        self.chrome_eval("(() => { const t = document.querySelector('aside:not([inert]) .claude textarea'); t.value = 'draft A'; t.dispatchEvent(new Event('input', { bubbles: true })); })()")?;
+        sleep(Duration::from_millis(200));
+        self.side_tab_show(b)?;
+        let in_b = self.side_tab_check(&prefix, "b", "!open && !p")?;
+        // Bookmarks stay window-wide: opened in B, they give way to A's Claude sidebar and come back in B.
+        let toggle = "document.querySelector('button[aria-label=\"Sidebar\"]').click()";
+        self.chrome_eval(toggle)?;
+        sleep(Duration::from_millis(400));
+        self.side_tab_show(a)?;
+        let back = self.side_tab_check(&prefix, "a", "open && !!p && [...p.querySelectorAll('.me')].some((m) => m.textContent === 'Tab A question') && p.querySelector('.answer')?.textContent === 'Hello from fake.' && p.querySelector('textarea').value === 'draft A'")?;
+        self.side_tab_show(b)?;
+        let marks = self.side_tab_check(&prefix, "bm", "open && !p && !!document.querySelector('aside:not([inert]) .seg')")?;
+        self.chrome_eval(toggle)?;
+        sleep(Duration::from_millis(200));
+        let yes = |v: &[String], s: &str| v.len() == 1 && v[0].starts_with(s);
+        if yes(&in_b, "b-yes") && yes(&back, "a-yes") && yes(&marks, "bm-yes") {
+            Ok("B showed no sidebar; back in A the sidebar showed its question, answer and unsent draft; Bookmarks opened in B came back in B".into())
+        } else {
+            Err(format!("in B {in_b:?}, back in A {back:?}, Bookmarks back in B {marks:?}"))
+        }
+    }
+
+    // Line 2: A's job opens tab C (open_url), which shows A's sidebar. The job keeps running for
+    // line 3, which gets it back with C's id.
+    #[allow(clippy::type_complexity)]
+    fn side_tab_group(&self, a: u32, made: &mut Vec<u32>) -> (Result<String, String>, Option<(Events, Value, u32)>) {
+        let prefix = self.fx.url("127.0.0.1", "/page?n=sidetab-group-");
+        let url = self.fx.url("localhost", "/agentside?n=stc");
+        if let Err(e) = self.side_tab_show(a) {
+            return (Err(e), None);
+        }
+        let (ev, rec) = match self.side_start(a, serde_json::json!({"steps": [{"call": "open_url", "args": {"url": url}}], "then": "hang"})) {
+            Ok(j) => j,
+            Err(e) => return (Err(e), None),
+        };
+        let Some(c) = self.loaded_tab("n=stc") else {
+            return (Err("Claude's tab did not load".into()), None);
+        };
+        made.push(c);
+        let side = tabs::snapshot(&self.app).tabs.iter().find(|t| t.id == c).map_or(0, |t| t.side);
+        let in_c = self.side_tab_show(c).and_then(|()| self.side_tab_check(&prefix, "c", "open && !!p && [...p.querySelectorAll('.me')].some((m) => m.textContent === 'Tab A question')"));
+        let r = match &in_c {
+            Ok(v) if v.len() == 1 && v[0].starts_with("c-yes") && side == a => Ok(format!("Claude's tab {c} has side {a} and shows A's sidebar with A's chat")),
+            _ => Err(format!("Claude's tab {c} side {side} (want {a}), its pane {in_c:?}")),
+        };
+        (r, Some((ev, rec, c)))
+    }
+
+    // Line 3: with C still in the job's group (so "no shared tab left" cannot end it), A closes.
+    fn side_tab_close(&self, a: u32, c: u32, ev: &Events, rec: &Value) -> Result<String, String> {
+        let prefix = self.fx.url("127.0.0.1", "/page?n=sidetab-close-");
+        let in_group = tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == c && t.agent && t.side == a);
+        tabs::close(&self.app, a)?;
+        let end = self.side_end(ev);
+        let gone = self.side_gone(rec);
+        // Its tabs leave the group: the loaded one stays, unshared, and no longer shows A's sidebar.
+        let left = wait(|| tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == c && !t.agent && t.side == 0));
+        self.side_tab_show(c)?;
+        let hidden = self.side_tab_check(&prefix, "hidden", "!open && !p")?;
+        self.chrome_eval("document.querySelector('button[aria-label=\"Ask Claude\"]').click()")?;
+        sleep(Duration::from_millis(800));
+        let fresh = self.side_tab_check(&prefix, "fresh", "!!p && !p.querySelector('.me')")?;
+        self.chrome_eval("document.querySelector('button[aria-label=\"Ask Claude\"]').click()")?;
+        let yes = |v: &[String], s: &str| v.len() == 1 && v[0].starts_with(s);
+        match (&end, &gone) {
+            (Ok(Some(crate::claude::Event::Error(m))), Ok(())) if m == crate::claude::TAB_CLOSED && in_group && left && yes(&hidden, "hidden-yes") && yes(&fresh, "fresh-yes") => Ok(format!("{m:?}; fake, child, nc and socket gone; Claude's tab left the group and its own sidebar is a new chat")),
+            _ => Err(format!("end {end:?}, cleanup {gone:?}, C in A's group before {in_group}, left after {left}, C hidden {hidden:?}, C fresh {fresh:?}")),
+        }
+    }
+
+    // Open a tab on `path`, wait for it to load and make it the active one.
+    fn side_tab_open(&self, path: &str, made: &mut Vec<u32>) -> Result<u32, String> {
+        let id = tabs::open(&self.app, Url::parse(&self.fx.url("localhost", path)).unwrap())?;
+        made.push(id);
+        if wait_for(Duration::from_secs(15), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == id && t.loaded)).is_none() {
+            return Err("the page did not load".into());
+        }
+        self.side_tab_show(id)?;
+        Ok(id)
+    }
+
+    // Line 5 (fix round 1, race 2): the close's kill thread is held 1.5 s; the job's marks must
+    // already be gone when `tabs::close` returns (the input gate every tool uses refuses them).
+    fn side_tab_revoke(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let a = self.side_tab_open("/agentside?n=ste", made)?;
+        let url = self.fx.url("localhost", "/agentside?n=stf");
+        let (ev, rec) = self.side_start(a, serde_json::json!({"steps": [{"call": "open_url", "args": {"url": url}}], "then": "hang"}))?;
+        let c = self.loaded_tab("n=stf").ok_or("Claude's tab did not load")?;
+        made.push(c);
+        let job = crate::claude::status(&self.app).job;
+        crate::claude::test::HOLD_GONE_MS.store(1500, Ordering::SeqCst);
+        tabs::close(&self.app, a)?;
+        // Right after the close returns: the job is still registered (its kill is held) but its calls are refused.
+        let pending = crate::claude::test::busy();
+        let refused = agent::stopped(agent::mark(job)) && agent::send_if_live(agent::mark(job), 0, || ()).is_none();
+        let end = self.side_end(&ev);
+        crate::claude::test::HOLD_GONE_MS.store(0, Ordering::SeqCst);
+        let gone = self.side_gone(&rec);
+        match (&end, &gone) {
+            (Ok(Some(crate::claude::Event::Error(m))), Ok(())) if m == crate::claude::TAB_CLOSED && pending && refused && job != 0 => Ok(format!("job {job}: still registered when close returned, its calls already refused; then {m:?}, nothing left")),
+            _ => Err(format!("job {job}, registered after close {pending}, calls refused {refused}, end {end:?}, cleanup {gone:?}")),
+        }
+    }
+
+    // Line 6 (fix round 1, race 1): a job asked from Claude's tab C (side A) is held between
+    // `owner_of` and its registration; A closes in that gap (its close finds no job to stop).
+    fn side_tab_reg(&self, made: &mut Vec<u32>) -> Result<String, String> {
+        let a = self.side_tab_open("/agentside?n=stg", made)?;
+        let url = self.fx.url("localhost", "/agentside?n=sth");
+        let (ev, rec) = self.side_start(a, serde_json::json!({"steps": [{"call": "open_url", "args": {"url": url}}], "then": "end"}))?;
+        let end = self.side_end(&ev)?;
+        self.side_gone(&rec)?;
+        let c = self.loaded_tab("n=sth").ok_or("Claude's tab did not load")?;
+        made.push(c);
+        let side = tabs::snapshot(&self.app).tabs.iter().find(|t| t.id == c).map_or(0, |t| t.side);
+        if side != a {
+            return Err(format!("Claude's tab {c} has side {side}, not {a} (first job ended {end:?})"));
+        }
+        self.side_tab_show(c)?;
+        let fake = self.fake();
+        std::fs::write(fake.with_extension("mode"), serde_json::json!({"steps": [], "then": "hang"}).to_string()).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(fake.with_extension("rec"));
+        let held = crate::claude::test::REG_HELD.load(Ordering::SeqCst);
+        crate::claude::test::HOLD_REG_MS.store(1500, Ordering::SeqCst);
+        let app = self.app.clone();
+        let asked = thread::spawn(move || crate::claude::ask(&app, c, "Do the task.", true, |_| {}));
+        let in_gap = wait_for(Duration::from_secs(5), || crate::claude::test::REG_HELD.load(Ordering::SeqCst) > held).is_some();
+        tabs::close(&self.app, a)?;
+        let r = asked.join().map_err(|_| "the ask thread panicked".to_string())?;
+        crate::claude::test::HOLD_REG_MS.store(0, Ordering::SeqCst);
+        sleep(Duration::from_millis(300));
+        let busy = crate::claude::test::busy();
+        match &r {
+            Err(e) if e == crate::claude::TAB_CLOSED && in_gap && !busy => Ok(format!("{e:?} at registration; no job, nothing started")),
+            _ => Err(format!("held {in_gap}, ask {r:?}, a job still registered {busy}")),
+        }
+    }
+
+    // Line 4: a job runs in A2 (started by Rust, so the chrome adopts it). B opens its own sidebar.
+    fn side_tab_busy(&self, b: u32, made: &mut Vec<u32>) -> Result<String, String> {
+        let prefix = self.fx.url("127.0.0.1", "/page?n=sidetab-busy-");
+        let a2 = tabs::open(&self.app, Url::parse(&self.fx.url("localhost", "/agentside?n=std")).unwrap())?;
+        made.push(a2);
+        if wait_for(Duration::from_secs(15), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == a2 && t.loaded)).is_none() {
+            return Err("the page did not load".into());
+        }
+        self.chrome_reload()?;
+        self.side_tab_show(a2)?;
+        let (ev, rec) = self.side_start(a2, serde_json::json!({"steps": [{"call": "read_page", "args": {"tabId": a2}}], "then": "hang"}))?;
+        self.fake_replies(2, 10);
+        let title = tabs::snapshot(&self.app).tabs.iter().find(|t| t.id == a2).map(|t| t.title.clone()).unwrap_or_default();
+        let want = serde_json::to_string(&format!("Claude is busy in {title}")).map_err(|e| e.to_string())?;
+        self.side_tab_show(b)?;
+        self.chrome_eval("document.querySelector('button[aria-label=\"Ask Claude\"]').click()")?;
+        sleep(Duration::from_millis(1200)); // the pane mounts and asks Rust what runs
+        let stop = "[...p.querySelectorAll('button')].some((x) => x.getAttribute('aria-label') === 'Stop')";
+        let notice = self.side_tab_check(&prefix, "notice", &format!("p.querySelector('.busy .st')?.textContent === {want} && !!p.querySelector('.busy .go') && !{stop}"))?;
+        self.chrome_eval(&format!("{}?.querySelector('.busy .go')?.click()", Self::SIDE_PANE))?;
+        let switched = wait_for(Duration::from_secs(5), || tabs::active_id(&self.app) == Some(a2)).is_some();
+        sleep(Duration::from_millis(800));
+        let there = self.side_tab_check(&prefix, "there", stop)?;
+        crate::claude::cancel();
+        let end = self.side_end(&ev);
+        let gone = self.side_gone(&rec);
+        self.chrome_eval("document.querySelector('button[aria-label=\"Ask Claude\"]').click()")?;
+        let yes = |v: &[String], s: &str| v.len() == 1 && v[0].starts_with(s);
+        if yes(&notice, "notice-yes") && switched && yes(&there, "there-yes") && gone.is_ok() {
+            Ok(format!("B said {want} with Switch and no Stop; Switch went to tab {a2}, whose sidebar showed Stop; Stop ended it, nothing left"))
+        } else {
+            Err(format!("notice {notice:?}, switched {switched}, there {there:?}, end {end:?}, cleanup {gone:?}"))
         }
     }
 
@@ -11944,7 +12227,7 @@ impl Run {
         let r = self.side_keep(id);
         self.report("sidebar agent: every 30 minutes (shortened) a running job asks Keep going; Allow goes on, Deny stops it and leaves nothing (IRON_CLAUDE_CONTROL=nokeep fails it)", r);
         let r = self.side_popup();
-        self.report("sidebar agent: tabs Claude's clicks open belong to its job; at the job's end a loaded one stays, one still asking about its site closes, and Stop closes one still asking too (IRON_POPUP_CONTROL=endkeep fails it)", r);
+        self.report("sidebar agent: tabs Claude's clicks open belong to its job and show its sidebar; at the job's end a loaded one stays, one still asking about its site closes, and Stop closes one still asking too (IRON_POPUP_CONTROL=endkeep and IRON_CLAUDE_CONTROL=nogroup fail it)", r);
         let r = self.side_midload(id);
         self.report("sidebar agent: a tab Claude opened whose page committed but still loads stays at the job's end (IRON_POPUP_CONTROL=oldunsettled fails it)", r);
         let _ = tabs::switch(&self.app, id);
@@ -12153,6 +12436,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_CLAUDE_ACT").is_some() {
             run.claude_act();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the sidebar-per-tab tests (IRON_ONLY_SIDETAB=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_SIDETAB").is_some() {
+            run.side_tabs();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -12371,6 +12663,8 @@ pub fn spawn(app: AppHandle) {
         run.agent_act();
         #[cfg(target_os = "macos")]
         run.claude_act();
+        #[cfg(target_os = "macos")]
+        run.side_tabs();
         #[cfg(target_os = "macos")]
         run.headless();
         #[cfg(target_os = "macos")]

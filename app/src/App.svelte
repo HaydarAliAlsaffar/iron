@@ -12,14 +12,14 @@
   import FindBar from './FindBar.svelte';
   import BookmarksView from './BookmarksView.svelte';
   import ClaudePanel from './ClaudePanel.svelte';
-  import { task, stop as stopClaude, sync as syncClaude, leave as leaveClaude } from './claudeTask.svelte';
+  import { task, chats, chat, dropChat, stop as stopClaude, sync as syncClaude, leave as leaveClaude } from './claudeTask.svelte';
   import AgentBar, { type Confirm } from './AgentBar.svelte';
   import type { Pair } from './PairBar.svelte';
   import { watchDismiss, type Dismiss } from './dismiss';
   import Home from './Home.svelte';
   import { hostOf } from './util';
 
-  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; stall: string | null; doc: number; agent: boolean; zoom: number; asleep: boolean };
+  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean };
   type Suggestion = { kind: 'tab' | 'bookmark' | 'history'; url: string; title: string; tab_id: number | null };
   type Bookmark = { id: number; url: string; title: string };
   type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
@@ -278,9 +278,72 @@
   function openPane(p: typeof pane) {
     if (sidebar && pane === p) sidebar = false;
     else {
+      if (p === 'claude' && owner !== null) chat(owner);
       sidebar = true;
       pane = p;
     }
+  }
+
+  // The Claude sidebar belongs to a tab, like Claude in Chrome (01/12/26). `owner` is the tab whose
+  // sidebar the active tab shows: itself, or for a tab Claude opened in a job, the tab the job was
+  // asked from (Rust's `side`). `claudeOpen` holds the owners whose Claude sidebar is open. Another
+  // tab hides it; coming back shows it with its chat. Bookmarks and History stay window-wide.
+  const owner = $derived(current ? current.side || current.id : null);
+  const claudeOpen: Record<number, true> = {};
+  let lastOwner: number | null | undefined;
+  // Bookmarks or History, when a tab's Claude sidebar took its place: it comes back in tabs without one.
+  let windowPane: 'bookmarks' | 'history' | null = null;
+  $effect(() => {
+    const o = owner;
+    const on = sidebar && pane === 'claude';
+    untrack(() => {
+      if (o !== lastOwner) {
+        lastOwner = o;
+        if (o !== null && claudeOpen[o]) {
+          if (sidebar && (pane === 'bookmarks' || pane === 'history')) windowPane = pane;
+          chat(o);
+          sidebar = true;
+          pane = 'claude';
+        } else if (on && windowPane) {
+          pane = windowPane;
+          windowPane = null;
+        } else if (on) sidebar = false;
+      } else if (o !== null && on && !claudeOpen[o]) {
+        // Ali opened it here: Let Claude act starts off each time.
+        chat(o).act = false;
+        claudeOpen[o] = true;
+      } else if (o !== null && !on) {
+        delete claudeOpen[o];
+        windowPane = null;
+      }
+    });
+  });
+  // A closed tab's sidebar and chat go with it (Rust ends its job the way Stop does).
+  let lastIds: number[] = [];
+  $effect(() => {
+    const ids = snap.tabs.map((t) => t.id);
+    untrack(() => {
+      for (const id of lastIds) {
+        if (!ids.includes(id)) {
+          delete claudeOpen[id];
+          dropChat(id);
+        }
+      }
+      lastIds = ids;
+    });
+  });
+  // The pill or the busy notice: show the running job's sidebar, in its own tab.
+  function showTask() {
+    const o = task.owner;
+    if (o === null || o === owner || !snap.tabs.some((t) => t.id === o)) {
+      if (owner !== null) chat(owner);
+      sidebar = true;
+      pane = 'claude';
+      return;
+    }
+    chat(o);
+    claudeOpen[o] = true;
+    call('switch_tab', { id: o });
   }
 
   // Tabs sit over the chrome, so Rust gets the insets (sidebar, bars) and makes room
@@ -569,10 +632,10 @@
         <button class="stop" title="Stop" aria-label="Stop Claude" onclick={() => call('agent_stop')}>{@render icon('M5 5h6v6H5z', true)}</button>
       </div>
     {/if}
-    {#if task.pill !== 'none' && !(sidebar && pane === 'claude')}
+    {#if task.pill !== 'none' && !(sidebar && pane === 'claude' && owner === task.owner)}
       <!-- Claude's task while the pane is closed. The whole pill opens the pane; Stop is its own button. -->
       <div class="pill" transition:fade={{ duration: T(200) }}>
-        <button class="open" title={task.title ? `Claude: ${task.title}` : 'Claude'} onclick={() => { sidebar = true; pane = 'claude'; }}>
+        <button class="open" title={task.title ? `Claude: ${task.title}` : 'Claude'} onclick={showTask}>
           <span class="pd" class:off={task.pill !== 'working'}></span>
           <span class="pt">{task.pill === 'working' ? 'Claude is working' : task.pill === 'done' ? 'Claude finished' : 'Claude stopped'}</span>
           {#if task.title}<span class="pn">{task.title}</span>{/if}
@@ -627,8 +690,8 @@
       <BookmarksView onopen={open} onchange={loadBookmarks} />
     {:else if pane === 'sync'}
       <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
-    {:else if pane === 'claude'}
-      <ClaudePanel tab={current ? snap.active : null} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} />
+    {:else if pane === 'claude' && owner !== null && chats[owner]}
+      <ClaudePanel tab={current ? snap.active : null} {owner} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} onswitch={showTask} />
     {/if}
   </aside>
 {/if}

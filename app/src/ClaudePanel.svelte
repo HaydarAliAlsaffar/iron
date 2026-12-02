@@ -12,12 +12,19 @@
   // gets Iron's agent tools instead of the page text, the tab is shared with it, and Iron asks before
   // risky steps in its own confirm bar. Its run belongs to the task, not the page, so a tab switch or
   // a new page does not stop or clear it.
+  // Each tab has its own sidebar and chat (01/12/26). `owner` is the tab whose chat this pane shows:
+  // the active tab, or for a tab Claude opened in a job, the tab the job was asked from. App.svelte
+  // makes the chat before it shows the pane. Only one run goes at a time: while it runs in another
+  // tab's chat, this pane says where and offers to switch there.
   import { onMount } from 'svelte';
-  import { task, ask as send, stop, sync, newChat } from './claudeTask.svelte';
+  import { task, chats, ask as send, stop, sync, newChat } from './claudeTask.svelte';
 
-  let { tab, url, doc, title }: { tab: number | null; url: string; doc: number; title: string } = $props();
-  let question = $state('');
-  let act = $state(false);
+  let { tab, owner, url, doc, title, onswitch }: { tab: number | null; owner: number; url: string; doc: number; title: string; onswitch: () => void } = $props();
+  const c = $derived(chats[owner]);
+  // The run is this chat's, or another tab's.
+  const elsewhere = $derived(task.busy && task.owner !== null && task.owner !== owner);
+  const mine = $derived(task.busy && !elsewhere);
+  const shown = $derived(task.owner === owner && (mine || task.pill !== 'none'));
 
   onMount(() => {
     sync();
@@ -26,9 +33,9 @@
   let log: HTMLDivElement | undefined = $state();
 
   function ask() {
-    if (task.busy || tab === null || !question.trim()) return;
-    send({ tab, url, doc, title, question, act });
-    question = '';
+    if (task.busy || tab === null || !c.draft.trim()) return;
+    send({ tab, owner, url, doc, title, question: c.draft, act: c.act });
+    c.draft = '';
   }
 
   function keys(e: KeyboardEvent) {
@@ -41,51 +48,54 @@
   // Keep the newest words in view as they stream in, unless Ali scrolled up to read.
   let pinned = true;
   $effect(() => {
-    void task.answer, task.history.length, task.question;
+    void c.answer, c.history.length, c.question;
     if (log && pinned) log.scrollTop = log.scrollHeight;
   });
 </script>
 
 <div class="pane claude">
-  <div class="log" bind:this={log} onscroll={() => log && (pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 24)} aria-live="polite" aria-busy={task.busy}>
-    {#each task.history as t}
+  <div class="log" bind:this={log} onscroll={() => log && (pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 24)} aria-live="polite" aria-busy={mine}>
+    {#each c.history as t}
       {#if t.q}<div class="me">{t.q}</div>{/if}
       {#if t.a}<div class="reply">{t.a}</div>{/if}
       {#if t.note}<p class="note">{t.note}</p>{/if}
     {/each}
-    {#if task.question}<div class="me">{task.question}</div>{/if}
-    {#if task.answer || task.busy}<div class="reply answer">{task.answer}</div>{/if}
-    {#if task.busy || task.pill !== 'none'}
+    {#if c.question}<div class="me">{c.question}</div>{/if}
+    {#if c.answer || mine}<div class="reply answer">{c.answer}</div>{/if}
+    {#if shown}
       <p class="state" role="status"><span class="dot" class:off={!task.busy}></span><span class="st">{task.busy ? (task.acting ? 'Working in' : 'Reading') : task.pill === 'done' ? 'Finished in' : 'Stopped in'} {task.title || 'the tab'}</span></p>
     {/if}
-    {#if task.note}<p class="note" role="status">{task.note}</p>{/if}
-    {#if !task.history.length && !task.question && !task.answer && !task.busy && !task.note}
+    {#if c.note}<p class="note" role="status">{c.note}</p>{/if}
+    {#if elsewhere}
+      <p class="busy" role="status"><span class="st">Claude is busy in {task.title || 'another tab'}</span><button class="go" onclick={onswitch}>Switch</button></p>
+    {/if}
+    {#if !c.history.length && !c.question && !c.answer && !mine && !c.note && !elsewhere}
       <div class="empty">
         <p>Ask about this page</p>
         <p class="hint">Or turn on Let Claude act and say what to do.</p>
       </div>
-    {:else if task.answer || task.history.length}
+    {:else if c.answer || c.history.length}
       <span class="hint">Answers can repeat what the page says.</span>
     {/if}
   </div>
-  <div class="box" class:acting={act}>
-    <textarea aria-label="Message" placeholder={act ? 'What should Claude do in this tab?' : 'Ask about this page'} rows="2" maxlength="2000" spellcheck="true" bind:value={question} onkeydown={keys}></textarea>
-    {#if task.busy}
+  <div class="box" class:acting={c.act}>
+    <textarea aria-label="Message" placeholder={c.act ? 'What should Claude do in this tab?' : 'Ask about this page'} rows="2" maxlength="2000" spellcheck="true" bind:value={c.draft} onkeydown={keys}></textarea>
+    {#if mine}
       <button class="send" aria-label="Stop" title="Stop" onclick={stop}><span class="sq"></span></button>
     {:else}
-      <button class="send" aria-label={act ? 'Ask Claude to do it' : 'Ask'} title={act ? 'Ask Claude to do it' : 'Ask'} disabled={tab === null || !question.trim()} onclick={ask}>
+      <button class="send" aria-label={c.act ? 'Ask Claude to do it' : 'Ask'} title={c.act ? 'Ask Claude to do it' : 'Ask'} disabled={tab === null || task.busy || !c.draft.trim()} onclick={ask}>
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
     {/if}
   </div>
   <div class="under">
     <label class="mode">
-      <input type="checkbox" role="switch" bind:checked={act} disabled={task.busy} />
+      <input type="checkbox" role="switch" bind:checked={c.act} disabled={mine} />
       <span>Let Claude act</span>
     </label>
-    <span class="hint">{act ? 'Clicks and types here. Asks first on risky steps.' : 'Sends this page’s text to Claude.'}</span>
-    {#if !task.busy && (task.history.length || task.question || task.answer || task.note)}
-      <button class="new" aria-label="New chat" title="New chat" onclick={newChat}>
+    <span class="hint">{c.act ? 'Clicks and types here. Asks first on risky steps.' : 'Sends this page’s text to Claude.'}</span>
+    {#if !mine && (c.history.length || c.question || c.answer || c.note)}
+      <button class="new" aria-label="New chat" title="New chat" onclick={() => newChat(owner)}>
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
       </button>
     {/if}
@@ -120,6 +130,9 @@
   .state { display: flex; align-items: center; gap: 6px; margin: 0 2px; font-size: 12px; color: var(--text-2); min-width: 0; }
   .st { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .note { margin: 0 2px; font-size: 12px; color: var(--text-2); }
+  .busy { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 2px; font-size: 12px; color: var(--text-2); min-width: 0; }
+  .go { flex: none; padding: 2px 8px; border-radius: 6px; font-size: 12px; background: var(--field); box-shadow: inset 0 0 0 1px var(--hairline); }
+  .go:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; text-align: center; color: var(--text-2); }
   .empty p { margin: 0; }
   .empty .hint { font-size: 12px; }

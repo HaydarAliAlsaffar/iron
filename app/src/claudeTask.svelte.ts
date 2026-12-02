@@ -1,35 +1,55 @@
-// The Claude sidebar task, kept outside the pane so it survives the pane closing: the chrome's
-// task pill and the pane both read it. Nothing runs while idle. A timer exists only (a) for the few
-// seconds the pill lingers after an end and (b) while Rust runs a job this window did not start
-// (the chrome was reloaded), polled with `claude_status` until it ends.
+// The Claude sidebar's state, kept outside the pane so it survives the pane closing.
+// Each tab has its own sidebar and chat (01/12/26, like Claude in Chrome): `chats` holds them by
+// owner tab. Tabs Claude opens for a job show the chat of the tab it was asked from (Rust's `side`).
+// Only one Claude run goes at a time (claude.rs), so the run itself (`task`) is one: the chrome's
+// task pill and the pane both read it, and `task.owner` says whose chat it writes to.
+// Nothing runs while idle. A timer exists only (a) for the few seconds the pill lingers after an
+// end and (b) while Rust runs a job this window did not start (the chrome was reloaded), polled with
+// `claude_status` until it ends.
 // Answers are plain text only, never HTML (page text is untrusted).
 import { invoke, Channel } from '@tauri-apps/api/core';
 
 type Ev = { kind: 'text'; text: string } | { kind: 'done' } | { kind: 'error'; text: string };
-type Status = { busy: boolean; acting: boolean; job: number; tab: number | null; title: string; url: string; doc: number };
+type Status = { busy: boolean; acting: boolean; job: number; tab: number | null; owner: number | null; title: string; url: string; doc: number };
+type Turn = { q: string; a: string; note: string };
 
 export const LINGER_MS = 3500;
 const HISTORY_MAX = 20;
+
+// One tab's chat. `question`, `answer` and `note` are the latest run; earlier ones are in `history`
+// (memory only, capped), shown above it. Each new message sends them to Claude (claude.rs `earlier`
+// caps and escapes them), so what Claude remembers is what the pane shows. New chat empties it.
+// `draft` is the unsent text in the box, `act` the Let Claude act switch. `url`, `doc` and `acting`
+// are the page and mode of the latest run, so its answer is moved up when that page is gone.
+export type Chat = { question: string; answer: string; note: string; history: Turn[]; draft: string; act: boolean; url: string; doc: number; acting: boolean };
+
+// The chats by owner tab id. A closed tab's chat goes (`dropChat`).
+export const chats: Record<number, Chat> = $state({});
+
+// The chat of owner tab `tab`, made empty if it has none. Call it from events and effects, never
+// while drawing.
+export function chat(tab: number): Chat {
+  if (!chats[tab]) chats[tab] = { question: '', answer: '', note: '', history: [], draft: '', act: false, url: '', doc: 0, acting: false };
+  return chats[tab];
+}
+
+export function dropChat(tab: number) {
+  delete chats[tab];
+}
 
 export const task = $state({
   busy: false,
   // The mode of the latest run.
   acting: false,
-  // Where the latest run started, so the pane can tell when the page it answered about is gone.
+  // The tab the latest run was asked from (Rust's), and the tab whose chat shows it.
   tab: null as number | null,
+  owner: null as number | null,
+  // The page the latest run started on, so a question stops when that page is gone.
   url: '',
   doc: 0,
   title: '',
   // Rust's id for the running job (0 until known). Stop names it, so it never stops another job.
   job: 0,
-  // The question of the latest run ('' when the run was adopted from Rust), its answer and note.
-  question: '',
-  answer: '',
-  note: '',
-  // Earlier questions and answers of this chat, oldest first, shown above the latest. Memory only,
-  // capped. Each new message sends them to Claude (claude.rs `earlier` caps and escapes them), so
-  // what Claude remembers is what the pane shows. New chat empties it.
-  history: [] as { q: string; a: string; note: string }[],
   // What the pill shows. 'done' and 'stopped' last LINGER_MS, then it is 'none'.
   pill: 'none' as 'none' | 'working' | 'done' | 'stopped',
 });
@@ -49,7 +69,7 @@ function finish(how: 'done' | 'stopped') {
   linger = setTimeout(() => (task.pill = 'none'), LINGER_MS);
 }
 
-export async function ask(q: { tab: number; url: string; doc: number; title: string; question: string; act: boolean }) {
+export async function ask(q: { tab: number; owner: number; url: string; doc: number; title: string; question: string; act: boolean }) {
   if (task.busy) return;
   const mine = ++run;
   clearTimeout(linger);
@@ -57,15 +77,18 @@ export async function ask(q: { tab: number; url: string; doc: number; title: str
   // Stop pressed before the job has started waits for its id here.
   let known: (id: number) => void = () => {};
   jobKnown = new Promise<number>((r) => (known = r));
-  keep();
-  const history = task.history.filter((t) => t.q || t.a).map((t) => ({ q: t.q, a: t.a }));
-  Object.assign(task, { acting: q.act, tab: q.tab, url: q.url, doc: q.doc, title: q.title, job: 0, question: q.question.trim(), answer: '', note: '', busy: true, pill: 'working' });
+  // The run writes to the chat it was asked in, wherever Ali is when its words come.
+  const c = chat(q.owner);
+  keep(c);
+  const history = c.history.filter((t) => t.q || t.a).map((t) => ({ q: t.q, a: t.a }));
+  Object.assign(c, { question: q.question.trim(), answer: '', note: '', url: q.url, doc: q.doc, acting: q.act });
+  Object.assign(task, { acting: q.act, tab: q.tab, owner: q.owner, url: q.url, doc: q.doc, title: q.title, job: 0, busy: true, pill: 'working' });
   const ch = new Channel<Ev>();
   ch.onmessage = (e) => {
     if (mine !== run) return;
-    if (e.kind === 'text') task.answer += e.text;
+    if (e.kind === 'text') c.answer += e.text;
     else {
-      if (e.kind === 'error') task.note = e.text;
+      if (e.kind === 'error') c.note = e.text;
       finish(e.kind === 'error' ? 'stopped' : 'done');
     }
   };
@@ -77,7 +100,7 @@ export async function ask(q: { tab: number; url: string; doc: number; title: str
   } catch (e) {
     known(0);
     if (mine === run) {
-      task.note = String(e);
+      c.note = String(e);
       task.busy = false;
       own = false;
       task.pill = 'none';
@@ -102,31 +125,41 @@ export function stop() {
 let seen: { tab: number | null; doc: number } | null = null;
 
 // The latest question and answer move up into the earlier turns.
-function keep() {
-  if (task.question || task.answer || task.note) task.history = [...task.history, { q: task.question, a: task.answer, note: task.note }].slice(-HISTORY_MAX);
-  Object.assign(task, { question: '', answer: '', note: '' });
+function keep(c: Chat) {
+  if (c.question || c.answer || c.note) c.history = [...c.history, { q: c.question, a: c.answer, note: c.note }].slice(-HISTORY_MAX);
+  Object.assign(c, { question: '', answer: '', note: '' });
 }
 
-// The chrome sees another tab or page (also while the pane is closed). A running question stops (its
-// page is gone) and the latest answer moves up into the earlier turns, so it is never shown as the
-// answer about the new page. The chat itself stays, as in Claude in Chrome. An agent run belongs to
-// the task, not the page.
+// The chrome sees another tab or page (also while the pane is closed). A running question stops: an
+// answer belongs to the page you are looking at (Rust stops it too). An agent run belongs to the
+// task, not the page, and goes on. A tab's own latest answer about a page it has left moves up into
+// its earlier turns, so it is never shown as the answer about the new page. Other tabs' chats stay.
 export function leave(tab: number | null, url: string, doc: number) {
   seen = { tab, doc };
-  if (task.acting || (task.tab === tab && task.url === url && task.doc === doc)) return;
-  if (own && task.busy) cancelJob(jobKnown);
-  applied = ++seq; // a status request already in flight is now older than this change: drop its reply
-  run++;
-  own = false;
-  keep();
-  Object.assign(task, { busy: false, pill: 'none' });
+  if (!task.acting && !(task.tab === tab && task.url === url && task.doc === doc)) {
+    if (own && task.busy) cancelJob(jobKnown);
+    if (task.busy) {
+      applied = ++seq; // a status request already in flight is now older than this change: drop its reply
+      run++;
+      own = false;
+      const c = task.owner === null ? undefined : chats[task.owner];
+      if (c) c.note = 'Stopped when you left the page.';
+    }
+    Object.assign(task, { busy: false, pill: 'none' });
+  }
+  const c = tab === null ? undefined : chats[tab];
+  if (c && !c.acting && (c.url !== url || c.doc !== doc)) {
+    keep(c);
+    Object.assign(c, { url, doc });
+  }
 }
 
-// New chat: Claude's next message starts with no earlier turns. Not while a run is going.
-export function newChat() {
-  if (task.busy) return;
-  run++;
-  Object.assign(task, { question: '', answer: '', note: '', history: [], pill: 'none' });
+// New chat in owner tab `owner`: its next message starts with no earlier turns. Not while its run goes.
+export function newChat(owner: number) {
+  if (task.busy && task.owner === owner) return;
+  const c = chats[owner];
+  if (c) Object.assign(c, { question: '', answer: '', note: '', history: [] });
+  if (task.owner === owner) task.pill = 'none';
 }
 
 // Is a job running that this window did not start? Asks Rust once and, while one runs, every 500 ms.
@@ -151,11 +184,18 @@ export async function sync() {
     // own tab, page, kind and id, so Stop always targets the job that is running.
     if (here && (!task.busy || task.job !== st.job)) {
       jobKnown = Promise.resolve(st.job);
-      Object.assign(task, { busy: true, acting: st.acting, tab: st.tab, url: st.url, doc: st.doc, title: st.title, job: st.job, question: '', answer: '', note: 'Claude is still working on your last request.', pill: 'working' });
+      const owner = st.owner ?? st.tab;
+      if (owner !== null) {
+        const c = chat(owner);
+        keep(c);
+        Object.assign(c, { note: 'Claude is still working on your last request.', url: st.url, doc: st.doc, acting: st.acting });
+      }
+      Object.assign(task, { busy: true, acting: st.acting, tab: st.tab, owner, url: st.url, doc: st.doc, title: st.title, job: st.job, pill: 'working' });
     }
     if (here) poll = setTimeout(sync, 500);
   } else if (task.busy) {
-    task.note = 'Claude finished your last request.';
+    const c = task.owner === null ? undefined : chats[task.owner];
+    if (c) c.note = 'Claude finished your last request.';
     finish('done');
   }
 }

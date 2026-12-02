@@ -491,6 +491,8 @@ pub fn read_line_capped(r: &mut impl BufRead, cap: usize) -> std::io::Result<Opt
 struct Job {
     id: u64,
     tab: String,
+    /// The tab whose sidebar shows this job (tabs::owner_of the asking tab). Closing it ends the job.
+    owner: u32,
     /// The child, until it is reaped. While set, its process group is ours to kill (an unreaped
     /// leader keeps its pid, and so its group id, from being reused).
     pid: Option<u32>,
@@ -546,6 +548,37 @@ pub fn tab_closed(label: &str) {
     stop(|j| !j.agent && j.tab == label, TAB_CLOSED);
 }
 
+/// Tab `id` closed for good (tabs.rs `close_locked`; a sleep or park does not count): the job asked
+/// from it, or shown in its sidebar, stops the way Stop stops it. Its tabs leave the group at the
+/// job's end (`AgentEnd`). Selftest control "closekeep": an agent job goes on (the old rule).
+pub fn tab_gone(id: u32) {
+    #[cfg(feature = "selftest")]
+    test::hold_gone();
+    let label = format!("tab-{id}");
+    let keep = side_control("closekeep");
+    stop(|j| !(keep && j.agent) && (j.owner == id || j.tab == label), TAB_CLOSED);
+}
+
+/// The tab whose sidebar shows job `id` (0: none, or an outside client's call). Selftest control
+/// "nogroup": none, so Claude's new tabs get no sidebar.
+pub fn job_owner(id: u64) -> u32 {
+    if id == 0 || side_control("nogroup") {
+        return 0;
+    }
+    job().as_ref().filter(|j| j.id == id).map_or(0, |j| j.owner)
+}
+
+/// A selftest negative control for the per-tab sidebar (IRON_CLAUDE_CONTROL). Always off in the app.
+pub fn side_control(name: &str) -> bool {
+    #[cfg(feature = "selftest")]
+    return test::control(name);
+    #[cfg(not(feature = "selftest"))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 /// A tab committed a new page (shield::committed). Stops a question about that tab, not an agent job.
 pub fn page_changed(label: &str) {
     stop(|j| !j.agent && j.tab == label, CHANGED);
@@ -567,19 +600,23 @@ pub struct Status {
     pub acting: bool,
     pub job: u64,
     pub tab: Option<u32>,
+    /// The tab whose sidebar shows the job (see `Job::owner`).
+    pub owner: Option<u32>,
     pub title: String,
     pub url: String,
     pub doc: u32,
 }
 
 pub fn status(app: &AppHandle) -> Status {
-    let (job, acting, label) = match job().as_ref() {
-        Some(j) => (j.id, j.agent, Some(j.tab.clone())),
-        None => (0, false, None),
+    let (job, acting, label, owner) = match job().as_ref() {
+        Some(j) => (j.id, j.agent, Some(j.tab.clone()), Some(j.owner)),
+        None => (0, false, None, None),
     };
     let tab = label.and_then(|l| l.strip_prefix("tab-").and_then(|n| n.parse::<u32>().ok()));
+    // Selftest control "busyhere": the job seems to be the active tab's, so no busy notice shows.
+    let owner = if side_control("busyhere") && owner.is_some() { crate::tabs::active_id(app) } else { owner };
     let found = tab.and_then(|t| crate::tabs::snapshot(app).tabs.into_iter().find(|x| x.id == t));
-    Status { busy: job != 0, acting, job, tab, title: found.as_ref().map(|t| t.title.clone()).unwrap_or_default(), url: found.as_ref().map(|t| t.url.clone()).unwrap_or_default(), doc: found.as_ref().map(|t| t.commits).unwrap_or(0) }
+    Status { busy: job != 0, acting, job, tab, owner, title: found.as_ref().map(|t| t.title.clone()).unwrap_or_default(), url: found.as_ref().map(|t| t.url.clone()).unwrap_or_default(), doc: found.as_ref().map(|t| t.commits).unwrap_or(0) }
 }
 
 /// The tab a Claude answer or agent job is running on now, if any (a password fill refuses it).
@@ -617,6 +654,41 @@ fn release(id: u64) {
     let mut g = job();
     if g.as_ref().is_some_and(|j| j.id == id) {
         *g = None;
+        let mut c = closed();
+        if c.live.is_some_and(|l| l.0 == id) {
+            c.live = None;
+        }
+    }
+}
+
+/// Tabs closed for good, and the live job as (id, agent, owner tab, asking tab). A leaf lock: no
+/// other lock is taken while it is held, so tabs.rs takes it during a close (under its operation
+/// lock) and `ask_job` under the job lock. A close marks its tab here before anything else looks,
+/// so a job is either seen live by the close (and revoked at once) or refused at registration.
+struct Closed {
+    gone: std::collections::BTreeSet<u32>,
+    live: Option<(u64, bool, u32, u32)>,
+}
+
+static CLOSED: Mutex<Closed> = Mutex::new(Closed { gone: std::collections::BTreeSet::new(), live: None });
+
+fn closed() -> MutexGuard<'static, Closed> {
+    CLOSED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tab `id` is closing for good (tabs.rs `close_locked`, before it returns). Synchronous and quick:
+/// the tab is marked gone (a job asked from it or shown in its sidebar is refused from now), and a
+/// live agent job it owns or was asked from has its calls stopped now (`agent::revoke_side`: every
+/// tool checks that mark), before the close returns. The rest of the stop (kill, cleanup) is
+/// `tab_gone`, on a thread. Selftest controls: "norevoke" skips the revoke, "closekeep" both.
+pub fn tab_closing(id: u32) {
+    let job = {
+        let mut c = closed();
+        c.gone.insert(id);
+        c.live.filter(|l| l.1 && (l.2 == id || l.3 == id)).map(|l| l.0)
+    };
+    if let Some(job) = job.filter(|_| !side_control("norevoke") && !side_control("closekeep")) {
+        crate::agent::revoke_side(job);
     }
 }
 
@@ -648,6 +720,9 @@ pub fn ask_job(app: &AppHandle, tab: u32, question: &str, act: bool, history: &[
     #[cfg(feature = "selftest")]
     let history = &kept[..];
     let label = format!("tab-{tab}");
+    let owner = crate::tabs::owner_of(app, tab);
+    #[cfg(feature = "selftest")]
+    test::hold_reg();
     let stopped = Arc::new(AtomicBool::new(false));
     let id = {
         let mut g = job();
@@ -659,7 +734,20 @@ pub fn ask_job(app: &AppHandle, tab: u32, question: &str, act: bool, history: &[
         if act && !crate::agent::reserve_side(id) {
             return Err(FAILED.into());
         }
-        *g = Some(Job { id, tab: label.clone(), pid: None, stop: None, stopped: stopped.clone(), agent: act, busy: Instant::now() });
+        // The owner (or the asking tab) may have closed since `owner_of`: its close found no job to
+        // stop, so this one must not start. Checked and published in one step (`tab_closing`).
+        {
+            let mut c = closed();
+            if !side_control("noregcheck") && (c.gone.contains(&owner) || c.gone.contains(&tab)) {
+                drop(c);
+                if act {
+                    crate::agent::revoke_side(id);
+                }
+                return Err(TAB_CLOSED.into());
+            }
+            c.live = Some((id, act, owner, tab));
+        }
+        *g = Some(Job { id, tab: label.clone(), owner, pid: None, stop: None, stopped: stopped.clone(), agent: act, busy: Instant::now() });
         id
     };
     // From here every way out of an agent job (a failed start too) ends it the same way.
@@ -1187,6 +1275,26 @@ pub mod test {
         let ms = HOLD_END_MS.load(std::sync::atomic::Ordering::SeqCst);
         if ms > 0 {
             END_HELD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+    /// Pause (ms) in `ask_job` between `owner_of` and the job's registration, and how many times it began.
+    pub static HOLD_REG_MS: AtomicU64 = AtomicU64::new(0);
+    pub static REG_HELD: AtomicU64 = AtomicU64::new(0);
+    pub fn hold_reg() {
+        let ms = HOLD_REG_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms > 0 {
+            REG_HELD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+    /// Pause (ms) before a close's `tab_gone` thread stops the job, and how many times it began.
+    pub static HOLD_GONE_MS: AtomicU64 = AtomicU64::new(0);
+    pub static GONE_HELD: AtomicU64 = AtomicU64::new(0);
+    pub fn hold_gone() {
+        let ms = HOLD_GONE_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms > 0 {
+            GONE_HELD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
     }

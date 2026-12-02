@@ -682,6 +682,14 @@ pub fn reserve_side(job: u64) -> bool {
     true
 }
 
+/// The first, synchronous part of `side_ended`, for a caller that may hold the tab locks (a tab
+/// close, claude.rs `tab_closing`): job `job`'s marks end now, so `stopped` is true for its calls
+/// and `send_if_live` refuses their input. It takes no lock; `side_ended` (on the stop's thread)
+/// does the rest, including the INPUT barrier.
+pub fn revoke_side(job: u64) {
+    let _ = SIDE_JOB.compare_exchange(job, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
 /// Job `job`'s `claude` started as `pid`, the leader of its own process group (claude.rs, under its
 /// job lock, right after the spawn and before Claude can start nc).
 pub fn side_leader(job: u64, pid: u32) {
