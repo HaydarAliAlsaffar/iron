@@ -253,7 +253,7 @@
   // Controls in document order. `view`: only those on screen. A tree walk with hard limits: 50,000
   // nodes visited, 5,000 candidates, `limit` results, 3 seconds. Nothing is collected up front.
   function controls(limit, view) {
-    var root = document.body || document.documentElement, out = [], vw = innerWidth, vh = innerHeight;
+    var root = document.body || document.documentElement, out = [], vw = innerWidth, vh = innerHeight, memo = new Map();
     if (!root) return out;
     fresh();
     t0 = performance.now();
@@ -272,7 +272,7 @@
       if (!role || (!shown(el) && !fileField)) continue;
       var b = el.getBoundingClientRect();
       if (b.width <= 0 && b.height <= 0 && !fileField) continue;
-      var inView = b.bottom > 0 && b.right > 0 && b.top < vh && b.left < vw;
+      var inView = A.oldinview ? b.bottom > 0 && b.right > 0 && b.top < vh && b.left < vw : onScreen(el, b, memo);
       if (view && !inView && !fileField) continue;
       out.push(ctl(el, role, inView));
     }
@@ -325,7 +325,7 @@
   // 4,000 nodes, about 200,000 characters of answer, 3 s; past one, `more` is set. The walk keeps one
   // frame per level (the next sibling to look at), so a node with a million children costs nothing extra.
   function tree(root, all, depth) {
-    var out = [], size = 0, seen = 0, more = false, vw = innerWidth, vh = innerHeight;
+    var out = [], size = 0, seen = 0, more = false, memo = new Map();
     fresh();
     t0 = performance.now();
     var stack = [], el = root, k = 0, named = false;
@@ -354,7 +354,7 @@
       var node = null;
       if (role) {
         var b = el.getBoundingClientRect();
-        node = ctl(el, role, b.bottom > 0 && b.right > 0 && b.top < vh && b.left < vw);
+        node = ctl(el, role, onScreen(el, b, memo));
       } else if (all) {
         var part = partOf(el), own = part || named ? "" : ownText(el);
         if (part) node = { i: idOf(el), r: part, n: partName(el, part) };
@@ -534,8 +534,43 @@
     if (!shown(el) || b.width <= 0 || b.height <= 0) { o.hidden = true; return o; }
     if (cx < 0 || cy < 0 || cx >= vw || cy >= vh) { o.hidden = true; return o; }
     var hit = deepAt(cx, cy);
-    if (!hit || (hit !== el && !within(el, hit) && hit.control !== el)) o.covered = hit ? (nameOf(hit) || hit.localName) : "";
+    if (!hit || (hit !== el && !within(el, hit) && hit.control !== el)) {
+      // The hit test decides; the clip only names why it missed: a box that cuts the element off
+      // (its own scroller) is "not on screen", anything else drawn there covers it.
+      var c = clipFor(el, new Map(), 0);
+      if (cx < c[0] || cy < c[1] || cx >= c[2] || cy >= c[3]) o.hidden = true;
+      else o.covered = hit ? (nameOf(hit) || hit.localName) : "";
+    }
     return o;
+  }
+  // The rectangle [left, top, right, bottom] an element is cut to: the viewport, cut by every
+  // ancestor box that clips (overflow other than visible). An absolute box is cut only from its
+  // containing block up; a fixed one only by the viewport. Body and root are left out (their
+  // overflow can belong to the viewport). `memo`: one Map per walk, ancestor to the rectangle it cuts
+  // its children to. shortcut: transforms and contain that change a containing block are not
+  // followed (the answer is then the larger rectangle); the hit test stays the authority for clicks.
+  function clipFor(el, memo, d) {
+    var pos = getComputedStyle(el).position;
+    var a = pos === "fixed" || d > 200 ? null : pos === "absolute" ? el.offsetParent : up(el);
+    if (!a || a === document.body || a === document.documentElement) return [0, 0, innerWidth, innerHeight];
+    var m = memo.get(a);
+    if (m) return m;
+    var out = clipFor(a, memo, d + 1), cs = getComputedStyle(a);
+    // Each axis on its own: hidden, clip, auto and scroll cut; visible does not.
+    var cx = cs.overflowX !== "visible", cy = cs.overflowY !== "visible";
+    if (cs.display !== "contents" && (cx || cy)) {
+      var r = a.getBoundingClientRect();
+      out = [cx ? Math.max(out[0], r.left) : out[0], cy ? Math.max(out[1], r.top) : out[1], cx ? Math.min(out[2], r.right) : out[2], cy ? Math.min(out[3], r.bottom) : out[3]];
+    }
+    memo.set(a, out);
+    return out;
+  }
+  // Is any of box `b` (el's own) inside the part of the screen el can be drawn in?
+  function onScreen(el, b, memo) {
+    // Off the viewport is off screen: no style reads for the long tail of a page.
+    if (!(b.bottom > 0 && b.right > 0 && b.top < innerHeight && b.left < innerWidth)) return false;
+    var c = clipFor(el, memo, 0);
+    return b.bottom > c[1] && b.right > c[0] && b.top < c[3] && b.left < c[2];
   }
   // What is drawn at a point, inside open shadow roots too (a click lands there, not on the host).
   function deepAt(x, y) {
@@ -714,6 +749,8 @@
     return hit;
   }
 
+  // The page's size only, for the wait before the last look: no focus, no hit test, nothing changed.
+  if (OP === "size") return JSON.stringify({ vw: innerWidth, vh: innerHeight });
   if (OP === "facts") {
     // The target: an id from read_page (A.id), a point (A.at), or the focused element (A.focus).
     // A point or the focus gets an id here, so the last look can insist on the same element (A.want).

@@ -410,8 +410,8 @@ pub fn ref_target(s: &str, tab: u32) -> Result<(u64, u64), &'static str> {
     }
 }
 
-/// Selftest negative control `IRON_READ_CONTROL=<what>` for the CiC round 3 tools. Always false in a
-/// normal build.
+/// Selftest negative control `IRON_READ_CONTROL=<what>` for the CiC round 3 tools ("oldinview": in
+/// view means in the viewport only, not cut by a scrolling box). Always false in a normal build.
 pub fn read_control(what: &str) -> bool {
     cfg!(feature = "selftest") && std::env::var("IRON_READ_CONTROL").is_ok_and(|v| v == what)
 }
@@ -2058,8 +2058,8 @@ fn scroll(app: &AppHandle, seen: u64, a: &Scroll) -> Result<Reply, &'static str>
     let r = ready(app, a.tab, seen)?;
     let (t, host) = (&r.t, &r.host);
     let (want, args, what) = match a.target {
-        Target::Id(nav, n) => (Some(nav), json!({"id": n, "dy": 0}), "to a control".to_string()),
-        Target::Dy(dy) => (None, json!({"id": 0, "dy": dy}), format!("by {dy} px")),
+        Target::Id(nav, n) => (Some(nav), json!({"id": n, "dy": 0, "oldinview": read_control("oldinview")}), "to a control".to_string()),
+        Target::Dy(dy) => (None, json!({"id": 0, "dy": dy, "oldinview": read_control("oldinview")}), format!("by {dy} px")),
     };
     let (nav, answer) = run_script(app, &r.bound, a.tab, "scroll", args, want, seen)?;
     same_page(app, &r, seen)?;
@@ -2204,6 +2204,7 @@ const QUIET: Duration = Duration::from_millis(300);
 const QUIET_MAX: Duration = Duration::from_secs(3);
 
 const NOT_VISIBLE: &str = "That element is not on screen. Scroll to it or read the page again.";
+const COVERED: &str = "That element is covered by another element.";
 const NOT_FIELD: &str = "That element is not a text field.";
 pub const NO_TYPING: &str = "Iron does not let Claude type into password, card number, security code or file fields.";
 const NO_FOCUS: &str = "Iron could not put the cursor in that field.";
@@ -3015,8 +3016,11 @@ fn prep_of(doing: &Doing, aim: &Aim) -> &'static str {
 /// resubmission through the navigation stop, "keepopened" keeps a tab Claude opened after Ali used
 /// it, "anyquery" lets Continue's pass ignore the query, "keepdest" keeps Back's destination allowed
 /// with no commit, "noinlist" ignores a list in a frame, "oldopaque" and "shallowdrag" bring back
-/// round 1's agent.js checks, "nowake" leaves a sleeping tab asleep for the tools. Always false in a
-/// normal build.
+/// round 1's agent.js checks, "nowake" leaves a sleeping tab asleep for the tools, "boxfirst" and
+/// "nokeysize" bring back the old last look (box before size, no size wait; clicks by ref, and
+/// typing and keys), "nosizewait" drops the size wait before the last look, "nobox" skips the box
+/// comparison, "covmoved" and "parsemoved" answer MOVED for covered and unreadable last looks.
+/// Always false in a normal build.
 pub fn act_control(what: &str) -> bool {
     cfg!(feature = "selftest") && std::env::var("IRON_ACT_CONTROL").is_ok_and(|v| v == what)
 }
@@ -3129,7 +3133,7 @@ fn first_probe(answer: &str) -> Result<Probe, Reply> {
     }
     if let Some(name) = &p.covered {
         let name = clean(name, confirm::MAX_TEXT);
-        let text = if name.is_empty() { "That element is covered by another element.".to_string() } else { format!("That element is covered by \"{name}\".") };
+        let text = if name.is_empty() { COVERED.to_string() } else { format!("That element is covered by \"{name}\".") };
         return Err(Reply { text, error: true, image: None, gens: Vec::new() });
     }
     Ok(p)
@@ -3887,9 +3891,11 @@ fn finish(app: &AppHandle, r: &Ready, nav: u64, done: Settled, seen: u64) -> Res
 /// to type, puts the cursor in it), and only if it is the same element in the same place with
 /// nothing on top does mac/input.rs send the events. `arm` starts the navigation stop first, with
 /// `pass` let through once. A double or triple click is that many turns, each checked.
-/// The click point needs the gap above the page, which is wrong for a moment while the view is
-/// resized (the confirm bar just closed): the page still has its old size. So the gap must match the
-/// one measured with the first look; if not, Iron waits 100 ms and looks again, for up to 2 s.
+/// Right after the confirm bar closes the page still has the bar's shorter size for a moment, so
+/// boxes, points and the gap above the page are all off. First `size_settled` waits (a look with no
+/// side effects, every 100 ms, up to 2 s) until the page has the first look's size and gap; then one
+/// full look. If that look still sees another size it answers "resizing" and the whole step repeats
+/// (20 times at most). The activity log names the check behind a MOVED.
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn dispatch(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &Doing, first: &Probe, check: &Recheck, arm: bool, pass: Option<String>, shot: Option<(f64, f64)>, seen: u64) -> Result<(), &'static str> {
@@ -3904,24 +3910,84 @@ fn dispatch(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &D
             landed(app, r, tab, nav, "m", first.ups + u64::from(i - 1), seen)?;
         }
         let mut tries = 0;
+        // Selftest controls: `nosizewait` (no separate wait), `boxfirst` (clicks by ref) and
+        // `nokeysize` (typing and keys) bring back the old last look.
+        let ptr = pointer(doing);
+        let wait = !act_control("nosizewait") && !(ptr && matches!(aim, Aim::Id(..)) && act_control("boxfirst")) && !(!ptr && act_control("nokeysize"));
         loop {
-            match dispatch_once(app, r, tab, nav, aim, doing, i, first, check, gap1, arm && i == 1, pass.clone(), shot, seen)?.as_str() {
+            let s = if !wait || size_settled(app, r, tab, nav, first, ptr.then_some(gap1), seen)? {
+                dispatch_once(app, r, tab, nav, aim, doing, i, first, check, gap1, arm && i == 1, pass.clone(), shot, seen)?
+            } else {
+                "nosize".to_string()
+            };
+            match s.as_str() {
                 "done" => break,
                 "resizing" if tries < 20 => {
                     tries += 1;
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 "unfocused" => return Err(NO_FOCUS),
+                "hidden" => return Err(NOT_VISIBLE),
+                "covered" => return Err(COVERED),
+                "parse" => return Err(BAD_ANSWER),
                 "input" => return Err(NO_INPUT),
                 "risk" => return Err(RISK_CHANGED),
                 "stopped" => return Err(confirm::STOPPED),
                 "gone" => return Err(GONE),
                 "unshared" => return Err(NOT_SHARED),
-                _ => return Err(MOVED),
+                // The element moved or changed, or the page's size never came back in 2 s. The
+                // activity log says which, so a failure on a real site names its check.
+                other => {
+                    let why = match other {
+                        "moved:node" => "the element was replaced",
+                        "moved:facts" => "the element changed",
+                        "moved:box" => "the element moved",
+                        "resizing" | "nosize" => "the page size did not settle",
+                        _ => "the element moved or changed",
+                    };
+                    note("last look", &r.t.url, why);
+                    return Err(MOVED);
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Has the page the size `first` had (and, for a pointer action, gap `gap1` above it)? Asked every
+/// 100 ms for up to 2 s; false if it never came back. agent.js "size" reads only innerWidth and
+/// innerHeight: no focus, no hit test.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn size_settled(app: &AppHandle, r: &Ready, tab: u32, nav: u64, first: &Probe, gap1: Option<f64>, seen: u64) -> Result<bool, &'static str> {
+    let (vw1, vh1) = (first.vw, first.vh);
+    for i in 0..20 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (_, ok) = run_job(app, &r.bound, tab, "size", json!({}), Some(nav), seen, move |view, nav, text| {
+            let v: Value = serde_json::from_str(&text).unwrap_or_default();
+            let (vw, vh) = (v["vw"].as_f64().unwrap_or(0.0), v["vh"].as_f64().unwrap_or(0.0));
+            let gap_ok = gap1.is_none_or(|g1| crate::mac::input::gap(view, vw, vh).is_some_and(|g| (g - g1).abs() <= 0.5));
+            let same = (vw - vw1).abs() <= 0.5 && (vh - vh1).abs() <= 0.5 && gap_ok;
+            Ok((nav, if same { "ok" } else { "wait" }.to_string()))
+        })?;
+        if ok == "ok" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Selftest only: the next last looks read an unreadable answer (the BAD_ANSWER line).
+#[cfg(feature = "selftest")]
+pub static BAD_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn bad_last() -> bool {
+    #[cfg(feature = "selftest")]
+    return BAD_LAST.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(feature = "selftest"))]
+    false
 }
 
 /// The key's characters, Mac key code and flags (arrows and the like are function keys).
@@ -3975,23 +4041,51 @@ fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doin
     let prep = prep_of(doing, aim);
     let ptr = pointer(doing);
     let (fp, bx, app2, doing, check, gen, want) = (fingerprint(first), box_of(first), app.clone(), doing.clone(), check.clone(), r.bound.gen, first.id);
+    let (vw1, vh1) = (first.vw, first.vh);
     let mut args = aim_args(aim, &doing, shot);
     for (k, v) in [("scroll", json!(false)), ("prep", json!(prep)), ("watch", json!(true)), ("pay", json!(crate::risk::pay_list())), ("want", json!(want))] {
         args[k] = v;
     }
     let (_, out) = run_job(app, &r.bound, tab, "facts", args, Some(nav), seen, move |view, nav, text| {
         let go = || -> Result<(), &'static str> {
-            let p: Probe = serde_json::from_str(&text).map_err(|_| "moved")?;
+            // Selftest control `parsemoved`: an unreadable answer is MOVED again.
+            let parse = if act_control("parsemoved") { "moved" } else { "parse" };
+            let p: Probe = serde_json::from_str(if bad_last() { "not json" } else { &text }).map_err(|_| parse)?;
             // Every click of a double or triple click: the same element, facts and place as Ali saw.
-            if p.gone || p.hidden || p.covered.is_some() || p.shot || p.id != want || fingerprint(&p) != fp || moved(box_of(&p), bx) {
-                return Err("moved");
+            if p.gone || p.shot || p.id != want {
+                return Err("moved:node");
+            }
+            // Boxes mean something only at the size the first look had. Right after the confirm bar
+            // closes the page still has the bar's shorter size for a moment, and a target the first
+            // look scrolled sits higher by the bar's height (measured 03/12/26: 347 then 263, vh 712
+            // then 628). So the size is checked first, for every action, and waited for. Selftest
+            // controls `boxfirst` (pointer actions) and `nokeysize` (the rest): the old order.
+            let size_ok = (p.vw - vw1).abs() <= 0.5 && (p.vh - vh1).abs() <= 0.5;
+            let gap_ok = !ptr || input::gap(view, p.vw, p.vh).is_some_and(|g| (g - gap1).abs() <= 0.5);
+            let early = !act_control(if ptr { "boxfirst" } else { "nokeysize" });
+            if early && !(size_ok && gap_ok) {
+                return Err("resizing");
+            }
+            if p.hidden {
+                return Err("hidden");
+            }
+            // Selftest control `covmoved`: covered is MOVED again.
+            if p.covered.is_some() {
+                return Err(if act_control("covmoved") { "moved" } else { "covered" });
+            }
+            if fingerprint(&p) != fp {
+                return Err("moved:facts");
+            }
+            // Selftest control `nobox`: the box is not compared.
+            if moved(box_of(&p), bx) && !act_control("nobox") {
+                return Err("moved:box");
             }
             // The facts were read after the cursor went in: a new reason (a form that now posts,
             // a payment frame that just loaded) means Ali did not see this action.
             if !check.allows(&p) {
                 return Err("risk");
             }
-            if ptr && !input::gap(view, p.vw, p.vh).is_some_and(|g| (g - gap1).abs() <= 0.5) {
+            if !gap_ok {
                 return Err("resizing");
             }
             if !prep.is_empty() && p.focused != Some(true) {

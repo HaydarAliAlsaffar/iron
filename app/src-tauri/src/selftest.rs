@@ -587,6 +587,10 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         ("GET", "/agentwide") => (200, AGENT_WIDE.into()),
         ("GET", "/agentinputs") => (200, AGENT_INPUTS.into()),
         ("GET", "/agentact") => (200, AGENT_ACT.into()),
+        ("GET", "/innerscroll") => {
+            let css = if param(query, "doc").is_some() { "html{scroll-behavior:smooth}" } else { "html,body{height:100%;overflow:hidden} #sc{height:100%;overflow-y:auto;scroll-behavior:smooth}" };
+            (200, INNER_SCROLL.replace("__CSS__", css))
+        }
         ("GET", "/agentpop") => (200, AGENT_POP.into()),
         ("GET", "/agentpopframe") => (200, AGENT_POP_FRAME.into()),
         ("GET", "/popframe") => (200, POP_FRAME.into()),
@@ -5100,6 +5104,21 @@ const AGENT_LOOP: &str = r#"<!doctype html><title>agentloop</title><p>LOOP</p><s
 // Its own address has no risk words. Every form goes to /act/..., which the fixture counts by method.
 // AGENT_CARD: a card field and a "Show more" button. AGENT_PAY: a frame from the host the test
 // counts as a payment provider, and a "Show more" button.
+/// An inner scroller with smooth scrolling (Twilio's Paste pages): the document does not scroll,
+/// a full-height div does, with `scroll-behavior: smooth`. A button 300 px below the fold, a field
+/// that takes Enter, a list and a checkbox below it, a 120 px box that clips its own button, and a
+/// button fixed 10 px above the bottom edge (inside the confirm bar's height).
+/// `?doc=1`: the same controls, the document scrolls (smooth) instead.
+const INNER_SCROLL: &str = r#"<!doctype html><meta charset="utf-8"><title>innerscroll</title>
+<style>body{margin:0;font:14px sans-serif} __CSS__ #box{height:120px;overflow:auto} .gap{height:calc(100vh + 300px)} form{margin:0} #tail{height:900px}</style>
+<div id="sc"><div id="box"><div style="height:300px"></div><button id="boxed" onclick="beacon('boxed')">Boxed button</button></div>
+<div class="gap"></div>
+<div><button id="far" onclick="beacon('far')">Far button</button></div>
+<form method="get" action="/act/search"><input id="q" name="q" aria-label="Chat box" onkeydown="if(event.key==='Enter'){event.preventDefault();beacon('enter-'+this.value)}"></form>
+<div><select id="size" aria-label="Size"><option value="s">Small</option><option value="l">Large</option></select> <input type="checkbox" id="gift" aria-label="Gift wrap"></div>
+<div id="tail"></div></div>
+<button id="foot" style="position:fixed;bottom:10px;left:300px" onclick="beacon('foot')">Foot button</button>
+<script>function beacon(n){navigator.sendBeacon("/report",JSON.stringify({n:"inner-"+n}))}</script>"#;
 const AGENT_ACT: &str = r#"<!doctype html><meta charset="utf-8"><title>agentact</title>
 <style>body{font:14px sans-serif;margin:8px} form,div{margin:4px 0} #wrap{position:relative;display:inline-block} #veil{position:absolute;left:0;top:0;right:0;bottom:0}</style>
 <div><button id="safe" onclick="beacon('safe')">Show details</button> <a href="/act/next">Next</a></div>
@@ -11602,6 +11621,257 @@ impl Run {
     }
 }
 
+// Inner smooth scrollers (03/12/26, Twilio's Paste pages): click, type with Enter and form_input
+// below the fold, on a scrolling div with `scroll-behavior: smooth` and on a smooth document. The
+// asking origin (127.0.0.1) makes every action ask, so the last look runs right after the confirm
+// bar closes, which is what broke them (the page keeps the bar's size for a moment).
+#[cfg(target_os = "macos")]
+impl Run {
+    fn inner_scroll(&mut self) {
+        let dir = self.app.state::<crate::db::DataDir>().0.clone();
+        if let Err(e) = agent::start(&dir) {
+            self.report("inner scroll: the server starts", Err(e));
+            return;
+        }
+        let act_origin = grants::origin_key(&Url::parse(&self.fx.url("localhost", "/")).unwrap()).unwrap_or_default();
+        grants::TEST_LEVELS.lock().unwrap().push((act_origin, grants::Level::Act));
+        let r = self.inner_click();
+        self.report("inner scroll: a click below the fold of a smooth inner scroller and of a smooth document goes on the first try, with and without a question (IRON_ACT_CONTROL=boxfirst fails it)", r);
+        let r = self.inner_type();
+        self.report("inner scroll: type with Enter and form_input below the fold of a smooth inner scroller go on the first try after a question (IRON_ACT_CONTROL=nokeysize fails it)", r);
+        let r = self.inner_changed();
+        self.report("inner scroll: a target replaced before the call is gone; replaced or moved during the question it does not get the click (MOVED); hidden during it says not on screen (IRON_ACT_CONTROL=nobox fails it)", r);
+        let r = self.inner_point();
+        self.report("inner scroll: a screenshot-point click on a button in the bottom strip the confirm bar covers goes on the first try after a question (IRON_ACT_CONTROL=nosizewait fails it)", r);
+        let r = self.inner_covered();
+        self.report("inner scroll: a target covered during the question says covered, not moved, and gets no click (IRON_ACT_CONTROL=covmoved fails it)", r);
+        let r = self.inner_unreadable();
+        self.report("inner scroll: an unreadable last look says Iron could not read the answer and sends nothing (IRON_ACT_CONTROL=parsemoved fails it)", r);
+        if std::env::var_os("IRON_INNER_TIMING").is_some() {
+            self.inner_timing();
+        }
+        let r = self.inner_in_view();
+        self.report("inner scroll: in_view is false below the fold and for a button its own 120 px box cuts off; true once scrolled to (IRON_READ_CONTROL=oldinview fails it)", r);
+        grants::TEST_LEVELS.lock().unwrap().clear();
+        agent::stop();
+    }
+
+    /// Scroll the page's scroller (the div, else the document) back to the top at once.
+    fn inner_top(&self, tab: u32) -> Result<(), String> {
+        let js = "(function(){var s=document.getElementById('sc'),e=document.scrollingElement;[s,e].forEach(function(x){x.style.scrollBehavior='auto';x.scrollTop=0;x.style.scrollBehavior=''});return 'ok'})()";
+        self.private_eval(&format!("tab-{tab}"), js).map(|_| ())
+    }
+
+    /// `tool` on `name`, which asks; Allow, and the answer.
+    fn inner_allowed(&self, tab: u32, name: &str, tool: &str, extra: Value) -> Result<(bool, String), String> {
+        let rx = self.agent_tool(tool, self.act_args(tab, name, extra)?, 30);
+        self.allow_next(None).map_err(|e| format!("{name}: {e}"))?;
+        self.agent_result(&rx, 20)
+    }
+
+    fn inner_click(&self) -> Result<String, String> {
+        let mut bad = vec![];
+        for (q, what) in [("", "inner scroller"), ("?doc=1", "document")] {
+            let path = format!("/innerscroll{q}");
+            // With a question (the asking origin): the case that failed.
+            let tab = self.agent_page("127.0.0.1", &path)?;
+            let n = self.fx.count("inner-far");
+            match self.inner_allowed(tab, "Far button", "click", serde_json::json!({})) {
+                Ok((false, _)) if wait_for(Duration::from_secs(3), || self.fx.count("inner-far") == n + 1).is_some() => {}
+                other => bad.push(format!("{what}, asked: {other:?}, clicks {}", self.fx.count("inner-far") - n)),
+            }
+            let _ = tabs::close(&self.app, tab);
+            // No question (the act origin).
+            let tab = self.agent_page("localhost", &path)?;
+            let n = self.fx.count("inner-far");
+            match self.act_free(tab, "Far button", "click", serde_json::json!({})) {
+                Ok((false, _)) if wait_for(Duration::from_secs(3), || self.fx.count("inner-far") == n + 1).is_some() => {}
+                other => bad.push(format!("{what}, no question: {other:?}, clicks {}", self.fx.count("inner-far") - n)),
+            }
+            let _ = tabs::close(&self.app, tab);
+        }
+        if bad.is_empty() {
+            Ok("Far button (300 px below the fold, scroll-behavior smooth) clicked once on the first try in an inner scroller and on the document, after Allow and with no question".into())
+        } else {
+            Err(bad.join("; "))
+        }
+    }
+
+    fn inner_type(&self) -> Result<String, String> {
+        let mut bad = vec![];
+        let tab = self.agent_page("127.0.0.1", "/innerscroll")?;
+        let label = format!("tab-{tab}");
+        let res = (|| -> Result<(), String> {
+            let n = self.fx.count("inner-enter-hi");
+            match self.inner_allowed(tab, "Chat box", "type", serde_json::json!({"text": "hi", "enter": true})) {
+                Ok((false, _)) if wait_for(Duration::from_secs(3), || self.fx.count("inner-enter-hi") == n + 1).is_some() => {}
+                other => bad.push(format!("type with Enter: {other:?}, Enter seen {}", self.fx.count("inner-enter-hi") - n)),
+            }
+            self.inner_top(tab)?;
+            let size = self.ids_of(tab)?.get("Size").cloned().ok_or("no Size list")?;
+            let rx = self.agent_tool("form_input", serde_json::json!({"ref": size, "value": "Large", "tabId": tab}), 30);
+            self.allow_next(None).map_err(|e| format!("Size: {e}"))?;
+            let r = self.agent_result(&rx, 20)?;
+            let v = self.private_eval(&label, "document.getElementById('size').value")?;
+            if r.0 || v != "l" {
+                bad.push(format!("form_input: {r:?}, list holds {v:?}"));
+            }
+            Ok(())
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res?;
+        if bad.is_empty() {
+            Ok("after Allow: \"hi\" then Enter reached the field below the fold once, and the list below it took Large".into())
+        } else {
+            Err(bad.join("; "))
+        }
+    }
+
+    fn inner_changed(&self) -> Result<String, String> {
+        let mut bad = vec![];
+        let tab = self.agent_page("127.0.0.1", "/innerscroll")?;
+        let label = format!("tab-{tab}");
+        let n = self.fx.count("inner-far");
+        // Replaced before the call: the first look finds no element for the ref.
+        let args = self.act_args(tab, "Far button", serde_json::json!({}))?;
+        self.private_eval(&label, "(function(){var f=document.getElementById('far');f.replaceWith(f.cloneNode(true));return 'ok'})()")?;
+        let (err, text, _) = self.agent_json("click", args, 25)?;
+        if !err || text != crate::agent_tools::GONE_ELEMENT || confirm::head_id().is_some() {
+            bad.push(format!("replaced before the call: {err} {text:.120}"));
+        }
+        confirm::deny_all();
+        for (what, js, want) in [
+            // The same words, the same handler, the same place: only the node is new.
+            ("replaced", "(function(){var f=document.getElementById('far');f.replaceWith(f.cloneNode(true));return 'ok'})()", crate::agent_tools::MOVED),
+            ("moved", "(function(){document.getElementById('far').style.marginLeft='40px';return 'ok'})()", crate::agent_tools::MOVED),
+            ("hidden", "(function(){document.getElementById('far').style.visibility='hidden';return 'ok'})()", "That element is not on screen. Scroll to it or read the page again."),
+        ] {
+            self.reload_agent(tab, "127.0.0.1", "/innerscroll")?;
+            let rx = self.agent_tool("click", self.act_args(tab, "Far button", serde_json::json!({}))?, 30);
+            let (_, b, _, t) = self.shown_after(None)?;
+            self.private_eval(&label, js)?;
+            self.armed(t);
+            let (x, y) = mid(&b, "allow");
+            click_at(x, y);
+            let (err, text) = self.agent_result(&rx, 20)?;
+            let log = crate::agent_tools::entries().iter().rev().find(|e| e.what == "last look").map(|e| e.detail.clone()).unwrap_or_default();
+            if !err || text != want || (what == "moved" && log != "the element moved") {
+                bad.push(format!("{what}: {err} {text:.120}, log {log:?}"));
+            }
+        }
+        sleep(Duration::from_millis(300));
+        if self.fx.count("inner-far") != n {
+            bad.push(format!("the button ran {} times", self.fx.count("inner-far") - n));
+        }
+        confirm::deny_all();
+        let _ = tabs::close(&self.app, tab);
+        if bad.is_empty() {
+            Ok("replaced before the call: gone, no question; Allow after the button was replaced by a copy or moved 40 px gave MOVED (the log says \"the element moved\"), after it was hidden gave not on screen; no click reached the page".into())
+        } else {
+            Err(bad.join("; "))
+        }
+    }
+
+    fn inner_point(&self) -> Result<String, String> {
+        let tab = self.agent_page("127.0.0.1", "/innerscroll")?;
+        let label = format!("tab-{tab}");
+        let res = (|| -> Result<String, String> {
+            let (e, t, _) = self.agent_json("computer", serde_json::json!({"action": "screenshot", "tabId": tab}), 25)?;
+            let w = Self::data(&t)["width"].as_f64().ok_or(format!("screenshot: {e} {t:.200}"))?;
+            let geo: Vec<f64> = serde_json::from_str(&self.private_eval(&label, "(function(){var b=document.getElementById('foot').getBoundingClientRect();return JSON.stringify([b.left+b.width/2,b.top+b.height/2,innerWidth,innerHeight])})()")?).map_err(|e| e.to_string())?;
+            let k = w / geo[2];
+            let n = self.fx.count("inner-foot");
+            let rx = self.agent_tool("computer", serde_json::json!({"action": "left_click", "tabId": tab, "coordinate": [geo[0] * k, geo[1] * k]}), 30);
+            self.allow_next(None)?;
+            let (err, text) = self.agent_result(&rx, 20)?;
+            if err || wait_for(Duration::from_secs(3), || self.fx.count("inner-foot") == n + 1).is_none() {
+                return Err(format!("point {:.0},{:.0} of a {:.0} px high page: {err} {text:.120}, clicks {}", geo[0], geo[1], geo[3], self.fx.count("inner-foot") - n));
+            }
+            Ok(format!("a click at the Foot button's point ({:.0} px from the bottom) went once after Allow", geo[3] - geo[1]))
+        })();
+        confirm::deny_all();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
+    fn inner_covered(&self) -> Result<String, String> {
+        let tab = self.agent_page("127.0.0.1", "/innerscroll")?;
+        let label = format!("tab-{tab}");
+        let res = (|| -> Result<String, String> {
+            let n = self.fx.count("inner-far");
+            let rx = self.agent_tool("click", self.act_args(tab, "Far button", serde_json::json!({}))?, 30);
+            let (_, b, _, t) = self.shown_after(None)?;
+            self.private_eval(&label, "(function(){var v=document.createElement('div');v.setAttribute('aria-label','Veil');v.style.cssText='position:fixed;left:0;top:0;right:0;bottom:0';document.body.appendChild(v);return 'ok'})()")?;
+            self.armed(t);
+            let (x, y) = mid(&b, "allow");
+            click_at(x, y);
+            let (err, text) = self.agent_result(&rx, 20)?;
+            sleep(Duration::from_millis(300));
+            if !err || text != "That element is covered by another element." || self.fx.count("inner-far") != n {
+                return Err(format!("{err} {text:.120}, clicks {}", self.fx.count("inner-far") - n));
+            }
+            Ok("a full-page veil added during the question: \"covered by another element\", no click".into())
+        })();
+        confirm::deny_all();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+
+    fn inner_unreadable(&self) -> Result<String, String> {
+        let tab = self.agent_page("localhost", "/innerscroll")?;
+        let n = self.fx.count("inner-far");
+        crate::agent_tools::BAD_LAST.store(true, Ordering::SeqCst);
+        let r = self.act_free(tab, "Far button", "click", serde_json::json!({}));
+        crate::agent_tools::BAD_LAST.store(false, Ordering::SeqCst);
+        sleep(Duration::from_millis(300));
+        let _ = tabs::close(&self.app, tab);
+        match r {
+            Ok((true, t)) if t == "Iron could not read the page's answer." && self.fx.count("inner-far") == n => Ok("an unreadable last look gave \"could not read the page's answer\", no click".into()),
+            other => Err(format!("{other:?}, clicks {}", self.fx.count("inner-far") - n)),
+        }
+    }
+
+    /// Light-browser check (IRON_INNER_TIMING=1): read_page and scroll times on the big fixtures.
+    fn inner_timing(&self) {
+        for path in ["/agentbig", "/agentmany"] {
+            let Ok(tab) = self.agent_page("localhost", path) else { continue };
+            sleep(Duration::from_secs(2));
+            for (tool, args) in [("read_page", serde_json::json!({"tabId": tab})), ("read_page", serde_json::json!({"tabId": tab, "filter": "interactive"})), ("scroll", serde_json::json!({"tab": tab, "dy": 0}))] {
+                let mut ms = vec![];
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    let _ = self.agent_json(tool, args.clone(), 20);
+                    ms.push(t0.elapsed().as_millis());
+                }
+                ms.sort_unstable();
+                println!("TIMING {path} {tool} {} median {} ms (all {ms:?})", args.get("filter").and_then(Value::as_str).unwrap_or(""), ms[2]);
+            }
+            let _ = tabs::close(&self.app, tab);
+        }
+    }
+
+    fn inner_in_view(&self) -> Result<String, String> {
+        let tab = self.agent_page("localhost", "/innerscroll")?;
+        let res = (|| -> Result<String, String> {
+            let listed = |t: &str| Self::data(t)["elements"].as_array().map(|a| a.iter().filter_map(|e| (e["in_view"] == true).then(|| e["name"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>()).unwrap_or_default();
+            let (e, t, _) = self.agent_json("scroll", serde_json::json!({"tab": tab, "dy": 0}), 15)?;
+            let top = listed(&t);
+            if e || top.iter().any(|n| n == "Boxed button" || n == "Far button") {
+                return Err(format!("at the top, in view: {top:?} ({e})"));
+            }
+            let far = self.ids_of(tab)?.get("Far button").cloned().ok_or("no Far button")?;
+            let (e, t, _) = self.agent_json("scroll", serde_json::json!({"tab": tab, "id": far}), 15)?;
+            let now = listed(&t);
+            if e || !now.iter().any(|n| n == "Far button") {
+                return Err(format!("after scrolling to Far button, in view: {now:?} ({e})"));
+            }
+            Ok(format!("at the top in view: {top:?}; after scrolling to it: {now:?}"))
+        })();
+        let _ = tabs::close(&self.app, tab);
+        res
+    }
+}
+
 // Phase 3 step 7: the sidebar agent. The fake `claude` plays Claude Code: it runs the nc bridge from
 // its mcp.json and makes the calls its script names through the job's own socket.
 #[cfg(target_os = "macos")]
@@ -13137,6 +13407,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_AGENT_ACT").is_some() {
             run.agent_act();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the inner smooth scroller lines (IRON_ONLY_INNER_SCROLL=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_INNER_SCROLL").is_some() {
+            run.inner_scroll();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
