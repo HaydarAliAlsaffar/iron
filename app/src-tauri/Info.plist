@@ -37,6 +37,8 @@
   <string>Web pages you allow can use the camera.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Web pages you allow can use the microphone.</string>
+  <key>NSContactsUsageDescription</key>
+  <string>Iron reads your My Card only when you choose Import My Card from Contacts in Settings.</string>
   <key>NSAppDataUsageDescription</key>
   <string>Iron reads Brave's cookies only when you choose Import from Brave.</string>
 </dict>

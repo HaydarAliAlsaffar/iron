@@ -796,6 +796,10 @@ pub fn delete(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
     let _ops = ops();
     let uuid = mark_deleting_locked(&root, id)?;
     crate::mac::stores::remove_profile_store(app, uuid)?;
+    // Its saved addresses (autofill.rs). A failure leaves the item; the profile still goes.
+    if crate::autofill::remove_profile(id).is_err() {
+        eprintln!("profiles: its saved addresses stay in the Keychain");
+    }
     removed_locked(&root, id)
 }
 

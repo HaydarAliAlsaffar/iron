@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-address-import-me"
+description = "Enables the address_import_me command without any pre-configured scope."
+commands.allow = ["address_import_me"]
+
+[[permission]]
+identifier = "deny-address-import-me"
+description = "Denies the address_import_me command without any pre-configured scope."
+commands.deny = ["address_import_me"]

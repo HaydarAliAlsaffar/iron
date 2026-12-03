@@ -72,6 +72,11 @@ pub fn touch_id(host: &str) -> Result<(), AuthError> {
     sheet(reason(host))
 }
 
+/// The same, before filling an address (Edit > AutoFill Address, after the preview): the sheet says so.
+pub fn touch_id_address(host: &str) -> Result<(), AuthError> {
+    sheet(reason(host).map(|_| format!("fill an address on {host}")))
+}
+
 /// The same, before filling a verification code (Phase 6 step 4): the sheet says so.
 pub fn touch_id_code(host: &str) -> Result<(), AuthError> {
     sheet(reason(host).map(|_| format!("fill a verification code on {host}")))

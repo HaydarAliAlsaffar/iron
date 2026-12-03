@@ -4307,7 +4307,7 @@ pub const JS_HIDDEN_CHARS: &str = "The script has characters the user could not 
 pub const JS_UNREAD: &str = "The script ran, but WebKit gave an error instead of its answer. Iron does not run it again.";
 /// tabs.rs `sealed`: a page script could read the password Iron filled, so none runs there and the
 /// console and requests are not read there either (fix H1).
-pub const JS_SEALED: &str = "Iron filled a password in this tab, so it runs no scripts and reads no console messages or requests here. The other tools still work.";
+pub const JS_SEALED: &str = "Iron filled a password or an address in this tab, so it runs no scripts and reads no console messages or requests here. The other tools still work.";
 /// Fix M7: Iron runs scripts only through WebKit's call that gives them no user gesture.
 pub const JS_NO_QUIET: &str = "This version of WebKit cannot run a script without a user gesture, so Iron runs no scripts.";
 /// Fix M5 and L8: the page's secret values could not all be known, so no page output is shown.

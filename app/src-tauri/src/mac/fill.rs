@@ -64,11 +64,11 @@ pub const MANY: &str = "Click the password field, then try again.";
 pub const FAILED: &str = "Iron could not fill this page.";
 pub const UNSURE: &str = "Iron could not tell if the fill worked. Check the page.";
 
-/// One fill at a time.
-static FILLING: AtomicBool = AtomicBool::new(false);
+/// One fill at a time (an address fill too, mac/autofill.rs).
+pub(super) static FILLING: AtomicBool = AtomicBool::new(false);
 
 /// Clears FILLING when the fill thread ends, a panic too.
-struct Busy;
+pub(super) struct Busy;
 
 impl Drop for Busy {
     fn drop(&mut self) {
@@ -77,13 +77,13 @@ impl Drop for Busy {
 }
 
 /// What the click recorded.
-struct Rec {
-    spot: FillSpot,
+pub(super) struct Rec {
+    pub(super) spot: FillSpot,
     /// The bridge's navigation number for the page (mac/channel.rs).
-    nav: u64,
-    origin: passwords::Origin,
+    pub(super) nav: u64,
+    pub(super) origin: passwords::Origin,
     /// The origin without its scheme, as the key menu and the picker show it.
-    shown: String,
+    pub(super) shown: String,
 }
 
 /// A pick in the field menu (Phase 6 step 1, mac/names.rs): everything the menu was shown for.
@@ -311,7 +311,7 @@ fn start_with(app: &AppHandle, tab: Option<u32>, origin: Option<String>, pin: Op
 }
 
 /// Tell the chrome how the fill went ("" clears the bar). Iron's own sentences only, never a value.
-fn note(app: &AppHandle, text: &str) {
+pub(super) fn note(app: &AppHandle, text: &str) {
     if !text.is_empty() {
         eprintln!("passwords: fill: {text}");
     }
@@ -481,14 +481,14 @@ fn iron_asks_with(app: &AppHandle, rec: &Rec, origin: Option<&str>, ask: fn(&str
 }
 
 /// The host of an origin with no scheme or port, for the Touch ID sheet (mac/auth.rs checks it).
-fn bare_host(o: &passwords::Origin) -> Option<&str> {
+pub(super) fn bare_host(o: &passwords::Origin) -> Option<&str> {
     let rest = o.as_str().split_once("://")?.1;
     Some(rest.split_once(':').map_or(rest, |(h, _)| h))
 }
 
 /// Step 1, on the main thread: the tab as `tabs::fill_spot` sees it, its bridge navigation number
 /// and its origin. `tab` None means the active tab.
-fn record(app: &AppHandle, tab: Option<u32>) -> Result<Rec, &'static str> {
+pub(super) fn record(app: &AppHandle, tab: Option<u32>) -> Result<Rec, &'static str> {
     let (tx, rx) = mpsc::channel();
     let a = app.clone();
     let turn = Turn::queue(app, move || {
@@ -522,7 +522,7 @@ fn pin_holds(app: &AppHandle, rec: &Rec, p: &Pinned) -> Result<(), &'static str>
 }
 
 /// The tab is still as recorded (from memory, off the main thread; the last look is in `fill_now`).
-fn same(app: &AppHandle, rec: &Rec) -> Result<(), &'static str> {
+pub(super) fn same(app: &AppHandle, rec: &Rec) -> Result<(), &'static str> {
     if tabs::fill_same(app, &rec.spot, crate::claude::job_tab()) {
         Ok(())
     } else {
@@ -668,7 +668,7 @@ fn fill_now(app: &AppHandle, rec: &Rec, js: Wiped) -> Result<&'static str, &'sta
 
 /// Why a main-thread step gave no answer.
 #[derive(Debug, PartialEq)]
-enum Gone {
+pub(super) enum Gone {
     /// The wait ran out before the step started; it will never run.
     Cancelled,
     /// The step ran, but no answer came even after STARTED_WAIT (or its reply was dropped).
@@ -678,14 +678,14 @@ enum Gone {
 /// One main-thread step that a timed-out wait cancels. The rule for every main-thread wait in this
 /// module: if the waiter gave up before the step started, the step never runs (its captured values,
 /// such as the script, are dropped and wiped instead). A step that had started is waited for.
-struct Turn(Arc<AtomicU8>);
+pub(super) struct Turn(Arc<AtomicU8>);
 
 const QUEUED: u8 = 0;
 const RAN: u8 = 1;
 const CANCELLED: u8 = 2;
 
 impl Turn {
-    fn queue(app: &AppHandle, f: impl FnOnce() + Send + 'static) -> Result<Turn, &'static str> {
+    pub(super) fn queue(app: &AppHandle, f: impl FnOnce() + Send + 'static) -> Result<Turn, &'static str> {
         let state = Arc::new(AtomicU8::new(QUEUED));
         let s = state.clone();
         app.run_on_main_thread(move || {
@@ -699,7 +699,7 @@ impl Turn {
 
     /// The step's answer. After FILL_WAIT a step not started yet is cancelled; one already running
     /// (or done) gets up to STARTED_WAIT more for its answer.
-    fn wait<T>(&self, rx: &mpsc::Receiver<T>) -> Result<T, Gone> {
+    pub(super) fn wait<T>(&self, rx: &mpsc::Receiver<T>) -> Result<T, Gone> {
         match rx.recv_timeout(fill_wait()) {
             Ok(v) => Ok(v),
             Err(_) if self.0.compare_exchange(QUEUED, CANCELLED, Ordering::SeqCst, Ordering::SeqCst).is_ok() => Err(Gone::Cancelled),

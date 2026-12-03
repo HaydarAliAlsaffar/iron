@@ -1,6 +1,8 @@
 // All the Objective-C (unsafe) code lives here. Callers reach a tab's WKWebView through
 // Tauri's `with_webview`, which runs the closure on the main thread, as AppKit requires.
 pub mod applinks;
+// Edit > AutoFill Address (plan 2026-12-03-autofill): the preview and the address fill.
+pub mod autofill;
 pub mod audio;
 pub mod auth;
 pub mod apw;
@@ -8,6 +10,9 @@ pub mod blocker;
 pub mod capture;
 pub mod channel;
 pub mod cookies;
+// The Contacts "Me" card for Settings > Import My Card (autofill.rs). Test builds use a fake.
+#[cfg_attr(any(test, feature = "selftest"), allow(dead_code))]
+pub mod contacts;
 // The password fill (Phase 5 step 4): Ali's click, Touch ID, the helper, the seal.
 pub mod fill;
 // gif_creator's encoder (CiC round 5), on the system's ImageIO.
@@ -22,6 +27,9 @@ pub mod dlctl;
 pub mod dragout;
 pub mod dlpanel;
 pub mod input;
+// The address store's Keychain item (autofill.rs). Test builds use a fake instead.
+#[cfg_attr(any(test, feature = "selftest"), allow(dead_code))]
+pub mod keychain;
 // Names at the login field (Phase 6 step 1): a real click on a login field, the native menu.
 pub mod names;
 pub mod pagefs;

@@ -106,6 +106,9 @@ pub const ASK_SAVE: &str = "ask_save";
 pub const WEB_SUGGEST: &str = "web_suggest";
 /// The Edit menu's password items.
 const PW_FILL: &str = "pw_fill";
+/// Edit > AutoFill Address... (mac/autofill.rs). No key: the plan kept Cmd+Shift+F only if a Claude key
+/// provably cannot press it; a native item with no key cannot be pressed by any Claude event at all.
+const AF_FILL: &str = "af_fill";
 const PW_LOCK: &str = "pw_lock_all";
 /// File > Share and File > Take Screenshot (mac/pagetools.rs). No shortcut. Share is enabled only while a web page is shown.
 #[cfg(target_os = "macos")]
@@ -197,6 +200,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         edit.append(&sep()?)?;
         edit.append(&MenuItem::with_id(app, PW_FILL, "Fill Password", true, None::<&str>)?)?;
         edit.append(&MenuItem::with_id(app, PW_LOCK, "Lock Passwords", true, None::<&str>)?)?;
+        edit.append(&MenuItem::with_id(app, AF_FILL, "AutoFill Address\u{2026}", true, None::<&str>)?)?;
     }
     edit.append(&sep()?)?;
     for id in ["find", "find_next", "find_prev", "use_selection"] {
@@ -729,6 +733,13 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     if id == crate::brave::MENU_ID {
         crate::crumbs::note("menu", "import from Brave clicked");
         crate::brave::start(app);
+        return true;
+    }
+    // AutoFill Address reads the current event here, on the main thread: the queue's worker has none.
+    // It starts its own thread.
+    #[cfg(target_os = "macos")]
+    if id == AF_FILL {
+        crate::mac::autofill::start(app);
         return true;
     }
     // Sign In with Passkey waits for Ali: a thread of its own (started inside).

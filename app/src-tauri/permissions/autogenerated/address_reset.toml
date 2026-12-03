@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-address-reset"
+description = "Enables the address_reset command without any pre-configured scope."
+commands.allow = ["address_reset"]
+
+[[permission]]
+identifier = "deny-address-reset"
+description = "Denies the address_reset command without any pre-configured scope."
+commands.deny = ["address_reset"]

@@ -711,6 +711,9 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         #[cfg(target_os = "macos")]
         ("GET", "/pwcode") => (200, pw_code_page(query)),
         ("POST", "/pwsubmit") => (200, "submitted".into()),
+        // Address autofill: the fixture form (selftest_autofill.rs).
+        #[cfg(target_os = "macos")]
+        ("GET", "/afform") => (200, autofill_group::af_page(query)),
         // Phase 6 step 2: the save pages (see PW_SAVE_PAGE); step 1 of a two-step login posts here.
         #[cfg(target_os = "macos")]
         ("GET", "/pwsave") | ("POST", "/pwsave") => (200, pw_save_page(query)),
@@ -863,6 +866,11 @@ const ATTACK_JS: &str = r#"
     ["add_auto_open", { id: 1 }],
     ["list_auto_open", {}],
     ["remove_auto_open", { ext: "pdf" }],
+    ["address_list", {}],
+    ["address_save", { index: null, was: null, address: { given: "x" } }],
+    ["address_delete", { index: 0, was: { given: "x" } }],
+    ["address_import_me", {}],
+    ["address_reset", {}],
     ["cancel_download", { id: 1 }],
     ["retry_download", { id: 1 }],
     ["delete_download", { id: 1 }],
@@ -1254,6 +1262,11 @@ const ATTACKED: &[&str] = &[
     "add_auto_open",
     "list_auto_open",
     "remove_auto_open",
+    "address_list",
+    "address_save",
+    "address_delete",
+    "address_import_me",
+    "address_reset",
     "cancel_download",
     "retry_download",
     "delete_download",
@@ -2005,15 +2018,15 @@ impl Run {
         // Edit menu: the standard items, so copy and paste reach tabs and the address bar.
         let edit = menu.items().map_err(|e| e.to_string())?.into_iter().find_map(|k| k.as_submenu().filter(|m| m.text().is_ok_and(|t| t == "Edit")).cloned()).ok_or("no Edit menu")?;
         let n = edit.items().map_err(|e| e.to_string())?.len();
-        // 7 standard items; on macOS also a separator, Fill Password and Lock Passwords (step 4);
-        // then a separator, Find, Find Next, Find Previous (Phase 7 item 2) and Use Selection for Find (Cmd+E, QoL A9,
-        // the item that made the old count of 14 stale).
-        let expect = if cfg!(target_os = "macos") { 15 } else { 12 };
+        // 7 standard items; on macOS also a separator, Fill Password, Lock Passwords (step 4) and AutoFill Address
+        // (03/12/26); then a separator, Find, Find Next, Find Previous (Phase 7 item 2) and Use Selection for Find
+        // (Cmd+E, QoL A9, the item that made the old count of 14 stale).
+        let expect = if cfg!(target_os = "macos") { 16 } else { 12 };
         if n != expect {
             return Err(format!("Edit menu has {n} items, expected {expect}"));
         }
-        if cfg!(target_os = "macos") && (edit.get("pw_fill").is_none() || edit.get("pw_lock_all").is_none()) {
-            return Err("Edit menu has no Fill Password or Lock Passwords item".into());
+        if cfg!(target_os = "macos") && (edit.get("pw_fill").is_none() || edit.get("pw_lock_all").is_none() || edit.get("af_fill").is_none()) {
+            return Err("Edit menu has no Fill Password, Lock Passwords or AutoFill Address item".into());
         }
         Ok(format!("{} accelerators match the STUDY.md list, each has a menu item, Edit menu has undo/redo/cut/copy/paste/select all plus the password items", want.len()))
     }
@@ -12728,6 +12741,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOL2").is_some() {
             run.qol2_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the address autofill lines (IRON_ONLY_AUTOFILL=1). Hidden, no panel shown.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_AUTOFILL").is_some() {
+            run.autofill_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24584,6 +24606,10 @@ mod qol2_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_reader.rs"]
 mod reader_group;
+// ---- Address autofill (IRON_ONLY_AUTOFILL), in selftest_autofill.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_autofill.rs"]
+mod autofill_group;
 // ---- QoL 5 (IRON_ONLY_QOL5), in selftest_qol5.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_qol5.rs"]
