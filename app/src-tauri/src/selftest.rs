@@ -1707,6 +1707,20 @@ impl Run {
         if matches!(new.as_slice(), [t] if t.target.ends_with("/page?n=twice1")) && opened == 1 && refused >= 1 { Ok(msg) } else { Err(msg) }
     }
 
+    // Canvas openers need no click. Control: the same page with the Canvas flag off opens nothing.
+    fn pop_canvas(&self) -> Result<String, String> {
+        tabs::GESTURE_FOR_TESTS.store(false, Ordering::SeqCst);
+        tabs::CANVAS_FOR_TESTS.store(true, Ordering::SeqCst);
+        let on = self.popup_case("popup");
+        tabs::CANVAS_FOR_TESTS.store(false, Ordering::SeqCst);
+        let (new, opened, _) = on?;
+        self.close_all(&new);
+        let (new2, opened2, refused2) = self.popup_case("popup")?;
+        self.close_all(&new2);
+        let msg = format!("canvas: opened={opened}; control: opened={opened2} refused={refused2}");
+        if opened == 1 && new2.is_empty() && opened2 == 0 && refused2 >= 1 { Ok(msg) } else { Err(msg) }
+    }
+
     // A click older than 5 s, or one from before the page changed, opens nothing.
     fn pop_stale(&self) -> Result<String, String> {
         let (new, opened, refused, op) = self.pop_run("pop-expire", true, Duration::from_millis(8000))?;
@@ -1793,6 +1807,8 @@ impl Run {
         self.report("popup: a real click lets the page open one popup up to 5 s later, and only one", r);
         let r = self.pop_stale();
         self.report("popup: a click older than 5 s, or from before a page change, opens nothing", r);
+        let r = self.pop_canvas();
+        self.report("popup: a Canvas page may open a popup with no click; the same page off Canvas opens nothing", r);
         let r = self.pop_frames();
         self.report("popup: a frame from another site opens one only right after the click (not 2 s later); a same-site frame can", r);
     }

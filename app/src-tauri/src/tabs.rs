@@ -2598,6 +2598,18 @@ fn popup_control(_: &str) -> bool {
     false
 }
 
+/// Selftest only: every opener counts as a Canvas page (a fixture cannot be on a real Canvas host).
+#[cfg(feature = "selftest")]
+pub static CANVAS_FOR_TESTS: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "selftest")]
+fn canvas_for_tests() -> bool {
+    CANVAS_FOR_TESTS.load(Ordering::SeqCst)
+}
+#[cfg(not(feature = "selftest"))]
+fn canvas_for_tests() -> bool {
+    false
+}
+
 /// Popups that closed themselves (window.close), and close requests ignored (not a popup). For the selftest.
 pub static POPUPS_CLOSED: AtomicUsize = AtomicUsize::new(0);
 pub static CLOSES_IGNORED: AtomicUsize = AtomicUsize::new(0);
@@ -2860,7 +2872,7 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
     // may open one only right after the click, so a slow ad script in a frame cannot spend it.
     let src = tauri_runtime_wry::wry::new_window_source();
     let same = match &src {
-        Some(src) => src.main_frame || page.is_some_and(|p| same_site(&src.scheme, &src.host, &p)),
+        Some(src) => src.main_frame || page.as_ref().is_some_and(|p| same_site(&src.scheme, &src.host, p)),
         None => false,
     };
     if src.is_none() && !popup_control("frame") {
@@ -2896,8 +2908,10 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
             }
         }
     } else {
-        let pretend = gesture_for_tests() || popup_control("token");
-        let allowed = with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() < max_tabs() && may_popup(i, opener, Instant::now(), pretend)) && popup_gap_ok();
+        // Canvas pages (always off, Ali 03/12/26): no click or rate rule, the tab limit stays.
+        let canvas = page.as_ref().and_then(|p| p.host_str()).is_some_and(crate::filters::always_off) || canvas_for_tests();
+        let pretend = gesture_for_tests() || popup_control("token") || canvas;
+        let allowed = with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() < max_tabs() && may_popup(i, opener, Instant::now(), pretend)) && (canvas || popup_gap_ok());
         if !allowed {
             crate::crumbs::note("popup", "refused: no fresh click in the active tab, too many tabs, or too soon after the last popup");
             return false;

@@ -325,7 +325,8 @@ pub fn build_to(dir: &Path, out: &Path) -> Result<EngineInputs, String> {
     clean_all(dir, out)?;
     let mut inputs = read_inputs(dir)?;
     if inputs.lists.is_empty() { return Err("no saved lists".into()); }
-    let (modes, dropped) = site_modes(dir)?;
+    let (mut modes, dropped) = site_modes(dir)?;
+    add_always_off(&mut modes);
     inputs.dropped_sites = dropped;
     inputs.modes = modes.clone();
     let (mut normal, mut exceptions) = (Vec::new(), Vec::new());
@@ -382,15 +383,30 @@ pub fn normalize_host(host: &str) -> Option<String> {
     valid_host(&host).then_some(host)
 }
 
-/// The saved site modes (invalid entries are skipped).
+/// Sites where Iron never blocks anything (Ali 03/12/26: Canvas quizzes). Covers subdomains.
+const ALWAYS_OFF: [&str; 2] = ["instructure.com", "canvaslms.com"];
+
+fn add_always_off(modes: &mut BTreeMap<String, String>) {
+    for host in ALWAYS_OFF { modes.insert(host.into(), "off".into()); }
+}
+
+/// True when `host` is an always-off site or a subdomain of one.
+pub fn always_off(host: &str) -> bool {
+    ALWAYS_OFF.iter().any(|a| host == *a || host.strip_suffix(a).is_some_and(|p| p.ends_with('.')))
+}
+
+/// The saved site modes (invalid entries are skipped), plus the always-off sites.
 pub fn read_modes(dir: &Path) -> Result<BTreeMap<String, String>, String> {
-    site_modes(dir).map(|(modes, _)| modes)
+    let mut modes = site_modes(dir)?.0;
+    add_always_off(&mut modes);
+    Ok(modes)
 }
 
 /// The mode that decides for `host`. A mode set on a site also covers its subdomains (the
 /// compiled rules match `host` and `*.host`), and a stricter entry wins: any `off` on the host
 /// or a parent gives off, else any `light` gives light, else full (the default).
 pub fn effective_mode(modes: &BTreeMap<String, String>, host: &str) -> &'static str {
+    if always_off(host) { return "off"; }
     let (mut off, mut light) = (false, false);
     let mut rest = host;
     loop {

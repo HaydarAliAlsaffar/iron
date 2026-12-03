@@ -134,8 +134,8 @@ fn compiles_modes_and_preserves_outputs_on_failure() {
     let l: Vec<Value> = serde_json::from_slice(&light).unwrap();
     assert!(f.iter().any(|r| r["action"]["type"] == "css-display-none"));
     assert!(!l.iter().any(|r| r["action"]["type"] == "css-display-none"));
-    assert_eq!(f.iter().filter(|r| r["trigger"].get("if-top-url").is_some()).count(), 2);
-    assert_eq!(l.iter().filter(|r| r["trigger"].get("if-top-url").is_some()).count(), 1);
+    assert_eq!(f.iter().filter(|r| r["trigger"].get("if-top-url").is_some()).count(), 2 + ALWAYS_OFF.len());
+    assert_eq!(l.iter().filter(|r| r["trigger"].get("if-top-url").is_some()).count(), 1 + ALWAYS_OFF.len());
     for r in f.iter().chain(l.iter()) {
         if let Some(urls) = r["trigger"]["if-top-url"].as_array() {
             assert_eq!(urls.len(), 2);
@@ -164,8 +164,8 @@ fn missing_lists_noop_and_output_directory() {
     let result = build_to(&dir, &out).unwrap();
     assert_eq!(result.lists.len(), 1);
     let light: Vec<Value> = serde_json::from_slice(&fs::read(out.join("light.json")).unwrap()).unwrap();
-    assert_eq!(light.len(), 1);
-    assert_eq!(light[0]["trigger"]["url-filter"], "^iron-noop:");
+    // No cosmetic rules and no user sites: only the always-off Canvas rules are left.
+    assert_eq!(light.len(), ALWAYS_OFF.len());
     fs::remove_file(dir.join("lists/test.txt")).unwrap();
     assert!(build_to(&dir, &out).is_err());
     fs::remove_dir_all(dir).unwrap();
@@ -289,6 +289,15 @@ fn effective_mode_is_the_strictest_of_the_site_and_its_parents() {
 }
 
 #[test]
+fn canvas_hosts_are_always_off() {
+    let none = BTreeMap::new();
+    for h in ["instructure.com", "utsa.instructure.com", "quiz-lti-iad-prod.instructure.com", "canvaslms.com"] { assert_eq!(effective_mode(&none, h), "off", "{h}"); }
+    for h in ["notinstructure.com", "instructure.com.evil.test", "xcanvaslms.com"] { assert_eq!(effective_mode(&none, h), "full", "{h}"); }
+    let full: BTreeMap<String, String> = [("utsa.instructure.com".to_string(), "full".to_string())].into();
+    assert_eq!(effective_mode(&full, "utsa.instructure.com"), "off");
+}
+
+#[test]
 fn seed_set_site_and_host_checks() {
     let dir = std::env::temp_dir().join(format!("iron-filter-seed-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -304,10 +313,10 @@ fn seed_set_site_and_host_checks() {
 
     set_site(&dir, "Example.COM.", "light").unwrap();
     set_site(&dir, "off.example.com", "off").unwrap();
-    assert_eq!(read_modes(&dir).unwrap().len(), 2);
+    assert_eq!(read_modes(&dir).unwrap().len(), 2 + ALWAYS_OFF.len());
     assert_eq!(effective_mode(&read_modes(&dir).unwrap(), "example.com"), "light");
     set_site(&dir, "example.com", "full").unwrap();
-    assert_eq!(read_modes(&dir).unwrap().keys().collect::<Vec<_>>(), ["off.example.com"]);
+    assert!(read_modes(&dir).unwrap().contains_key("off.example.com") && !read_modes(&dir).unwrap().contains_key("example.com"));
     for bad in ["", "a/b", "exa mple.com", "-a.com", "a..com", "http://a.com", &"a".repeat(300), "a.com:80", "ex\u{e4}mple.com"] {
         assert!(set_site(&dir, bad, "off").is_err(), "{bad}");
     }
@@ -319,7 +328,7 @@ fn seed_set_site_and_host_checks() {
     set_site(&dir, "[::1]", "full").unwrap();
     assert!(set_site(&dir, "example.com", "FULL").is_err());
     assert!(set_site(&dir, "example.com", "").is_err());
-    assert_eq!(read_modes(&dir).unwrap().len(), 1);
+    assert_eq!(read_modes(&dir).unwrap().len(), 1 + ALWAYS_OFF.len());
     // The compiled rule escapes the brackets.
     fs::write(dir.join("sources.json"), r#"[{"name":"test","url":"https://example.com/list"}]"#).unwrap();
     fs::write(dir.join("lists/test.txt"), "||ads.example^\n").unwrap();
