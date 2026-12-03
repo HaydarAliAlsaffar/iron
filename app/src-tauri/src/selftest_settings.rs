@@ -7,6 +7,7 @@ impl Run {
     pub(super) fn settings_group(&mut self) {
         // Put every switch back as it was, even if a line fails (the selftest data folder, but still tidy).
         let before = (crate::dark::is_on(), crate::sleep::is_on(), crate::downloads::ask_on(), crate::websuggest::decided(), crate::websuggest::is_on());
+        let bm_before = crate::bmbar::is_on();
         let r = self.set_toggles();
         self.report("settings: each switch flipped by IPC from the chrome (dark, sleep, ask, suggest) changes the same state and menu check mark the View menu uses, on and off; an unknown name is refused", r);
         let r = self.set_pane();
@@ -21,6 +22,8 @@ impl Run {
         } else {
             crate::websuggest::reset_for_test(&self.app); // never decided: no marker either way
         }
+        let _ = crate::bmbar::set(&self.app, bm_before);
+        crate::menu::sync_bmbar(&self.app);
         crate::menu::sync_dark(&self.app);
         crate::menu::sync_sleep(&self.app);
         crate::menu::sync_ask(&self.app);
@@ -34,12 +37,13 @@ impl Run {
             "dark" => (crate::dark::is_on(), menu(crate::menu::DARK_PAGES)),
             "sleep" => (crate::sleep::is_on(), menu(crate::menu::SLEEP_TABS)),
             "ask" => (crate::downloads::ask_on(), menu(crate::menu::ASK_SAVE)),
+            "bmbar" => (crate::bmbar::is_on(), menu(crate::menu::BMBAR)),
             _ => (crate::websuggest::is_on(), menu(crate::menu::WEB_SUGGEST)),
         }
     }
 
     fn set_toggles(&self) -> Result<String, String> {
-        for name in ["dark", "sleep", "ask", "suggest"] {
+        for name in ["dark", "sleep", "ask", "suggest", "bmbar"] {
             let first = self.set_state(name).0;
             for want in [!first, first] {
                 self.chrome_eval(&format!("window.__TAURI_INTERNALS__.invoke('set_setting', {{ name: '{name}', on: {want} }})"))?;
@@ -71,10 +75,10 @@ impl Run {
 
     fn set_pane(&self) -> Result<String, String> {
         crate::menu::run(&self.app, "settings")?;
-        let want = (crate::dark::is_on(), crate::sleep::is_on(), crate::downloads::ask_on(), crate::websuggest::is_on());
+        let want = (crate::dark::is_on(), crate::sleep::is_on(), crate::downloads::ask_on(), crate::websuggest::is_on(), crate::bmbar::is_on());
         let js = "[...document.querySelectorAll('.settings input[type=checkbox]')].map((c) => (c.checked ? 1 : 0)).join('')";
         let b = |x: bool| u8::from(x).to_string();
-        let expect = format!("{}{}{}{}", b(want.0), b(want.1), b(want.2), b(want.3));
+        let expect = format!("{}{}{}{}{}", b(want.0), b(want.1), b(want.2), b(want.3), b(want.4));
         if !wait(|| self.chrome_read(js).is_ok_and(|s| s == expect)) {
             return Err(format!("pane boxes read {:?}, expected {expect}", self.chrome_read(js)));
         }

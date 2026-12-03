@@ -7,6 +7,7 @@ mod agent;
 mod agent_dev;
 mod agent_tools;
 mod applinks;
+mod bmbar;
 mod bookmarks;
 mod borrow;
 #[cfg(target_os = "macos")]
@@ -390,6 +391,51 @@ async fn bookmark_card_remove(webview: Webview, tab: u32, id: i64) -> Result<(),
 async fn list_bookmarks(webview: Webview) -> Result<Vec<bookmarks::Bookmark>, String> {
     ipc_guard::guard(&webview)?;
     webview.state::<db::Db>().run(bookmarks::list)
+}
+
+/// The bookmark `id` as stored now, or an error if it is gone or is no longer the one the bar showed.
+/// Every bar action reads the row again here. Ids can be reused after a delete (no AUTOINCREMENT, and
+/// the schema stays), so the bar also sends the address it showed and the row must still have it.
+pub(crate) fn bookmark_row(app: &tauri::AppHandle, id: i64, url: &str) -> Result<bookmarks::Bookmark, String> {
+    check_id(id)?;
+    app.state::<db::Db>().run(bookmarks::list)?.into_iter().find(|b| b.id == id && b.url == url).ok_or_else(|| "no such bookmark".to_string())
+}
+
+/// A new tab right after the current one, on bookmark `id`'s stored address (it must be `url`, what the bar showed).
+pub(crate) fn open_bookmark(app: &tauri::AppHandle, id: i64, url: &str) -> Result<u32, String> {
+    let row = bookmark_row(app, id, url)?;
+    applinks::real_input();
+    tabs::open_after_active(app, tauri::Url::parse(&row.url).map_err(|_| "not a web address".to_string())?)
+}
+
+/// Cmd+click or middle click on a bar bookmark: a new tab right after the current one.
+#[tauri::command]
+async fn open_bookmark_tab(webview: Webview, id: i64, url: String) -> Result<u32, String> {
+    ipc_guard::guard(&webview)?;
+    open_bookmark(webview.app_handle(), id, &url)
+}
+
+/// Right-click on a bar bookmark: the native menu (Open in New Tab, Edit, Remove).
+#[tauri::command]
+async fn bookmark_menu(webview: Webview, id: i64, url: String, x: f64, y: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    menu::bookmark_popup(webview.app_handle(), id, &url, x, y)
+}
+
+/// Rename bookmark `id` (title only), from the bar's own Edit box. `url` is the address the box was opened on.
+#[tauri::command]
+async fn bookmark_rename(webview: Webview, id: i64, url: String, title: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    if title.chars().count() > bookmarks::MAX_TITLE {
+        return Err("title too long".into());
+    }
+    let app = webview.app_handle();
+    let b = bookmark_row(app, id, &url)?;
+    let title = bookmarks::clean_title(if title.trim().is_empty() { &b.url } else { &title });
+    bookmarks::valid(&b.url, &title)?;
+    app.state::<db::Db>().run(|c| bookmarks::add(c, &b.url, &title, b.created_ms))?;
+    card_changed(app);
+    Ok(())
 }
 
 /// The pages visited most, for the home screen.
@@ -983,7 +1029,7 @@ fn main() {
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
-            suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
+            suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
@@ -1075,6 +1121,7 @@ fn main() {
             // Tab sleeping: off unless Ali turned it on (View > Sleep Background Tabs).
             #[cfg(target_os = "macos")]
             sleep::start(app.handle(), &dir);
+            bmbar::start(&dir);
             downloads::ask_start(&dir);
             websuggest::start(&dir);
             // The user scripts and CSS folder (none installed: nothing is added to any tab).
@@ -1188,6 +1235,7 @@ fn main() {
                     menu::sync_ask(&handle);
                     menu::sync_suggest(&handle);
                 }
+                menu::sync_bmbar(&handle);
                 // Links that came in before this point (a cold launch from Mail) open now, after the restore.
                 links::ready(&handle);
                 profiles::after_start(&handle);

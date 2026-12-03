@@ -15,6 +15,7 @@ pub struct Settings {
     /// "ask", "on" or "off" (websuggest::state_name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggest: Option<&'static str>,
+    pub bmbar: bool,
 }
 
 pub fn get() -> Settings {
@@ -24,12 +25,18 @@ pub fn get() -> Settings {
         sleep: mac.then(crate::sleep::is_on),
         ask: mac.then(crate::downloads::ask_on),
         suggest: mac.then(crate::websuggest::state_name),
+        bmbar: crate::bmbar::is_on(),
     }
 }
 
-/// `name` is dark, sleep, ask or suggest. Anything else is refused.
+/// `name` is dark, sleep, ask, suggest or bmbar. Anything else is refused.
 pub fn set(app: &AppHandle, name: &str, on: bool) -> Result<(), String> {
     match name {
+        "bmbar" => {
+            crate::bmbar::set(app, on)?;
+            crate::menu::sync_bmbar(app);
+            Ok(())
+        }
         "dark" => {
             crate::dark::set_enabled(app, on)?;
             crate::menu::sync_dark(app);

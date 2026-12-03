@@ -69,6 +69,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
 ];
 
 pub const DARK_PAGES: &str = "dark_pages";
+/// View > Always Show Bookmarks Bar (bmbar.rs). Off by default.
+pub const BMBAR: &str = "bmbar";
 /// History > Clear Data for This Site (mac/sitedata.rs). Enabled only while a web tab is shown.
 #[cfg(target_os = "macos")]
 const CLEAR_SITE: &str = "clear_site";
@@ -180,6 +182,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         edit.append(&item(app, id)?)?;
     }
     let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "inspect"])?;
+    view.append(&CheckMenuItem::with_id(app, BMBAR, "Always Show Bookmarks Bar", true, crate::bmbar::is_on(), Some("CmdOrCtrl+Shift+B"))?)?;
     // shortcut: Mac only, add WebView2 when Phase 2c starts
     if cfg!(target_os = "macos") {
         view.append(&sep()?)?;
@@ -431,6 +434,16 @@ pub fn sync_site_perms(app: &AppHandle) {
 /// Tell the Settings pane (if open) to re-read.
 pub fn changed(app: &AppHandle) {
     let _ = app.emit_to(CHROME, "settings-changed", ());
+}
+
+/// Put the bookmarks bar check mark in step with the saved choice, tell the Settings pane, and tell the
+/// chrome to show or hide the bar.
+pub fn sync_bmbar(app: &AppHandle) {
+    if let Some(c) = check_item(app, BMBAR) {
+        let _ = c.set_checked(crate::bmbar::is_on());
+    }
+    let _ = app.emit_to(CHROME, "bmbar-changed", crate::bmbar::is_on());
+    changed(app);
 }
 
 /// Put the Dark Pages check mark in step with the real state.
@@ -869,6 +882,48 @@ pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String>
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
 }
 
+static BM_POPUP: Mutex<Option<(u64, i64, String)>> = Mutex::new(None);
+
+/// The bookmark and action in a `bmact:<seq>:<bookmark>:<action>` id, if it names the current popup
+/// exactly. The popup's state is taken only then (compared under the lock); anything else leaves it.
+fn bm_take(id: &str) -> Option<(i64, String, &str)> {
+    let mut p = id.strip_prefix("bmact:")?.split(':');
+    let (seq, bm, action) = (p.next()?.parse::<u64>().ok()?, p.next()?.parse::<i64>().ok()?, p.next()?);
+    if p.next().is_some() || !matches!(action, "open" | "edit" | "remove") {
+        return None;
+    }
+    let mut slot = BM_POPUP.lock().unwrap_or_else(|e| e.into_inner());
+    if !slot.as_ref().is_some_and(|s| (s.0, s.1) == (seq, bm)) {
+        return None;
+    }
+    slot.take().map(|s| (bm, s.2, action))
+}
+
+/// Pop up the menu of bar bookmark `id` at (x, y) logical px: Open in New Tab, Edit, Remove. The ids say
+/// what each does (`bmact:<seq>:<bookmark>:<action>`), made here, never taken from the chrome.
+pub fn bookmark_popup(app: &AppHandle, id: i64, url: &str, x: f64, y: f64) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("bad position".into());
+    }
+    crate::bookmark_row(app, id, url)?; // no menu for a bookmark that is not there, or not the one the bar showed
+    let win = app.get_window("main").ok_or("no window")?;
+    let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
+    let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let act = |action: &str, text: &str| MenuItem::with_id(app, format!("bmact:{seq}:{id}:{action}"), text, true, None::<&str>).map_err(|e| e.to_string());
+    let (open, edit, remove) = (act("open", "Open in New Tab")?, act("edit", "Edit")?, act("remove", "Remove")?);
+    let menu = Menu::with_items(app, &[&open, &edit, &remove]).map_err(|e| e.to_string())?;
+    *BM_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, url.to_string()));
+    menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
+}
+
+/// Selftest: act as if the bookmark menu of bookmark `id` was just opened (the real one waits for a click).
+#[cfg(feature = "selftest")]
+pub fn arm_bookmark_popup(id: i64, url: &str) -> u64 {
+    let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    *BM_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, url.to_string()));
+    seq
+}
+
 /// Selftest: act as if the tab menu of tab `id` was just opened (the real one is a native popup that
 /// waits for a click). Returns its number, which the item ids carry.
 #[cfg(feature = "selftest")]
@@ -1084,7 +1139,30 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
     if id.starts_with(HIST_OPEN) || id.starts_with(HIST_REOPEN) {
         return hist_click(app, id);
     }
+    if id.starts_with("bmact:") {
+        // Only the latest popup and only its own bookmark: the state is taken only when the id matches it,
+        // so a late event of an older popup does not use up the current one.
+        let Some((popup_bm, popup_url, action)) = bm_take(id) else { return Ok(()) };
+        // The row is read again for every action: the bookmark may be gone since the menu opened.
+        let row = crate::bookmark_row(app, popup_bm, &popup_url)?;
+        return match action {
+            "edit" => app.emit_to(CHROME, "bookmark-edit", row.id).map_err(|e| e.to_string()),
+            "open" => crate::open_bookmark(app, row.id, &row.url).map(|_| ()),
+            "remove" => {
+                app.state::<crate::db::Db>().run(|c| crate::bookmarks::remove(c, row.id))?;
+                crate::card_changed(app);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+    }
     match id {
+        BMBAR => {
+            let r = crate::bmbar::set(app, !crate::bmbar::is_on());
+            // The native item flips itself on click: put it back in step with the real state.
+            sync_bmbar(app);
+            r
+        }
         DARK_PAGES => {
             let r = crate::dark::set_enabled(app, !crate::dark::is_on());
             // The native item flips itself on click: put it back in step with the real state.
@@ -1241,7 +1319,7 @@ pub fn preferred_language() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_choice, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, tabact_choice, SHORTCUTS};
+    use super::{agent_choice, bm_take, BM_POPUP, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, tabact_choice, SHORTCUTS};
 
     #[test]
     fn history_labels_and_ids() {
@@ -1325,6 +1403,19 @@ mod tests {
         for bad in ["shield:light", "shield:x:off", "shield:7", "shield:7:", "shield:title", "off", ""] {
             assert_eq!(shield_choice(bad, 7), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn bookmark_menu_events_use_only_their_own_popup() {
+        *BM_POPUP.lock().unwrap() = Some((8, 3, "https://a.test/".to_string()));
+        // An older popup's event, another bookmark, a bad action and bad shapes leave the state alone.
+        for bad in ["bmact:7:3:open", "bmact:8:4:open", "bmact:8:3:nope", "bmact:8:3", "bmact:8:3:open:x", "bmact:x:3:open", "tabact:8:3:open"] {
+            assert_eq!(bm_take(bad), None, "{bad}");
+            assert!(BM_POPUP.lock().unwrap().is_some(), "{bad} used up the popup");
+        }
+        assert_eq!(bm_take("bmact:8:3:edit"), Some((3, "https://a.test/".to_string(), "edit")));
+        assert!(BM_POPUP.lock().unwrap().is_none());
+        assert_eq!(bm_take("bmact:8:3:edit"), None, "one choice per popup");
     }
 
     #[test]

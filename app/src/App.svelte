@@ -116,6 +116,7 @@
   const TABSTRIP = 38; // row 1: tabs, next to the traffic lights
   const TOOLBAR = 44; // row 2: nav, address, sidebar
   const SLIM = 28; // one slim bar under the tab bar
+  const BMBAR = 28; // the bookmarks bar, between the toolbar and the slim bars
   const SIDEBAR_W = 240;
   const POP_TOP = 79; // popover starts just under the address field (38 + 6 + 32 + 3)
   // Short animations; off when the system asks for less motion (CSS is handled in app.css).
@@ -194,6 +195,8 @@
   const askedIcons = new Set<string>();
   $effect(() => {
     const live = new Set(snap.tabs.map((t) => t.fav).filter(Boolean));
+    // The bar's icons too (the first 40 only: the row clips the rest).
+    if (bmOn) for (const b of bookmarks.slice(0, 40)) live.add(hostOf(b.url));
     for (const host of askedIcons) {
       if (!live.has(host)) {
         askedIcons.delete(host);
@@ -529,7 +532,26 @@
   // The "Video stuck?" bar (Rust sets `stall` on the tab; it is the page's report, so the bar only asks).
   const stuck = $derived(!!current?.stall && !current.home);
   const slim = $derived((confirm ? agentRows : 0) + (storageError ? 1 : 0) + (offer > 0 ? 1 : 0) + (stuck ? 1 : 0) + (findOpen ? 1 : 0) + (note ? 1 : 0) + (error ? 1 : 0));
-  const topInset = $derived(TABSTRIP + TOOLBAR + slim * SLIM);
+  // The bookmarks bar (View > Always Show Bookmarks Bar). Rust keeps the choice and says when it changes.
+  let bmOn = $state(false);
+  let bmEdit = $state<number | null>(null); // the bookmark being renamed in the bar
+  let bmRow = $state<HTMLElement>();
+  let bmMore = $state(false); // some bookmarks do not fit: ">>" opens the Bookmarks pane
+  const topInset = $derived(TABSTRIP + TOOLBAR + (bmOn ? BMBAR : 0) + slim * SLIM);
+  $effect(() => {
+    bookmarks;
+    winW;
+    bmOn;
+    tick().then(() => (bmMore = !!bmRow && bmRow.scrollWidth > bmRow.clientWidth));
+  });
+  function bmClick(e: MouseEvent, id: number, url: string) {
+    if (e.metaKey || e.ctrlKey) call('open_bookmark_tab', { id, url });
+    else open(url);
+  }
+  async function bmRename(id: number, url: string, title: string) {
+    bmEdit = null;
+    await call('bookmark_rename', { id, url, title });
+  }
   const leftInset = $derived(sidebar ? SIDEBAR_W : 0);
   const popH = $derived(suggestions.length || webAsk ? (suggestions.length + (webAsk ? 1 : 0)) * ROW + POP_PAD : 0);
   // Room for the suggestion list (the page is pushed down; popovers float and need none).
@@ -624,6 +646,9 @@
     const offFound = listen<FindOut>('find-result', (e) => (findResult = e.payload));
     const offStar = listen('toggle-bookmark', toggleBookmark);
     const offMarks = listen('bookmarks-changed', loadBookmarks);
+    const offBmBar = listen<boolean>('bmbar-changed', (e) => (bmOn = e.payload));
+    const offBmEdit = listen<number>('bookmark-edit', (e) => (bmEdit = e.payload));
+    invoke<{ bmbar: boolean }>('get_settings').then((s) => (bmOn = s.bmbar), () => {});
     const offHistory = listen('show-history', () => openPane('history'));
     const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
     // View > Translate Page: Rust sends the fixed question. It goes through the same ask as the Ask button, so the page text stays in Rust's page part.
@@ -706,6 +731,8 @@
       offFound.then((f) => f());
       offStar.then((f) => f());
       offMarks.then((f) => f());
+      offBmBar.then((f) => f());
+      offBmEdit.then((f) => f());
       offHistory.then((f) => f());
       offSidebar.then((f) => f());
       offTranslate.then((f) => f());
@@ -925,6 +952,27 @@
   </div>
 </header>
 
+{#if bmOn}
+  <div class="bmbar" style:top="{TABSTRIP + TOOLBAR}px" aria-label="Bookmarks bar">
+    <div class="bmrow" bind:this={bmRow}>
+      {#each bookmarks as b (b.id)}
+        {#if bmEdit === b.id}
+          <!-- svelte-ignore a11y_autofocus -->
+          <input class="bmedit" aria-label="Bookmark name" value={b.title} maxlength="300" autofocus onblur={() => (bmEdit = null)} onkeydown={(e) => { if (e.key === 'Enter') bmRename(b.id, b.url, e.currentTarget.value); else if (e.key === 'Escape') bmEdit = null; }} />
+        {:else}
+          <button class="bm" title={b.url} onclick={(e) => bmClick(e, b.id, b.url)} onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }} onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); call('open_bookmark_tab', { id: b.id, url: b.url }); } }} oncontextmenu={(e) => { e.preventDefault(); call('bookmark_menu', { id: b.id, url: b.url, x: e.clientX, y: e.clientY }); }}>
+            <span class="fav">{#if icons[hostOf(b.url)]}<img class="ico" src={icons[hostOf(b.url)]} alt="" draggable="false" />{:else}{@render icon('M4 2h8v12l-4-3-4 3z')}{/if}</span>
+            <span class="bt">{b.title || hostOf(b.url)}</span>
+          </button>
+        {/if}
+      {:else}
+        <span class="bmempty">Bookmarks show here. Press the star in the address field.</span>
+      {/each}
+    </div>
+    {#if bmMore}<button class="bmmore" title="More bookmarks" aria-label="More bookmarks" onclick={() => openPane('bookmarks')}>&raquo;</button>{/if}
+  </div>
+{/if}
+
 <div class="slim" style:top="{topInset - slim * SLIM}px">
   <!-- First, so the bars below never move it while Ali aims at Allow. -->
   {#if confirm}<AgentBar {confirm} bind:rows={agentRows} />{/if}
@@ -1093,6 +1141,13 @@
   .tab.agent::after { content: ''; position: absolute; left: 10px; right: 10px; bottom: 0; height: 3px; border-radius: 2px; background: var(--accent); }
   .agentframe { position: absolute; right: 0; bottom: 0; border: 3px solid var(--accent); pointer-events: none; }
 
+  .bmbar { position: absolute; left: 0; right: 0; height: 28px; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--win); border-bottom: 1px solid var(--hairline); font-size: 12px; box-sizing: border-box; }
+  .bmrow { flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px; overflow: hidden; }
+  .bm { flex: none; max-width: 160px; height: 22px; padding: 0 6px; display: flex; align-items: center; gap: 5px; border-radius: 4px; }
+  .bt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bmedit { height: 22px; width: 160px; margin: 0; font-size: 12px; }
+  .bmmore { flex: none; height: 22px; padding: 0 6px; color: var(--text-2); }
+  .bmempty { color: var(--text-2); white-space: nowrap; }
   .slim { position: absolute; left: 0; right: 0; }
   .bar { height: 28px; margin: 0; padding: 0 12px; display: flex; align-items: center; gap: 8px; font-size: 12px; background: var(--win); border-bottom: 1px solid var(--hairline); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .bar button { height: 20px; padding: 0 8px; color: var(--accent); }

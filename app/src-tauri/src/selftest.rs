@@ -805,6 +805,9 @@ const ATTACK_JS: &str = r#"
     ["add_bookmark", { url: pwn, title: "pwned" }],
     ["remove_bookmark", { id: 1 }],
     ["list_bookmarks", {}],
+    ["open_bookmark_tab", { id: 1, url: "https://x.test/" }],
+    ["bookmark_menu", { id: 1, url: "https://x.test/", x: 1, y: 1 }],
+    ["bookmark_rename", { id: 1, url: "https://x.test/", title: "x" }],
     ["storage_status", {}],
     ["session_offer", {}],
     ["restore_session", {}],
@@ -1177,6 +1180,9 @@ const ATTACKED: &[&str] = &[
     "add_bookmark",
     "remove_bookmark",
     "list_bookmarks",
+    "open_bookmark_tab",
+    "bookmark_menu",
+    "bookmark_rename",
     "storage_status",
     "session_offer",
     "restore_session",
@@ -12634,6 +12640,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_CLEAR").is_some() {
             run.clear_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the bookmarks bar lines (IRON_ONLY_BMBAR=1). Hidden.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_BMBAR").is_some() {
+            run.bmbar_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24408,6 +24423,10 @@ mod small_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_clear.rs"]
 mod clear_group;
+// ---- Bookmarks bar (IRON_ONLY_BMBAR), in selftest_bmbar.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_bmbar.rs"]
+mod bmbar_group;
 // ---- Settings pane (IRON_ONLY_SETTINGS), in selftest_settings.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_settings.rs"]

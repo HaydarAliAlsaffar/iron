@@ -1794,7 +1794,20 @@ pub fn stop_loading(app: &AppHandle, id: u32) {
 /// Open a new tab on a web URL and make it active. Gets no capability, so no IPC.
 pub fn open(app: &AppHandle, url: Url) -> Result<u32, String> {
     let _op = op_lock(app);
-    open_locked(app, url, None, vec![])
+    open_locked(app, url, None, vec![], None)
+}
+
+/// Open a new active tab on a web URL right after the current tab (the bookmarks bar's Cmd+click):
+/// no opener, no opener chain, no inherited seal. With no current tab it goes last, like `open`.
+pub fn open_after_active(app: &AppHandle, url: Url) -> Result<u32, String> {
+    let _op = op_lock(app);
+    open_locked(app, url, None, vec![], active(app))
+}
+
+/// Selftest: the length of tab `id`'s opener chain (0: no opener).
+#[cfg(feature = "selftest")]
+pub fn opener_chain_len(app: &AppHandle, id: u32) -> Option<usize> {
+    with(app, |i| i.tabs.iter().find(|t| t.id == id).map(|t| t.from.len()))
 }
 
 /// Open a local page macOS handed over (links.rs, the Opened event only) in a new active tab. The view
@@ -1882,8 +1895,9 @@ fn open_home_locked(app: &AppHandle) -> Result<u32, String> {
 
 // Needs the operation lock held. `opener` is the tab a page opened this one from: it must
 // still be the active tab at this moment, so a switch or close in between cancels the popup.
-// `chain` is the opener chain of a reopened tab (used when there is no `opener`).
-fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>) -> Result<u32, String> {
+// `chain` is the opener chain of a reopened tab (used when there is no `opener`). `after` is the tab the
+// new one goes right behind (the bookmarks bar), or None for the end.
+fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>, after: Option<u32>) -> Result<u32, String> {
     check_target(app, &url)?;
     if url.as_str().len() > MAX_URL {
         return Err("address too long".into());
@@ -1895,7 +1909,19 @@ fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>) 
     if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
         return Err(TOO_MANY.into());
     }
-    let id = with(app, |i| reserve(i, &url, opener, chain, false));
+    let id = with(app, |i| {
+        let id = reserve(i, &url, opener, chain, false);
+        // A bookmark is Ali's own action, not a page opening a tab: it sits right after the tab that is
+        // active now, with no opener chain and no inherited seal (`reserve` got no opener).
+        // The place is worked out first (the new tab is last); a missing target leaves it last.
+        let to = after.and_then(|a| after_target(&i.tabs[..i.tabs.len() - 1], a));
+        if let Some(to) = to {
+            if let Some(tab) = i.tabs.pop() {
+                i.tabs.insert(to, tab);
+            }
+        }
+        id
+    });
     let watch = match build(app, id, url, None, None) {
         Ok(w) => w,
         Err(e) => {
@@ -1938,6 +1964,13 @@ fn after_opener(tabs: &[Tab], opener: u32) -> usize {
         to += 1;
     }
     to
+}
+
+/// Where a tab Ali opened from the bookmarks bar goes: right after tab `target`, or after the whole pinned
+/// group if `target` is pinned (as `duplicate` does), so pins stay together. `tabs` is the list without the new tab.
+fn after_target(tabs: &[Tab], target: u32) -> Option<usize> {
+    let at = tabs.iter().position(|t| t.id == target)?;
+    Some(if tabs[at].pinned { tabs.iter().position(|t| !t.hidden && !t.pinned).unwrap_or(tabs.len()) } else { at + 1 })
 }
 
 /// `reserve`, then move the new tab to `after_opener` (links, target=_blank and window.open; a typed
@@ -3610,7 +3643,7 @@ fn sleep_step(app: &AppHandle, w: &Webview, ptr: *mut std::ffi::c_void, id: u32,
 pub fn reopen(app: &AppHandle) -> Result<u32, String> {
     let _op = op_lock(app);
     let (id, url, from) = with(app, |i| i.closed.pop()).ok_or("no closed tabs")?;
-    let r = Url::parse(&url).map_err(|e| e.to_string()).and_then(|u| open_locked(app, u, None, reopen_chain(&from, id)));
+    let r = Url::parse(&url).map_err(|e| e.to_string()).and_then(|u| open_locked(app, u, None, reopen_chain(&from, id), None));
     match &r {
         // Id 0: an entry from a restored session, which has no Home row of its own.
         Ok(_) => with(app, |i| i.recent.retain(|e| if id == 0 { e.url != url } else { e.id != id })),
@@ -3637,7 +3670,7 @@ pub fn recent(app: &AppHandle) -> Vec<Recent> {
 pub fn reopen_recent(app: &AppHandle, id: u32) -> Result<u32, String> {
     let _op = op_lock(app);
     let (url, from) = with(app, |i| i.recent.iter().find(|e| e.id == id).map(|e| (e.url.clone(), e.from.clone()))).ok_or("that tab is no longer in the list")?;
-    let opened = open_locked(app, Url::parse(&url).map_err(|e| e.to_string())?, None, reopen_chain(&from, id))?;
+    let opened = open_locked(app, Url::parse(&url).map_err(|e| e.to_string())?, None, reopen_chain(&from, id), None)?;
     with(app, |i| {
         i.recent.retain(|e| e.id != id);
         i.closed.retain(|c| c.0 != id);
@@ -4224,6 +4257,19 @@ fn reload_with(app: &AppHandle, id: u32, hard: bool) -> Result<(), String> {
 mod tests {
     use super::{cap, push_closed, push_recent, tab_may_load, Recent, CLOSED_MAX, RECENT_MAX};
     use tauri::Url;
+
+    #[test]
+    fn bookmark_tabs_go_right_after_the_active_tab_or_its_pinned_group() {
+        use super::{after_target, Tab};
+        let tab = |id: u32, pinned: bool| Tab { pinned, ..Tab::blank(id) };
+        let v = vec![tab(1, true), tab(2, true), tab(3, false), tab(4, false)];
+        assert_eq!(after_target(&v, 3), Some(3), "after an unpinned tab: right behind it");
+        assert_eq!(after_target(&v, 1), Some(2), "a pinned active tab: after the whole group, not between the pins");
+        assert_eq!(after_target(&v, 2), Some(2));
+        let all_pinned = vec![tab(1, true), tab(2, true)];
+        assert_eq!(after_target(&all_pinned, 1), Some(2), "only pins: the end");
+        assert_eq!(after_target(&v, 99), None, "no such tab: the caller leaves the new tab last");
+    }
 
     #[test]
     fn links_open_after_their_opener_and_stack() {

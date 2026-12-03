@@ -5,12 +5,13 @@
   import { onMount } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
 
-  type S = { dark: boolean; sleep?: boolean; ask?: boolean; suggest?: 'ask' | 'on' | 'off' };
+  type S = { dark: boolean; sleep?: boolean; ask?: boolean; suggest?: 'ask' | 'on' | 'off'; bmbar: boolean };
   const ROWS = [
     ['dark', 'Dark pages'],
     ['sleep', 'Sleep background tabs'],
     ['ask', 'Ask where to save each file'],
     ['suggest', 'Search suggestions'],
+    ['bmbar', 'Show bookmarks bar'],
   ] as const;
 
   let s = $state<S | null>(null);
