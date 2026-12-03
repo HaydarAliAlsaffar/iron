@@ -61,6 +61,9 @@ pub static KEEP_PLACEHOLDER_FOR_TESTS: std::sync::atomic::AtomicBool = std::sync
 /// show_download calls that would have opened Finder (the selftest never opens it).
 #[cfg(feature = "selftest")]
 pub static REVEALED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// delete_download calls that would have moved a file to the Trash (the selftest never does).
+#[cfg(feature = "selftest")]
+pub static TRASHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// open_download calls that would have opened the file (the selftest never opens it).
 #[cfg(feature = "selftest")]
 pub static OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -795,6 +798,16 @@ pub struct Download {
     pub bytes: i64,
     pub started_ms: i64,
     pub finished_ms: Option<i64>,
+    /// A file type that can run code on a Mac (the list shows a warning with Keep and Delete).
+    pub risky: bool,
+}
+
+/// File types that run code when opened. shortcut: by extension only, an archive holding an app is not
+/// looked into (F7); upgrade when a real type check is wanted.
+const RISKY: [&str; 17] = ["dmg", "pkg", "mpkg", "command", "sh", "tool", "terminal", "workflow", "jar", "mobileconfig", "scpt", "fileloc", "inetloc", "img", "iso", "cdr", "sparseimage"];
+
+pub fn risky_name(name: &str) -> bool {
+    Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| RISKY.iter().any(|r| r.eq_ignore_ascii_case(e)))
 }
 
 /// Newest first, at most 500.
@@ -803,7 +816,7 @@ pub fn list(c: &Connection) -> rusqlite::Result<Vec<Download>> {
     let rows = stmt.query_map([MAX_LIST], |r| {
         let path: String = r.get(2)?;
         let name = Path::new(&path).file_name().map(|n| unstaged_name(&n.to_string_lossy()).to_string()).unwrap_or_default();
-        Ok(Download { id: r.get(0)?, url: r.get(1)?, name, state: r.get(3)?, bytes: r.get(4)?, started_ms: r.get(5)?, finished_ms: r.get(6)? })
+        Ok(Download { id: r.get(0)?, url: r.get(1)?, risky: risky_name(&name), name, state: r.get(3)?, bytes: r.get(4)?, started_ms: r.get(5)?, finished_ms: r.get(6)? })
     })?;
     rows.collect()
 }
@@ -1163,13 +1176,18 @@ struct Finished {
 
 /// The record of finished row `id`. Refuses a row that is not `done`. Any failed lookup refuses.
 fn finished_row<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<Finished, String> {
+    finished_row_in(app, id, &["done"])
+}
+
+/// `finished_row` for any of the given states (Delete also takes a `recovered` row).
+fn finished_row_in<R: Runtime>(app: &AppHandle<R>, id: i64, states: &[&str]) -> Result<Finished, String> {
     let row = app.state::<crate::db::Db>().run(|c| {
         let mut stmt = c.prepare("SELECT path, state, bytes, finished_ms FROM downloads WHERE id = ?1")?;
         let mut rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)))?;
         rows.next().transpose()
     })?;
     let (path, state, bytes, finished_ms) = row.ok_or("no such download")?;
-    if state != "done" {
+    if !states.contains(&state.as_str()) {
         return Err("this download is not finished".into());
     }
     let st = app.state::<Downloads>();
@@ -1183,6 +1201,12 @@ fn finished_row<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<Finished, Str
 /// identity when known, the recorded size, not written after Iron finished it, and still quarantined.
 /// Off the main thread on purpose: a stuck network folder must not freeze the app.
 fn check_finished(f: &Finished) -> Result<(), String> {
+    check_finished_with(f, true).map(|_| ())
+}
+
+/// `quarantine: false` skips the safety flag check (Delete: a file that lost its flag may still go to the Trash).
+/// Returns the (device, inode) of the file it checked, so a caller can see it is still the same file later.
+fn check_finished_with(f: &Finished, quarantine: bool) -> Result<Option<(u64, u64)>, String> {
     let gone = || "the file is gone or was moved".to_string();
     let folder = f.path.parent().and_then(|p| p.canonicalize().ok()).ok_or_else(gone)?;
     verify(&folder, &f.path).map_err(|_| gone())?;
@@ -1202,10 +1226,10 @@ fn check_finished(f: &Finished) -> Result<(), String> {
             return Err("the file was changed after it was downloaded".into());
         }
         #[cfg(target_os = "macos")]
-        if !crate::mac::has_quarantine(&file) {
+        if quarantine && !crate::mac::has_quarantine(&file) {
             return Err("the file lost its macOS safety flag".into());
         }
-        Ok(())
+        Ok(Some((meta.dev(), meta.ino())))
     }
     // shortcut: no file checks on Windows yet (2c); Open is Mac only for now.
     #[cfg(not(unix))]
@@ -1366,10 +1390,54 @@ pub fn reveal<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<(), String> {
     }
 }
 
+/// Move finished download `id` to the Trash (never an unlink), then drop its row. Same checks as
+/// `reveal`: a plain file in the downloads folder, by row id only.
+pub fn trash(app: &AppHandle, id: i64) -> Result<(), String> {
+    // The same file checks as Open (a plain file, the recorded size, same disk identity, not written
+    // after Iron finished it), so an old row never trashes a newer file with the same name.
+    let f = finished_row_in(app, id, &["done", "recovered"])?;
+    let checked = check_finished_with(&f, false)?;
+    #[allow(unused_variables)] // the selftest build never moves the file
+    let path = f.path;
+    // The selftest never touches the real Trash; it counts the call.
+    #[cfg(feature = "selftest")]
+    TRASHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Right before the move: the name must still be the very file that passed the checks (lstat, no follow).
+    if identity(&path) != checked {
+        return Err("the file was replaced just now".into());
+    }
+    #[cfg(all(not(feature = "selftest"), target_os = "macos"))]
+    crate::mac::trash(&path)?;
+    // shortcut: no Trash on Windows yet (2c).
+    #[cfg(all(not(feature = "selftest"), not(target_os = "macos")))]
+    return Err("not supported on this system yet".into());
+    app.state::<crate::db::Db>().run(|c| c.execute("DELETE FROM downloads WHERE id = ?1 AND state IN ('done', 'recovered')", [id]))?;
+    changed(app);
+    Ok(())
+}
+
+/// "Clear list": remove the rows of downloads that are over. Running, waiting and cancelling rows stay
+/// (they hold live state), and so do `kept`, `no-quarantine` and `blocked` rows (a file still in staging or held back). Files are never touched.
+pub fn clear(app: &AppHandle) -> Result<usize, String> {
+    let n = app.state::<crate::db::Db>().run(|c| c.execute("DELETE FROM downloads WHERE state NOT IN ('running', 'waiting', 'cancelled', 'kept', 'no-quarantine', 'blocked')", []))?;
+    changed(app);
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn risky_types() {
+        for n in ["a.dmg", "A.PKG", "x.mpkg", "r.command", "s.sh", "t.tool", "w.terminal", "f.workflow", "j.jar", "c.mobileconfig", "s.scpt", "a.fileloc", "b.inetloc"] {
+            assert!(risky_name(n), "{n}");
+        }
+        for n in ["Foo.app", "a.zip", "notes.txt", "dmg", "a.dmg.txt", "", "sh"] {
+            assert!(!risky_name(n), "{n}");
+        }
+    }
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -1814,6 +1882,6 @@ mod tests {
         assert_eq!(row_of(&c, id).unwrap(), Some(("/d/f.bin".into(), "done".into())));
         assert_eq!(row_of(&c, id + 100).unwrap(), None);
         let rows = list(&c).unwrap();
-        assert_eq!(rows, vec![Download { id, url: "https://e.test/f".into(), name: "f.bin".into(), state: "done".into(), bytes: 42, started_ms: 5, finished_ms: Some(9) }]);
+        assert_eq!(rows, vec![Download { id, url: "https://e.test/f".into(), name: "f.bin".into(), state: "done".into(), bytes: 42, started_ms: 5, finished_ms: Some(9), risky: false }]);
     }
 }

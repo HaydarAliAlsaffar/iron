@@ -333,6 +333,59 @@ async fn remove_bookmark(webview: Webview, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// The bookmark card (popover) of tab `tab`: its bookmark, found by the tab's own address.
+fn card_row(app: &tauri::AppHandle, tab: u32) -> Result<bookmarks::Bookmark, String> {
+    let url = tabs::url_of(app, tab).ok_or("no such page")?;
+    app.state::<db::Db>().run(bookmarks::list)?.into_iter().find(|b| b.url == url).ok_or_else(|| "this page is not bookmarked".to_string())
+}
+
+fn card_changed(app: &tauri::AppHandle) {
+    sync_app::changed(app);
+    ipc_guard::emit_ui(app, "bookmarks-changed", ());
+}
+
+/// The card's own bookmark again: refused unless the id the card was opened with still names the
+/// bookmark whose address is the tab's address now (the tab moved on, or the bookmark changed).
+fn card_same(app: &tauri::AppHandle, tab: u32, id: i64) -> Result<bookmarks::Bookmark, String> {
+    check_id(id)?;
+    card_row(app, tab).ok().filter(|b| b.id == id).ok_or_else(|| "this page is no longer the bookmarked one".to_string())
+}
+
+/// Rename the tab's bookmark (title only; the address, date and schema stay as they are).
+fn card_rename(app: &tauri::AppHandle, tab: u32, id: i64, title: &str) -> Result<(), String> {
+    let b = card_same(app, tab, id)?;
+    let title = bookmarks::clean_title(if title.trim().is_empty() { &b.url } else { title });
+    bookmarks::valid(&b.url, &title)?;
+    app.state::<db::Db>().run(|c| bookmarks::add(c, &b.url, &title, b.created_ms))?;
+    card_changed(app);
+    Ok(())
+}
+
+fn card_remove(app: &tauri::AppHandle, tab: u32, id: i64) -> Result<(), String> {
+    let b = card_same(app, tab, id)?;
+    app.state::<db::Db>().run(|c| bookmarks::remove(c, b.id))?;
+    card_changed(app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn bookmark_card(webview: Webview, tab: u32) -> Result<bookmarks::Bookmark, String> {
+    ipc_guard::guard_ui(&webview)?;
+    card_row(webview.app_handle(), tab)
+}
+
+#[tauri::command]
+async fn bookmark_card_rename(webview: Webview, tab: u32, id: i64, title: String) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    card_rename(webview.app_handle(), tab, id, &title)
+}
+
+#[tauri::command]
+async fn bookmark_card_remove(webview: Webview, tab: u32, id: i64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    card_remove(webview.app_handle(), tab, id)
+}
+
 #[tauri::command]
 async fn list_bookmarks(webview: Webview) -> Result<Vec<bookmarks::Bookmark>, String> {
     ipc_guard::guard(&webview)?;
@@ -480,6 +533,21 @@ async fn retry_download(webview: Webview, id: i64) -> Result<(), String> {
     ipc_guard::guard_ui(&webview)?;
     check_id(id)?;
     downloads::retry(webview.app_handle(), id)
+}
+
+/// Move a finished download's file to the Trash and drop its row, by id.
+#[tauri::command]
+async fn delete_download(webview: Webview, id: i64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    check_id(id)?;
+    downloads::trash(webview.app_handle(), id)
+}
+
+/// Clear the downloads list (rows of finished or failed downloads only; no file is touched).
+#[tauri::command]
+async fn clear_downloads(webview: Webview) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    downloads::clear(webview.app_handle()).map(|_| ())
 }
 
 /// A site's shield mode (off, light or full) for the shield button. Site names are checked
@@ -916,7 +984,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks,
-            storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
+            storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply

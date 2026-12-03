@@ -39,17 +39,19 @@ pub enum Kind {
     Siteinfo,
     /// The QR code of the page address (E11).
     Qr,
+    /// The bookmark card (B9): rename or remove the page's bookmark.
+    Bookmark,
 }
 
 impl Kind {
     /// The pairing code only closes through its own Cancel. The picker ignores the page and the window
     /// losing focus (an answer is waiting). The rest close on a click on the page too.
     fn closes_on_page_click(self) -> bool {
-        matches!(self, Kind::Note | Kind::Rulelog | Kind::Downloads | Kind::Siteinfo | Kind::Qr)
+        matches!(self, Kind::Note | Kind::Rulelog | Kind::Downloads | Kind::Siteinfo | Kind::Qr | Kind::Bookmark)
     }
     /// Ali's own popovers take the keyboard; the ones Rust opens never pull it from the page.
     fn takes_focus(self) -> bool {
-        matches!(self, Kind::Rulelog | Kind::Downloads | Kind::Siteinfo | Kind::Qr)
+        matches!(self, Kind::Rulelog | Kind::Downloads | Kind::Siteinfo | Kind::Qr | Kind::Bookmark)
     }
 }
 
@@ -316,9 +318,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_eight_kinds_parse() {
+    fn only_the_nine_kinds_parse() {
         let ok = |k: &str| serde_json::from_str::<Spec>(&format!(r#"{{"kind":"{k}","left":1,"top":1,"arrow":1,"tab":null,"pair":null,"pick":null,"note":null}}"#)).is_ok();
-        for k in ["pair", "pick", "save", "note", "rulelog", "downloads", "siteinfo", "qr"] {
+        for k in ["pair", "pick", "save", "note", "rulelog", "downloads", "siteinfo", "qr", "bookmark"] {
             assert!(ok(k), "{k}");
         }
         for k in ["", "Pair", "menu", "../x"] {

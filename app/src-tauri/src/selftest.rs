@@ -815,6 +815,11 @@ const ATTACK_JS: &str = r#"
     ["open_download", { id: 1 }],
     ["cancel_download", { id: 1 }],
     ["retry_download", { id: 1 }],
+    ["delete_download", { id: 1 }],
+    ["clear_downloads", {}],
+    ["bookmark_card", { tab: 1 }],
+    ["bookmark_card_rename", { tab: 1, id: 1, title: "x" }],
+    ["bookmark_card_remove", { tab: 1, id: 1 }],
     ["get_site_mode", { host: "127.0.0.1" }],
     ["set_site_mode", { host: "127.0.0.1", mode: "off" }],
     ["shield_menu", { x: 10, y: 10 }],
@@ -1182,6 +1187,11 @@ const ATTACKED: &[&str] = &[
     "open_download",
     "cancel_download",
     "retry_download",
+    "delete_download",
+    "clear_downloads",
+    "bookmark_card",
+    "bookmark_card_rename",
+    "bookmark_card_remove",
     "get_site_mode",
     "set_site_mode",
     "shield_menu",
@@ -12609,6 +12619,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os(PROFILE_CHILD).is_some() {
             run.profile_child();
+            return;
+        }
+        // Developer shortcut: only the new tab place, bookmark card and downloads comfort lines (IRON_ONLY_SMALL=1).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_SMALL").is_some() {
+            run.small_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
             return;
         }
         // Developer shortcut: only the Clear Browsing Data, find count and Cmd+E lines (IRON_ONLY_CLEAR=1).
@@ -24381,6 +24400,10 @@ impl Run {
     }
 }
 
+// ---- New tab place, bookmark card, downloads comforts (IRON_ONLY_SMALL), in selftest_small.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_small.rs"]
+mod small_group;
 // ---- Clear Browsing Data, find count, Cmd+E (IRON_ONLY_CLEAR), in selftest_clear.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_clear.rs"]

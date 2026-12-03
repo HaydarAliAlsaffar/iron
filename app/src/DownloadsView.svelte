@@ -4,8 +4,29 @@
   import { listen } from '@tauri-apps/api/event';
   import { hostOf } from './util';
 
-  type Download = { id: number; url: string; name: string; state: string; bytes: number; started_ms: number; finished_ms: number | null };
+  type Download = { id: number; url: string; name: string; state: string; bytes: number; started_ms: number; finished_ms: number | null; risky: boolean };
   let rows: Download[] = $state([]);
+  let search = $state('');
+  const shown = $derived(rows.filter((r) => r.name.toLowerCase().includes(search.trim().toLowerCase())));
+  // Keep on a risky file hides its warning. Remembered by row id and start time (ids are reused).
+  const keepKey = (r: Download) => `dl-keep-${r.id}-${r.started_ms}`;
+  let keptTick = $state(0);
+  function isKept(r: Download): boolean {
+    keptTick;
+    try {
+      return localStorage.getItem(keepKey(r)) === '1';
+    } catch {
+      return false;
+    }
+  }
+  function keep(r: Download) {
+    try {
+      localStorage.setItem(keepKey(r), '1');
+    } catch {
+      /* the warning just comes back */
+    }
+    keptTick++;
+  }
   // Bytes so far of running downloads, by id (Rust sends them with downloads-changed).
   type Progress = { id: number; done: number; total: number };
   let prog: Record<number, Progress> = $state({});
@@ -39,9 +60,9 @@
   }
 
   // Every action sends only the row id; Rust looks up the file or address itself.
-  async function act(cmd: 'show_download' | 'open_download' | 'cancel_download' | 'retry_download', id: number) {
+  async function act(cmd: 'show_download' | 'open_download' | 'cancel_download' | 'retry_download' | 'delete_download' | 'clear_downloads', id = 0) {
     try {
-      await invoke(cmd, { id });
+      await invoke(cmd, cmd === 'clear_downloads' ? {} : { id });
       error = '';
     } catch (e) {
       error = String(e);
@@ -68,8 +89,14 @@
 
 <div class="pane">
   {#if error}<p class="err" role="alert">{error}</p>{/if}
+  {#if rows.length}
+    <div class="bar">
+      <input type="search" placeholder="Search downloads" aria-label="Search downloads" bind:value={search} />
+      <button class="show clear" onclick={() => act('clear_downloads')}>Clear list</button>
+    </div>
+  {/if}
   <ul class="list">
-    {#each rows as r (r.id)}
+    {#each shown as r (r.id)}
       <li>
         <div class="row">
           <span class="t">{r.name}</span>
@@ -78,7 +105,11 @@
             <progress max={prog[r.id].total} value={prog[r.id].done} aria-label={`${r.name} downloaded`}></progress>
           {/if}
         </div>
-        {#if r.state === 'done'}
+        {#if r.risky && (r.state === 'done' || r.state === 'recovered') && !isKept(r)}
+          <p class="warn" role="alert">This type of file can harm your Mac.</p>
+          <button class="show keep" onclick={() => keep(r)}>Keep</button>
+          <button class="show del" onclick={() => act('delete_download', r.id)}>Delete</button>
+        {:else if r.state === 'done'}
           <button class="show" onclick={() => act('open_download', r.id)}>Open</button>
           <button class="show" onclick={() => act('show_download', r.id)}>Show</button>
         {:else if r.state === 'running'}
@@ -88,12 +119,16 @@
         {/if}
       </li>
     {:else}
-      <li class="empty">No downloads yet.</li>
+      <li class="empty">{rows.length ? 'No match.' : 'No downloads yet.'}</li>
     {/each}
   </ul>
 </div>
 
 <style>
+  .bar { display: flex; gap: 4px; align-items: center; }
+  .bar input { flex: 1; margin: 0; }
+  .warn { flex-basis: 100%; order: 3; margin: 0; padding: 0 0 4px; font-size: 12px; color: var(--danger, #c0392b); }
+  li { flex-wrap: wrap; }
   .show { flex: none; height: 24px; padding: 0 8px; font-size: 12px; color: var(--accent); }
   progress { width: 100%; height: 4px; margin-top: 4px; accent-color: var(--accent); }
 </style>

@@ -76,13 +76,14 @@
   // Popovers hang from a toolbar button and are drawn by the popover webview (Overlay.svelte, placed
   // by overlay.rs), so they float over the page and the page does not move. Rust-driven password ones (pairing code, login picker, fill
   // note) hang from the key and win; Ali's own (rule log from the shield menu, downloads) come after.
-  type PopKind = 'pair' | 'pick' | 'save' | 'note' | 'rulelog' | 'downloads' | 'siteinfo' | 'qr';
+  type PopKind = 'pair' | 'pick' | 'save' | 'note' | 'rulelog' | 'downloads' | 'siteinfo' | 'qr' | 'bookmark';
   let userPop = $state<PopKind | null>(null);
   const popKind = $derived<PopKind | null>(pair ? 'pair' : pwPick ? 'pick' : pwSave ? 'save' : pwNote ? 'note' : userPop);
   let shieldBtn: HTMLElement | undefined = $state();
   let keyBtn: HTMLElement | undefined = $state();
   let dlBtn: HTMLElement | undefined = $state();
   let infoBtn: HTMLElement | undefined = $state();
+  let starBtn: HTMLElement | undefined = $state();
   // Running downloads' bytes (Rust sends them with downloads-changed, about 4 times a second at most).
   type DlProgress = { id: number; done: number; total: number };
   let dlProg: DlProgress[] = $state([]);
@@ -123,7 +124,7 @@
   const T = (ms: number) => (still ? 0 : ms);
   const marked = $derived(bookmarks.find((b) => b.url === (snap.tabs.find((t) => t.id === snap.active)?.url ?? '\0')));
 
-  const popAnchor = $derived(popKind === 'rulelog' ? shieldBtn : popKind === 'downloads' ? dlBtn : popKind === 'siteinfo' || popKind === 'qr' ? infoBtn : keyBtn);
+  const popAnchor = $derived(popKind === 'rulelog' ? shieldBtn : popKind === 'downloads' ? dlBtn : popKind === 'siteinfo' || popKind === 'qr' ? infoBtn : popKind === 'bookmark' ? starBtn : keyBtn);
   const current = $derived(snap.tabs.find((t) => t.id === snap.active));
   const zoomPct = $derived(Math.round((current?.zoom ?? 1) * 100));
   const loading = $derived(!!current && !current.loaded && !current.lazy && !current.failed);
@@ -421,9 +422,11 @@
 
   async function toggleBookmark() {
     if (!current?.url) return;
-    if (marked) await call('remove_bookmark', { id: marked.id });
-    else await call('add_bookmark', { url: current.url, title: current.title });
+    if (userPop === 'bookmark') return void (userPop = null);
+    // First click adds and opens the card; a click on a marked star opens it (Rename, Remove).
+    if (!marked) await call('add_bookmark', { url: current.url, title: current.title });
     await loadBookmarks();
+    userPop = 'bookmark';
   }
 
   // The bar goes away only after the command worked. An error stays on screen.
@@ -620,6 +623,7 @@
     const offSearch = listen('show-tab-search', showSearch);
     const offFound = listen<FindOut>('find-result', (e) => (findResult = e.payload));
     const offStar = listen('toggle-bookmark', toggleBookmark);
+    const offMarks = listen('bookmarks-changed', loadBookmarks);
     const offHistory = listen('show-history', () => openPane('history'));
     const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
     // View > Translate Page: Rust sends the fixed question. It goes through the same ask as the Ask button, so the page text stays in Rust's page part.
@@ -701,6 +705,7 @@
       offSearch.then((f) => f());
       offFound.then((f) => f());
       offStar.then((f) => f());
+      offMarks.then((f) => f());
       offHistory.then((f) => f());
       offSidebar.then((f) => f());
       offTranslate.then((f) => f());
@@ -859,7 +864,7 @@
       {#if zoomPct !== 100}
         <button class="zoom" title="Reset zoom" aria-label="Zoom {zoomPct}%, click to reset" onclick={() => snap.active !== null && call('reset_zoom', { id: snap.active })}>{zoomPct}%</button>
       {/if}
-      <button class="ib in star" class:marked class:keep={marked} title={marked ? 'Remove bookmark' : 'Bookmark this page'} aria-label={marked ? 'Remove bookmark' : 'Bookmark this page'} disabled={!current?.url} onclick={toggleBookmark}>{@render icon('M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z', !!marked)}</button>
+      <button class="ib in star" class:marked class:keep={marked} title={marked ? 'Edit bookmark' : 'Bookmark this page'} aria-label={marked ? 'Edit bookmark' : 'Bookmark this page'} aria-haspopup="dialog" bind:this={starBtn} disabled={!current?.url} onclick={toggleBookmark}>{@render icon('M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z', !!marked)}</button>
       {#if loading}<span class="load" transition:fade={{ duration: T(150) }}></span>{/if}
 
       {#if suggestions.length || webAsk}

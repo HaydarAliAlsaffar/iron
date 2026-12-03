@@ -334,6 +334,14 @@ pub fn open_file(path: &std::path::Path) {
     NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
+/// Move a file to the Trash (recoverable; never an unlink).
+#[cfg(not(feature = "selftest"))]
+pub fn trash(path: &std::path::Path) -> Result<(), String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None).map_err(|_| "could not move the file to the Trash".to_string())
+}
+
 /// Open a Finder window with the file selected. Call on the main thread.
 #[cfg(not(feature = "selftest"))]
 pub fn reveal(path: &std::path::Path) {

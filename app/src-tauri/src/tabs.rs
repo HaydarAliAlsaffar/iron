@@ -1929,6 +1929,28 @@ fn reserve(i: &mut Inner, url: &Url, opener: Option<u32>, chain: Vec<u32>, popup
     i.next
 }
 
+/// Where a tab a page opened goes (Chrome): right after its opener, behind the tabs that opener
+/// already opened (so several stack in order, and the tabs they open too: 2, 10, 12, 11, 13). A pinned opener's tabs start after the pinned group.
+fn after_opener(tabs: &[Tab], opener: u32) -> usize {
+    let Some(at) = tabs.iter().position(|t| t.id == opener) else { return tabs.len() };
+    let mut to = if tabs[at].pinned { tabs.iter().position(|t| !t.hidden && !t.pinned).unwrap_or(tabs.len()) } else { at + 1 };
+    while tabs.get(to).is_some_and(|t| t.from.contains(&opener)) {
+        to += 1;
+    }
+    to
+}
+
+/// `reserve`, then move the new tab to `after_opener` (links, target=_blank and window.open; a typed
+/// Cmd+T, a reopened or a duplicated tab keep their own places).
+fn reserve_after(i: &mut Inner, url: &Url, opener: u32, popup: bool) -> u32 {
+    let id = reserve(i, url, Some(opener), vec![], popup);
+    if let Some(tab) = i.tabs.pop() {
+        let to = after_opener(&i.tabs, opener);
+        i.tabs.insert(to, tab);
+    }
+    id
+}
+
 #[cfg(target_os = "macos")]
 type Pre = crate::shield::TabConfig;
 #[cfg(not(target_os = "macos"))]
@@ -2799,7 +2821,7 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
             crate::crumbs::note("popup", "refused: no fresh click in the active tab, too many tabs, or too soon after the last popup");
             return false;
         }
-        with(app, |i| reserve(i, &url, Some(opener), vec![], true))
+        with(app, |i| reserve_after(i, &url, opener, true))
     };
     // Any step that fails takes the tab back out: its view if one was made, its shield and controller
     // entries (forget is harmless when there are none), and its place in the list.
@@ -2913,7 +2935,7 @@ fn link_pick(_: &AppHandle, _: u32, _: &Url) -> Option<bool> {
 /// capabilities, and the opener's sealed chain carries over. Never waits for the tab lock (this runs
 /// on the main thread). Main thread.
 #[cfg(target_os = "macos")]
-fn open_link(app: &AppHandle, opener: u32, url: &Url, background: bool) -> bool {
+pub(crate) fn open_link(app: &AppHandle, opener: u32, url: &Url, background: bool) -> bool {
     if check_target(app, url).is_err() || url.as_str().len() > MAX_URL || active(app) != Some(opener) {
         return false;
     }
@@ -2921,7 +2943,7 @@ fn open_link(app: &AppHandle, opener: u32, url: &Url, background: bool) -> bool 
     if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
         return false;
     }
-    let id = with(app, |i| reserve(i, url, Some(opener), vec![], false));
+    let id = with(app, |i| reserve_after(i, url, opener, false));
     let undo = || {
         crate::shield::forget(app, &label(id));
         with(app, |i| i.tabs.retain(|t| t.id != id));
@@ -4202,6 +4224,30 @@ fn reload_with(app: &AppHandle, id: u32, hard: bool) -> Result<(), String> {
 mod tests {
     use super::{cap, push_closed, push_recent, tab_may_load, Recent, CLOSED_MAX, RECENT_MAX};
     use tauri::Url;
+
+    #[test]
+    fn links_open_after_their_opener_and_stack() {
+        use super::{after_opener, Tab};
+        let tab = |id: u32, from: &[u32], pinned: bool| Tab { from: from.to_vec(), pinned, ..Tab::blank(id) };
+        // [pin 1] [2] [3] [4]; tab 2 opens 10, then 11: they sit 2, 10, 11, 3, 4.
+        let mut v = vec![tab(1, &[], true), tab(2, &[], false), tab(3, &[], false), tab(4, &[], false)];
+        for id in [10, 11] {
+            let to = after_opener(&v, 2);
+            v.insert(to, tab(id, &[2], false));
+        }
+        assert_eq!(v.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 10, 11, 3, 4]);
+        // A tab opened from the pinned tab starts after the pinned group, not inside it.
+        assert_eq!(after_opener(&v, 1), 1);
+        // A tab opened from tab 10 goes right after 10, before 10's sibling 11.
+        assert_eq!(after_opener(&v, 10), 3);
+        // Chrome order: 10 opens 12, then 2 opens 13 (after 11, 12): 2, 10, 12, 11, 13.
+        v.insert(3, tab(12, &[2, 10], false));
+        assert_eq!(after_opener(&v, 2), 5);
+        v.insert(5, tab(13, &[2], false));
+        assert_eq!(v.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 10, 12, 11, 13, 3, 4]);
+        // Unknown opener: the end (like Cmd+T).
+        assert_eq!(after_opener(&v, 99), v.len());
+    }
 
     #[test]
     fn local_pages_and_the_one_file_a_tab_may_load() {
