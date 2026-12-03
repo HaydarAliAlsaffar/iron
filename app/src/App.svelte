@@ -22,7 +22,7 @@
   import Home from './Home.svelte';
   import { hostOf } from './util';
 
-  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean; pinned: boolean; audible: boolean; muted: boolean };
+  type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean; pinned: boolean; audible: boolean; muted: boolean; reader: number };
   type Suggestion = { kind: 'tab' | 'bookmark' | 'history' | 'search'; url: string; title: string; tab_id: number | null; id: number | null };
   type Bookmark = { id: number; url: string; title: string; folder_id: number | null };
   type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
@@ -1007,6 +1007,9 @@
       {#if secure || pair || pwPick || pwSave || pwNote}
         <button class="ib in key" title="Passwords" aria-label="Passwords" aria-haspopup="menu" bind:this={keyBtn} onclick={keyMenu}>{@render icon('M5 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM7.5 8H14M12 8v2.5M10 8v2')}{#if pwPaired}<span class="kd" aria-hidden="true"></span>{/if}</button>
       {/if}
+      {#if current && current.reader > 0}
+        <button class="ib in reader" class:on={current.reader === 2} title={current.reader === 2 ? 'Leave Reader (Esc)' : 'Show Reader view'} aria-label={current.reader === 2 ? 'Leave Reader' : 'Show Reader view'} aria-pressed={current.reader === 2} onclick={() => snap.active !== null && call('toggle_reader', { id: snap.active })}>{@render icon('M3 3.5h4.5a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 0-1.5-1.5H3zM13 3.5H8.5A1.5 1.5 0 0 0 7 5v8a1.5 1.5 0 0 1 1.5-1.5H13z', current.reader === 2)}</button>
+      {/if}
       {#if zoomPct !== 100}
         <button class="zoom" title="Reset zoom" aria-label="Zoom {zoomPct}%, click to reset" onclick={() => snap.active !== null && call('reset_zoom', { id: snap.active })}>{zoomPct}%</button>
       {/if}
@@ -1227,6 +1230,7 @@
   .star { opacity: 0; }
   .field:hover .star, .field:focus-within .star, .star.keep { opacity: 1; }
   .star.marked { color: var(--accent); }
+  .reader.on { color: var(--accent); }
   /* The load line sits on the toolbar's lower edge; only transform and opacity change, so it costs no layout. */
   .prog { position: absolute; left: 0; right: 0; top: 80px; height: 2px; z-index: 3; pointer-events: none; background: var(--accent); transform-origin: left; animation: load 1.2s ease-out infinite; }
   @keyframes load { 0% { transform: scaleX(0.05); } 70% { transform: scaleX(0.9); } 100% { transform: scaleX(1); opacity: 0.3; } }

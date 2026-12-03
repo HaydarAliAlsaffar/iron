@@ -1,5 +1,10 @@
 # Handoff
 
+## Session 03/12/26: Reader mode (reader worktree, branch wip/2026-12-03-reader)
+- Built: Reader button in the address bar (shows once a page finishes loading and looks like an article), View > Reader (Cmd+Alt+R, not Cmd+Shift+R: that is Reload Without Cache), Esc or the button to leave. Opens a new tab after the page. DECISIONS 03/12/26 "Reader mode" and MODULES "Reader mode" have the details.
+- Checks: cargo test 588 pass; cargo check --features selftest clean; npm run check 0 errors; IRON_ONLY_READER 3 PASS (button in the chrome, menu, chrome button, Esc through the real monitor, hostile fixture); IRON_ONLY_QOL3 and QOL2 ALL PASS; IRON_ONLY_ATTACK ALL PASS. Not measured: the memory of the page-world check (taken from memory field-script-memory).
+- Hand checks for Ali: a news article, a blog post and a Wikipedia article (button shows, clean page, images, links open, Esc goes back); a search page, Home and Settings show no button; light and dark; Cmd+plus zoom in the reader tab. Known gaps: tables are left out, no A-/A+ buttons, Windows not done.
+
 ## Session 03/12/26: comfort batch 3 (qol3 worktree)
 - Built: View Source (Cmd+Alt+U, View menu, page menu), Developer Tools switch plus Inspect (Cmd+Alt+I), View > Picture in Picture, tab drag auto scroll, Cmd/Cmd+Shift/middle click on a link. DECISIONS 03/12/26 "QoL 3" and MODULES "QoL 3" have the details.
 - Checks: cargo test 584 pass; `cargo check --features selftest` clean; npm run check 0 errors; IRON_ONLY_QOL3 8 PASS plus 1 SKIP line (Picture in Picture entry); IRON_ONLY_QOL2 8/8, IRON_ONLY_QOLD, QOLC2, APPLINKS, ATTACK and AGENT_ACT all pass (QOLD pops real right-click menus, hidden). IRON_ONLY_POPUPS fails one line ("target=_blank link ... ACL denials: a command passed the guard") the same way on the untouched HEAD, so it is not from this batch.

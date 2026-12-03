@@ -39,6 +39,8 @@ mod nav;
 // The portable half of passwords (Phase 5 step 2): origin rule, code check, pipe messages.
 mod passwords;
 mod permissions;
+#[cfg(target_os = "macos")]
+mod reader;
 mod profiles;
 mod risk;
 mod rulelog;
@@ -216,6 +218,12 @@ async fn stop_load(webview: Webview, id: u32) -> Result<(), String> {
 async fn reset_zoom(webview: Webview, id: u32) -> Result<(), String> {
     tab_guard(&webview, id)?;
     tabs::zoom_reset(webview.app_handle(), id)
+}
+
+#[tauri::command]
+async fn toggle_reader(webview: Webview, id: u32) -> Result<(), String> {
+    tab_guard(&webview, id)?;
+    tabs::reader_toggle(webview.app_handle(), Some(id))
 }
 
 // History, bookmarks and suggestions. Text limits are checked here, ids must be positive.
@@ -1228,7 +1236,7 @@ fn main() {
     let mut app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
-            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
+            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,
@@ -1337,6 +1345,8 @@ fn main() {
             hidden::start(app.handle());
             watchdog::init(app.handle());
             fullscreen::init(app.handle());
+            #[cfg(target_os = "macos")]
+            reader::init(app.handle());
             // The password helper: sleep and screen lock stop it; a crash's leftover is swept.
             #[cfg(target_os = "macos")]
             mac::apw::init(app.handle());

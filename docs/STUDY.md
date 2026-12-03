@@ -199,3 +199,7 @@ Chromium underneath, so where Brave is not named it behaves like Chrome.
 - WKDownload and the quarantine flag (Phase 2).
 - Safari's ContentBlockerLoader internals: unknown, would need Deep mode. Not
   needed, since the public API covers what we use.
+
+## Reader mode (03/12/26)
+- Safari Reader and Brave Speedreader both rebuild the page from an extracted article. Iron does the same with its own small extractor (paragraph-weight pick of the container), and rebuilds the HTML from plain data instead of cleaning the page's markup, so a hole in cleaning cannot let a script through. Menu table row: `reader`, Cmd+Alt+R.
+

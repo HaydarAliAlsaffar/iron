@@ -76,6 +76,23 @@ fn world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
 /// Read the page's source text from the view, then call `done` with it (None if the read failed or came
 /// back empty). Main thread; `done` runs on the main thread too.
 pub fn read_source(ptr: usize, done: impl FnOnce(Option<String>) + 'static) {
+    read_with(ptr, SOURCE_JS, done)
+}
+
+/// Run `js` (one of Iron's own scripts, never page text) in the `iron-menu` world and call `done` with its string
+/// answer (None if it failed or came back empty). Main thread; `done` runs on the main thread too.
+pub fn read_with(ptr: usize, js: &'static str, done: impl FnOnce(Option<String>) + 'static) {
+    read_in(ptr, js, true, done)
+}
+
+/// Same, but in the PAGE's own world: a private world costs about 0.7 MB on every page (memory: field-script-memory),
+/// the page world about 0.06 MB. Only for a one-shot hint whose answer decides nothing but a button (the page could
+/// fake the answer, never read it or reach Iron).
+pub fn read_in_page(ptr: usize, js: &'static str, done: impl FnOnce(Option<String>) + 'static) {
+    read_in(ptr, js, false, done)
+}
+
+fn read_in(ptr: usize, js: &'static str, private: bool, done: impl FnOnce(Option<String>) + 'static) {
     let (Some(mtm), Some(wk)) = (MainThreadMarker::new(), unsafe { (ptr as *const WKWebView).as_ref() }) else { return done(None) };
     let done = std::cell::Cell::new(Some(done));
     let block = block2::RcBlock::new(move |r: *mut AnyObject, _e: *mut NSError| {
@@ -86,7 +103,13 @@ pub fn read_source(ptr: usize, done: impl FnOnce(Option<String>) + 'static) {
         }
     });
     // SAFETY: main thread; WebKit copies the block.
-    unsafe { wk.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&NSString::from_str(SOURCE_JS), None, &world(mtm), Some(&block)) };
+    unsafe {
+        if private {
+            wk.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&NSString::from_str(js), None, &world(mtm), Some(&block))
+        } else {
+            wk.evaluateJavaScript_completionHandler(&NSString::from_str(js), Some(&block))
+        }
+    };
 }
 
 /// Run the PiP script in the view from a menu click (`at`: the click's place in the page, for the page menu), and call `done` with its word ("pip", "inline",

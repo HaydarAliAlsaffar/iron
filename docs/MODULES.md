@@ -1060,3 +1060,10 @@ Hidden selftest group: IRON_ONLY_QOL2.
 - **App.svelte.** `stripDragOver` (on the tab strip) does one scroll step when the pointer is in an edge zone, then `dragLoop` repeats it each frame (`requestAnimationFrame`) until the pointer leaves the zone, the drop or the drag end (`stopDragScroll`). `stripDragLeave` stops it when the pointer leaves the strip (by its place, since WebKit may leave `relatedTarget` empty), and the loop also stops by itself 800 ms after the last `dragover`. The left zone starts after the pinned tabs.
 
 Hidden selftest group: IRON_ONLY_QOL3 (menus, view source, its page menu item, Developer Tools flag, PiP script on a video with no media, real page menus over a video with and without a layer, strip drag, link clicks).
+
+### Reader mode (03/12/26): reader.rs, mac/devtools.rs, tabs.rs, menu.rs, mac.rs, main.rs, App.svelte
+- **reader.rs.** Holds two page scripts and the page builder. `CHECK_JS` is the cheap "looks like an article" check. `EXTRACT_JS` picks the article and hands back plain data (a list of blocks). `reader_page` is the safe part: it reads that data as JSON, checks every address, escapes every text and builds new HTML from a short list of tags. Nothing from the page's own markup is reused. `esc()` is what the Esc key calls.
+- **mac/devtools.rs.** `read_with` runs one of Iron's own scripts in the private world and gives back its text answer. View Source now uses it too.
+- **tabs.rs.** `Tab.reader` is 0 (nothing), 1 (the Reader button shows) or 2 (this tab is a reader view). The page-finished hook runs `CHECK_JS` once for web pages and sets 1 if the tab did not commit meanwhile. `reader_toggle` leaves if the shown tab is a reader view, else reads the page and, off the main thread, calls `open_reader`. `open_text_tab` is the part shared with View Source. `reader_leave` closes the reader tab and shows the page it came from.
+- **menu.rs, main.rs, App.svelte.** View > Reader (Cmd+Alt+R), the command `toggle_reader`, and the book button in the address bar (filled while in the reader).
+- **mac.rs.** The event monitor lets Esc go to `reader::esc` when the keyboard is in a page.

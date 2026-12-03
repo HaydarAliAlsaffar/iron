@@ -51,7 +51,7 @@ impl Run {
         Ok("4 items, all enabled; Developer Tools starts unchecked".into())
     }
 
-    fn qol3_new_after(&self, opener: u32, before: &[u32]) -> Result<u32, String> {
+    pub(super) fn qol3_new_after(&self, opener: u32, before: &[u32]) -> Result<u32, String> {
         if !wait(|| tabs::snapshot(&self.app).tabs.len() == before.len() + 1) {
             return Err("no new tab".into());
         }

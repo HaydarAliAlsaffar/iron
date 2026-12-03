@@ -577,6 +577,10 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
                 if e.keyCode() == 53 && crate::fullscreen::esc() {
                     return std::ptr::null_mut(); // swallowed: not delivered, not a click credit
                 }
+                // Esc in a reader view (keyboard in the page, not the address bar) goes back to the page (tabs.rs reader_leave).
+                if e.keyCode() == 53 && !e.isARepeat() && aimed_at_page(e, chrome, true) && crate::reader::esc() {
+                    return std::ptr::null_mut();
+                }
                 !e.isARepeat() && aimed_at_page(e, chrome, true)
             }
             _ => false,

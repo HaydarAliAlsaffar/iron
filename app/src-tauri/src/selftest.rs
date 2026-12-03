@@ -20,6 +20,19 @@ use crate::{dark, downloads, filters, ipc_guard, shield, tabs, CHROME_LOADED, CH
 
 const T: Duration = Duration::from_secs(15);
 /// What the fixture download serves.
+// Reader mode fixture: PORT becomes the address of an image on this server.
+const READER_ART: &str = r#"<!doctype html><html><head><title>fixture doc title</title><script>window.__rd=1</script></head><body>
+<nav><a href="/x">Home</a><p>Menu menu menu</p></nav>
+<article><h1>Reader Fixture Title</h1><p class="byline">By Ada Tester</p>
+<p>First paragraph of the reader fixture, long enough to count as real text, with <a href="https://example.test/a">a good link</a> and <a href="javascript:window.__pwn=1">a bad link</a> and <b onclick="window.__pwn=2">bold words</b>.</p>
+<h2 onclick="window.__pwn=3">Second heading</h2>
+<p>Second paragraph of the reader fixture. It also has plenty of words so that the cheap article check sees a container with enough text in it. This sentence only adds length, because six hundred characters is the floor.</p>
+<p>Third paragraph of the reader fixture. More words, more words, more words, so the total passes six hundred characters in one container.</p>
+<p>Fourth paragraph, which shows markup as text: &lt;script&gt;document.title='pwn'&lt;/script&gt; and &lt;img src=x onerror=alert(1)&gt; stay plain words here.</p>
+<img src="PORT" alt="ok image" style="display:block;width:120px;height:80px" onerror="window.__rdimg=1"><img src="PORT?beacon" alt="" width="1" height="1"><img src="PORT?zero" alt="" style="width:0;height:0"><img src="PORT?clear" alt="" style="width:120px;height:80px;opacity:0"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="data image">
+<ul><li>list one</li><li>list two</li></ul><blockquote>a quote in the article</blockquote><pre>code &lt;x&gt; line</pre>
+<script>document.title='pwn'</script><form><input name="q"></form><iframe src="about:blank"></iframe>
+</article><footer><p>footer text that is not part of the article</p></footer></body></html>"#;
 const DL_BODY: &str = "#!/bin/sh\necho iron selftest\n";
 
 /// 256 KB of a counting pattern, so a mixed-up or cut file shows.
@@ -323,6 +336,11 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             extra = "Set-Cookie: iron_selftest_pkother=1; Path=/; Max-Age=600\r\n".into();
             (200, String::new())
         }
+        // Reader mode: an article with hostile bits (script, onerror image, javascript: link, data: image), and a page with no article text.
+        ("GET", "/readerart") => (200, READER_ART.replace("PORT", &fx.url("127.0.0.1", "/none.png")).into()),
+        // Reader mode: one paragraph of about 20 MB of words.
+        ("GET", "/readerhuge") => (200, format!("<!doctype html><title>huge</title><body><p>{}</p></body>", "word ".repeat(4_000_000))),
+        ("GET", "/readernot") => (200, "<!doctype html><title>no article</title><body><h1>Menu</h1><p>Short.</p><p>Also short.</p><ul><li>a</li><li>b</li></ul></body>".into()),
         // QoL 3: a page whose source holds markup and a script that must show as text in View Source.
         ("GET", "/qol3src") => (200, "<!doctype html><html><head><title>qol3 source</title></head><body><p>hello <b>bold</b></p><script>window.__qol3ran=1</script><img src=\"x\" onerror=\"window.__qol3img=1\"></body></html>".into()),
         // QoL 3: a muted video with no media, so Picture in Picture has nothing to show (the script must answer without error).
@@ -804,6 +822,7 @@ const ATTACK_JS: &str = r#"
     ["reload", { id: victim }],
     ["stop_load", { id: victim }],
     ["reset_zoom", { id: victim }],
+    ["toggle_reader", { id: victim }],
     ["reopen_closed_tab", {}],
     ["suggest", { query: "a" }],
     ["web_suggest", { query: "cats", tab: null }],
@@ -1187,6 +1206,7 @@ const ATTACKED: &[&str] = &[
     "reload",
     "stop_load",
     "reset_zoom",
+    "toggle_reader",
     "suggest",
     "web_suggest",
     "web_suggest_setting",
@@ -1939,6 +1959,7 @@ impl Run {
             ("downloads_alt", "CmdOrCtrl+Shift+J"), // Chrome's own key for Downloads (QoL 2)
             ("inspect", "CmdOrCtrl+Alt+I"), // QoL 3: Inspect tells Ali how to open Safari's Web Inspector
             ("view_source", "CmdOrCtrl+Alt+U"), // QoL 3: View Page Source
+            ("reader", "CmdOrCtrl+Alt+R"), // Reader mode (Cmd+Shift+R is Reload Without Cache)
             ("zoom_in", "CmdOrCtrl+="),
             ("zoom_out", "CmdOrCtrl+-"),
             ("zoom_reset", "CmdOrCtrl+0"),
@@ -12693,6 +12714,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOL2").is_some() {
             run.qol2_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the Reader lines (IRON_ONLY_READER=1). Hidden.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_READER").is_some() {
+            run.reader_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24514,6 +24544,10 @@ mod bmbar_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_qol2.rs"]
 mod qol2_group;
+// ---- Reader mode (IRON_ONLY_READER), in selftest_reader.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_reader.rs"]
+mod reader_group;
 // ---- QoL 3 (IRON_ONLY_QOL3), in selftest_qol3.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_qol3.rs"]

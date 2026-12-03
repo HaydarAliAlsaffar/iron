@@ -19,6 +19,7 @@
     "allow-reload",
     "allow-stop-load",
     "allow-reset-zoom",
+    "allow-toggle-reader",
     "allow-suggest",
     "allow-web-suggest",
     "allow-web-suggest-setting",

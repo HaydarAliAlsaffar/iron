@@ -72,6 +72,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     // QoL 3: Cmd+Alt+I tells Ali how to open Safari's Web Inspector (mac/devtools.rs). Cmd+Alt+U shows the page's source.
     ("inspect", "Inspect", "CmdOrCtrl+Alt+I", true),
     ("view_source", "View Page Source", "CmdOrCtrl+Alt+U", true),
+    // Reader mode (reader.rs). Cmd+Shift+R is Reload Without Cache, so the Reader takes Cmd+Alt+R.
+    ("reader", "Reader", "CmdOrCtrl+Alt+R", true),
 ];
 
 pub const DARK_PAGES: &str = "dark_pages";
@@ -193,7 +195,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     for id in ["find", "find_next", "find_prev", "use_selection"] {
         edit.append(&item(app, id)?)?;
     }
-    let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "downloads_alt", "view_source", "inspect"])?;
+    let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "downloads_alt", "view_source", "inspect", "reader"])?;
     view.append(&CheckMenuItem::with_id(app, BMBAR, "Always Show Bookmarks Bar", true, crate::bmbar::is_on(), Some("CmdOrCtrl+Shift+B"))?)?;
     // shortcut: Mac only, add WebView2 when Phase 2c starts
     if cfg!(target_os = "macos") {
@@ -1486,6 +1488,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "focus_address" | "focus_address_k" => focus_address(app),
         "open_file" => open_file_panel(app),
         "view_source" => tabs::view_source(app),
+        "reader" => tabs::reader_toggle(app, None),
         "inspect" => inspect_note(app),
         #[cfg(target_os = "macos")]
         PIP_PAGE => tabs::picture_in_picture(app, None),

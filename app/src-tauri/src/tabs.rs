@@ -224,6 +224,11 @@ pub struct Tab {
     pub audible: bool,
     /// Ali muted this tab. Kept while the tab sleeps (a wake mutes the new view again), never saved to the session.
     pub muted: bool,
+    /// Reader mode: 0 nothing, 1 the page looks like an article (the address bar shows the Reader button), 2 this tab IS a reader
+    /// view (`reader_of` is the page it was made from). Never saved.
+    pub reader: u8,
+    #[serde(skip)]
+    reader_of: u32,
     /// WebKit's saved back and forward list for a sleeping tab (`mac::take_state`). Memory only.
     #[serde(skip)]
     slept: Option<Vec<u8>>,
@@ -290,7 +295,7 @@ pub struct Tab {
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, slept: None, seen: Instant::now(), touched: false, woke: false, hint: None, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, reader: 0, reader_of: 0, slept: None, seen: Instant::now(), touched: false, woke: false, hint: None, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -2173,6 +2178,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             // A freeze at this commit: (commit, freeze number, was frozen, job, store number).
             let mut froze: Option<(u32, u64, bool, u64, u64)> = None;
             let (mut revive, mut title, mut quiet, mut ended) = (false, String::new(), false, false);
+            let mut commit_now = 0;
             let mut transition = "link";
             // A new page in a full-screen tab ends the full screen (before the tab lock is taken).
             if !done {
@@ -2188,6 +2194,11 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             update(wv.app_handle(), wv.label(), |t| {
                 t.url = url.clone();
                 t.loaded = done;
+                commit_now = t.commits;
+                // A new page ends "looks like an article". A reader view stays one only while it shows its own page (about:blank).
+                if !done && (t.reader == 1 || (t.reader == 2 && url != "about:blank")) {
+                    (t.reader, t.reader_of) = (0, 0);
+                }
                 // Only a commit counts. A late "Finished" of the previous load must not
                 // cancel the watch of the new one.
                 if !done {
@@ -2230,6 +2241,19 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             }
             // History: a visit at commit; the title is filled in once the page has one.
             if done {
+                // Reader mode: one cheap read when a web page has finished loading, in Iron's own world.
+                #[cfg(target_os = "macos")]
+                if !hidden && (url.starts_with("http://") || url.starts_with("https://")) {
+                    let app = wv.app_handle().clone();
+                    let _ = wv.with_webview(move |pw| {
+                        crate::mac::devtools::read_in_page(pw.inner() as usize, crate::reader::CHECK_JS, move |ans| {
+                            if ans.as_deref() == Some("y") {
+                                with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id && t.commits == commit_now && t.reader == 0).map(|t| t.reader = 1));
+                                push(&app);
+                            }
+                        });
+                    });
+                }
                 crate::shield::load_ended(wv.app_handle(), wv.label());
                 if !hidden {
                     crate::history::title(wv.app_handle(), &url, &title);
@@ -4300,6 +4324,12 @@ pub fn view_source(app: &AppHandle) -> Result<(), String> {
 /// no site's origin and has no capability, so no IPC. Reload shows a blank page (shortcut: the text is not kept).
 #[cfg(target_os = "macos")]
 pub fn open_source(app: &AppHandle, opener: u32, seen: u32, url: &str, text: &str) -> Result<u32, String> {
+    open_text_tab(app, opener, seen, crate::mac::devtools::source_page(url, text))
+}
+
+/// The tab behind `open_source` and `open_reader`: a new tab right after `opener` showing `page` (Iron's own html).
+#[cfg(target_os = "macos")]
+fn open_text_tab(app: &AppHandle, opener: u32, seen: u32, page: String) -> Result<u32, String> {
     let blank = Url::parse("about:blank").map_err(|e| e.to_string())?;
     let _op = op_lock(app);
     if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
@@ -4321,11 +4351,108 @@ pub fn open_source(app: &AppHandle, opener: u32, seen: u32, url: &str, text: &st
     while loading(&w) == Some(true) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let page = crate::mac::devtools::source_page(url, text);
     let watch = Watch::start(app, id);
     w.with_webview(move |pw| crate::mac::devtools::load_text(pw.inner(), &page)).map_err(|e| e.to_string())?;
     watch.run(app, id);
     Ok(id)
+}
+
+/// What Ali is told when there is nothing to read.
+const NO_ARTICLE: &str = "This page has no article to read.";
+
+/// A short message for Ali (the app's own alert, the same one Inspect uses). Off the main thread.
+#[cfg(target_os = "macos")]
+fn reader_notice(app: &AppHandle, text: &'static str) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _ = crate::mac::cookies::alert(&app, "Reader", text, &[]);
+    });
+}
+
+/// View > Reader (`want` None) and the address bar button (`want` the tab the button was drawn for): from a page, read it and
+/// open the reader view in a new tab right after it; from a reader view, go back to the page. The tab, its address and
+/// its commit count are taken in one look at the list; a `want` that is no longer the shown tab does nothing.
+#[cfg(target_os = "macos")]
+pub fn reader_toggle(app: &AppHandle, want: Option<u32>) -> Result<(), String> {
+    let (opener, is_reader, url, before) = with(app, |i| {
+        let a = i.active?;
+        let t = i.tabs.iter().find(|t| t.id == a && want.is_none_or(|w| w == a) && !t.home && !t.lazy && !t.failed && !t.hidden)?;
+        Some((a, t.reader == 2, t.url.clone(), t.commits))
+    })
+    .ok_or("no page")?;
+    if is_reader {
+        reader_leave(app, Some(opener));
+        return Ok(());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("no page".into());
+    }
+    let w = webview(app, opener)?;
+    let app = app.clone();
+    w.with_webview(move |pw| {
+        crate::mac::devtools::read_with(pw.inner() as usize, crate::reader::EXTRACT_JS, move |json| {
+            let Some(json) = json else { return reader_notice(&app, NO_ARTICLE) };
+            // Off the main thread: opening a tab takes the operation lock.
+            std::thread::spawn(move || {
+                if let Err(e) = open_reader(&app, opener, before, &url, &json) {
+                    eprintln!("reader: {e}");
+                    if e == NO_ARTICLE {
+                        reader_notice(&app, NO_ARTICLE);
+                    }
+                }
+            });
+        });
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// The reader view (`reader::reader_page`) as a new tab after `opener`: the page itself is not touched, Back is not needed
+/// (leaving closes this tab and shows the page again). Same safety as the source tab: about:blank, no base address, no IPC.
+#[cfg(target_os = "macos")]
+pub fn open_reader(app: &AppHandle, opener: u32, seen: u32, url: &str, json: &str) -> Result<u32, String> {
+    let page = crate::reader::reader_page(json, url).ok_or(NO_ARTICLE)?;
+    let id = open_text_tab(app, opener, seen, page)?;
+    with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.reader, t.reader_of) = (2, opener)));
+    push(app);
+    Ok(id)
+}
+
+/// Leave the reader view: close it and show the page it came from (if it is still there). `only`: the tab it must be
+/// (None: the shown one). False if that tab is no reader view. Safe on the main thread (the work runs on another one).
+#[cfg(target_os = "macos")]
+pub fn reader_leave(app: &AppHandle, only: Option<u32>) -> bool {
+    let Some((id, of)) = with(app, |i| i.active.and_then(|a| i.tabs.iter().find(|t| t.id == a && t.reader == 2 && only.is_none_or(|o| o == a)).map(|t| (t.id, t.reader_of)))) else { return false };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _op = op_lock(&app);
+        // A link may have committed since (the tab then shows a site, not the reader): leave it alone.
+        if !with(&app, |i| i.tabs.iter().any(|t| t.id == id && t.reader == 2)) {
+            return;
+        }
+        if let Err(e) = close_locked(&app, id) {
+            return eprintln!("reader: {e}");
+        }
+        if with(&app, |i| i.tabs.iter().any(|t| t.id == of && !t.lazy)) {
+            let _ = show_only(&app, of);
+        }
+    });
+    true
+}
+
+/// Esc in a reader view (mac.rs monitor). True if the shown tab is one (the key is swallowed). If a link is still loading in it,
+/// Esc stops that load and the reader stays; else it leaves. Decided off the main thread.
+#[cfg(target_os = "macos")]
+pub fn reader_esc(app: &AppHandle) -> bool {
+    let Some(id) = with(app, |i| i.active.filter(|a| i.tabs.iter().any(|t| t.id == *a && t.reader == 2))) else { return false };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if webview(&app, id).ok().and_then(|w| loading(&w)) == Some(true) {
+            let _ = stop(&app, id);
+        } else {
+            reader_leave(&app, Some(id));
+        }
+    });
+    true
 }
 
 /// View > Picture in Picture and the page menu's item: the video under the click (page menu), else the shown page's
@@ -4337,6 +4464,10 @@ pub fn picture_in_picture(app: &AppHandle, at: Option<(f64, f64)>) -> Result<(),
 }
 #[cfg(not(target_os = "macos"))]
 pub fn view_source(_: &AppHandle) -> Result<(), String> {
+    Err("Not available on Windows yet.".into())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn reader_toggle(_: &AppHandle, _: Option<u32>) -> Result<(), String> {
     Err("Not available on Windows yet.".into())
 }
 #[cfg(not(target_os = "macos"))]
