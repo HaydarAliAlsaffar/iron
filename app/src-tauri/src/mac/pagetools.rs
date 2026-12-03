@@ -15,6 +15,34 @@ use std::sync::Mutex;
 /// cancels, None shows the real sheet.
 pub static TEST_PICK: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
 
+/// The selftest answers File > Open File's panel (QoL 2): Some(Some(path)) picks that file, Some(None) cancels,
+/// None shows the real panel.
+pub static TEST_OPEN: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+
+/// File > Open File: an open panel for one local web page (.html, .htm, .xhtml). The file Ali picks, or
+/// None. The panel only filters; `tabs::open_file` checks the file and its folder again before any load.
+/// Call from a worker thread (it waits for the main thread).
+pub fn choose_page(app: &tauri::AppHandle) -> Option<PathBuf> {
+    if let Some(answer) = TEST_OPEN.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return answer;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+    app.run_on_main_thread(move || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let p = objc2_app_kit::NSOpenPanel::openPanel(mtm);
+        p.setCanChooseDirectories(false);
+        p.setCanChooseFiles(true);
+        p.setAllowsMultipleSelection(false);
+        #[allow(deprecated)]
+        p.setAllowedFileTypes(Some(&NSArray::from_slice(&[&*NSString::from_str("html"), &*NSString::from_str("htm"), &*NSString::from_str("xhtml")])));
+        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+        let picked = (p.runModal() == NSModalResponseOK).then(|| p.URL().and_then(|u| u.path()).map(|s| PathBuf::from(s.to_string()))).flatten();
+        let _ = tx.send(picked);
+    })
+    .ok()?;
+    rx.recv().ok().flatten()
+}
+
 /// The selftest records what the share picker would have been given: (address, title) per call.
 #[cfg(feature = "selftest")]
 pub static TEST_SHARED: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);

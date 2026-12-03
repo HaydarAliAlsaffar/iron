@@ -2937,6 +2937,11 @@ pub fn pick_control(_: &str) -> bool {
     false
 }
 
+/// How many pages tab `id` has committed (a navigation makes it grow). None if the tab is gone.
+pub fn commits(app: &AppHandle, id: u32) -> Option<u32> {
+    with(app, |i| i.tabs.iter().find(|t| t.id == id).map(|t| t.commits))
+}
+
 /// The tab a page menu may be changed for: an ordinary shown web tab (not Claude's, hidden, asleep
 /// or the home screen) whose live view is `view`. Main thread.
 #[cfg(target_os = "macos")]

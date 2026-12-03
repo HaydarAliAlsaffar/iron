@@ -375,6 +375,8 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         ("GET", "/sleepheavy") => (200, SLEEP_HEAVY.replace("__N__", &param(query, "n").unwrap_or_default())),
         // Phase 7 item 2: a page with words to find and print.
         // Clear Browsing Data's find count: "beta" twice (once capitalised), "gamma" once.
+        // QoL 2: a page that commits at once but finishes 1.5 s later (its picture is the slow page), for the load line.
+        ("GET", "/slowimg") => (200, "<!doctype html><title>slowimg</title><p>SLOWIMG</p><img src=\"/slow?n=qol2img\">".to_string()),
         ("GET", "/findcount") => (200, format!("<!doctype html><title>{}</title><p>alpha beta</p><p>Beta again</p><p>gamma</p>", param(query, "n").unwrap_or_default())),
         ("GET", "/findpage") =>(200, format!("<!doctype html><title>{}</title><p>The quick brown fox jumps over the lazy dog.</p><p>Second line for printing.</p>", param(query, "n").unwrap_or_default())),
         // Phase 7 item 3: the user script pages (see USER_PAGE). `csp=strict` sends a CSP that forbids styles and eval.
@@ -1896,6 +1898,8 @@ impl Run {
             ("close_window", "CmdOrCtrl+Shift+W"), // the Mac standard, not in STUDY.md (window item)
             ("reopen_tab", "CmdOrCtrl+Shift+T"),
             ("focus_address", "CmdOrCtrl+L"),
+            ("focus_address_k", "CmdOrCtrl+K"), // Chrome's second key for the address bar (QoL 2)
+            ("open_file", "CmdOrCtrl+O"), // File > Open File (QoL 2)
             ("reload", "CmdOrCtrl+R"),
             ("back", "CmdOrCtrl+Left"),
             ("forward", "CmdOrCtrl+Right"),
@@ -1924,6 +1928,7 @@ impl Run {
             ("tab_8", "CmdOrCtrl+8"),
             ("tab_last", "CmdOrCtrl+9"),
             ("downloads", "CmdOrCtrl+Alt+L"),
+            ("downloads_alt", "CmdOrCtrl+Shift+J"), // Chrome's own key for Downloads (QoL 2)
             ("inspect", "CmdOrCtrl+Alt+C"),
             ("zoom_in", "CmdOrCtrl+="),
             ("zoom_out", "CmdOrCtrl+-"),
@@ -1957,8 +1962,9 @@ impl Run {
         let edit = menu.items().map_err(|e| e.to_string())?.into_iter().find_map(|k| k.as_submenu().filter(|m| m.text().is_ok_and(|t| t == "Edit")).cloned()).ok_or("no Edit menu")?;
         let n = edit.items().map_err(|e| e.to_string())?.len();
         // 7 standard items; on macOS also a separator, Fill Password and Lock Passwords (step 4);
-        // then a separator, Find, Find Next and Find Previous (Phase 7 item 2).
-        let expect = if cfg!(target_os = "macos") { 14 } else { 11 };
+        // then a separator, Find, Find Next, Find Previous (Phase 7 item 2) and Use Selection for Find (Cmd+E, QoL A9,
+        // the item that made the old count of 14 stale).
+        let expect = if cfg!(target_os = "macos") { 15 } else { 12 };
         if n != expect {
             return Err(format!("Edit menu has {n} items, expected {expect}"));
         }
@@ -12669,6 +12675,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_VISITS").is_some() {
             run.visits_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the QoL 2 lines (IRON_ONLY_QOL2=1): Open File, Cmd+K, page menu items, tab strip, load line. Hidden.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_QOL2").is_some() {
+            run.qol2_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24477,6 +24492,10 @@ mod visits_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_bmbar.rs"]
 mod bmbar_group;
+// ---- QoL 2 (IRON_ONLY_QOL2), in selftest_qol2.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_qol2.rs"]
+mod qol2_group;
 // ---- Bookmark folders (IRON_ONLY_BMFOLDERS), in selftest_bmfold.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_bmfold.rs"]

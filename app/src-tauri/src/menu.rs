@@ -22,6 +22,9 @@ pub const SHORTCUTS: &[Shortcut] = &[
     // Window item: the standard Mac shortcut for closing the window. Cmd+W stays "close the tab".
     ("close_window", "Close Window", "CmdOrCtrl+Shift+W", true),
     ("focus_address", "Open Location", "CmdOrCtrl+L", true),
+    // Chrome's second key for the address bar (QoL 2). A menu item holds one key, so it is a second item.
+    ("focus_address_k", "Open Location", "CmdOrCtrl+K", true),
+    ("open_file", "Open File\u{2026}", "CmdOrCtrl+O", true),
     ("reload", "Reload", "CmdOrCtrl+R", true),
     ("zoom_in", "Zoom In", "CmdOrCtrl+=", true),
     ("zoom_out", "Zoom Out", "CmdOrCtrl+-", true),
@@ -54,6 +57,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("tab_last", "Last Tab", "CmdOrCtrl+9", true),
     // Inspect stays disabled until developer tools exist.
     ("downloads", "Downloads", "CmdOrCtrl+Alt+L", true),
+    // Chrome's own key for Downloads (QoL 2); Cmd+Alt+L stays.
+    ("downloads_alt", "Downloads", "CmdOrCtrl+Shift+J", true),
     // Phase 7 item 2.
     ("find", "Find\u{2026}", "CmdOrCtrl+F", true),
     ("find_next", "Find Next", "CmdOrCtrl+G", true),
@@ -181,7 +186,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     for id in ["find", "find_next", "find_prev", "use_selection"] {
         edit.append(&item(app, id)?)?;
     }
-    let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "inspect"])?;
+    let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "downloads_alt", "inspect"])?;
     view.append(&CheckMenuItem::with_id(app, BMBAR, "Always Show Bookmarks Bar", true, crate::bmbar::is_on(), Some("CmdOrCtrl+Shift+B"))?)?;
     // shortcut: Mac only, add WebView2 when Phase 2c starts
     if cfg!(target_os = "macos") {
@@ -228,7 +233,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &PredefinedMenuItem::bring_all_to_front(app, None)?,
         ],
     )?;
-    let file = submenu(app, "File", &["new_window", "new_tab", "reopen_tab", "close_tab", "close_window", "focus_address", "bookmark", "print", "save_page"])?;
+    let file = submenu(app, "File", &["new_window", "new_tab", "open_file", "reopen_tab", "close_tab", "close_window", "focus_address", "focus_address_k", "bookmark", "print", "save_page"])?;
     #[cfg(target_os = "macos")]
     {
         file.append(&MenuItem::with_id(app, SHOT_PAGE, "Take Screenshot\u{2026}", true, None::<&str>)?)?;
@@ -1450,8 +1455,9 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "close_tab" => tabs::close_active(app),
         // The same as the red button: the window closes, Iron keeps running (mac/window.rs).
         "close_window" => app.get_window("main").map_or(Ok(()), |w| w.close().map_err(|e| e.to_string())),
-        "focus_address" => focus_address(app),
-        "downloads" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
+        "focus_address" | "focus_address_k" => focus_address(app),
+        "open_file" => open_file_panel(app),
+        "downloads" | "downloads_alt" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
         QR_PAGE => app.emit_to(CHROME, "show-qr", ()).map_err(|e| e.to_string()),
         // The chrome opens the sidebar and asks through the usual claude_ask, so the page text goes in `<page>`.
         #[cfg(target_os = "macos")]
@@ -1530,6 +1536,30 @@ fn show_tab_search(app: &AppHandle) -> Result<(), String> {
         c.set_focus().map_err(|e| e.to_string())?;
     }
     app.emit_to(CHROME, "show-tab-search", ()).map_err(|e| e.to_string())
+}
+
+/// File > Open File (Cmd+O): the Open panel for a local web page, then a new tab through `tabs::open_file`,
+/// which checks the file and its folder again (links.rs rules). The panel and the open run off the menu
+/// thread: the panel on the main thread, the open on its own, as a link from another app does.
+fn open_file_panel(app: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        show_or_skip(app)?;
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let Some(path) = crate::mac::pagetools::choose_page(&app) else { return };
+            let opened = Url::from_file_path(&path).map_err(|_| "not a file path".to_string()).and_then(|u| crate::tabs::open_file(&app, &u));
+            if let Err(e) = opened {
+                crate::crumbs::note("open_file", &format!("not opened: {e}"));
+            }
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("Not available on Windows yet.".into())
+    }
 }
 
 // Give keyboard focus to the chrome, then tell its UI to select the address bar.

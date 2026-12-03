@@ -622,6 +622,41 @@
   const POP_SIDE = 8; // the popover stays this far inside the window
   const POP_GAP = 14; // the button sits mid-toolbar: this puts the arrow tip on the toolbar's lower edge
   let winW = $state(innerWidth);
+
+  // Many tabs: the strip scrolls sideways (wheel, trackpad), pinned tabs stay at the left edge, and the
+  // active tab is brought into view when it changes. Runs on a switch or a new tab, never per frame.
+  const STRIP_LEFT = 78; // the strip's left padding (room for the window buttons)
+  const PIN_W = 36; // a pinned tab (34 px) and the gap; its sticky `left` counts from the strip's padding edge (measured), so 0 is already clear of the 78 px window buttons
+  const STRIP_RIGHT = 44; // keeps the active tab clear of the new tab button
+  let strip: HTMLElement | undefined = $state();
+  function revealActive() {
+    const el = strip?.querySelector<HTMLElement>('.tab.active');
+    if (!strip || !el || el.classList.contains('pinned')) return;
+    const left = el.offsetLeft;
+    const right = left + el.offsetWidth;
+    const pinnedEdge = STRIP_LEFT + snap.tabs.filter((t) => t.pinned).length * PIN_W;
+    if (left - strip.scrollLeft < pinnedEdge) strip.scrollLeft = left - pinnedEdge;
+    else if (right - strip.scrollLeft > strip.clientWidth - STRIP_RIGHT) strip.scrollLeft = right - strip.clientWidth + STRIP_RIGHT;
+  }
+  // Deriveds only change when the value does, so the effect below ignores snapshots that change neither.
+  const stripActive = $derived(snap.active);
+  const tabCount = $derived(snap.tabs.length);
+  let stripTouched = false; // Ali scrolled the strip himself since the last reveal
+  $effect(() => {
+    const id = stripActive;
+    const n = tabCount;
+    if (id === null || !strip || n === 0) return;
+    stripTouched = false;
+    // A new tab slides in over 250 ms: look again when it has its full width, unless Ali has scrolled since.
+    const t = setTimeout(() => { if (!stripTouched) revealActive(); }, T(260) + 20);
+    queueMicrotask(revealActive);
+    return () => clearTimeout(t);
+  });
+  // A mouse wheel turns sideways on the strip; a trackpad already scrolls it. Either one cancels the late reveal.
+  function stripWheel(e: WheelEvent) {
+    stripTouched = true;
+    if (strip && Math.abs(e.deltaY) > Math.abs(e.deltaX)) strip.scrollLeft += e.deltaY;
+  }
   let popOpen = false;
   let popGen = 0; // the opening Rust numbered last for this popover
   const dismiss = $derived<Dismiss>(popKind === 'pair' ? 'none' : popKind === 'pick' || popKind === 'save' ? 'chrome' : 'all');
@@ -795,7 +830,7 @@
      button, tab or the address field inside it. -->
 <svelte:window bind:innerWidth={winW} ondblclick={(e) => { if (e.button === 0 && (e.target as HTMLElement | null)?.getAttribute?.('data-tauri-drag-region') === '') call('title_double_click'); }} />
 
-<nav class="tabbar" aria-label="Tabs" data-tauri-drag-region>
+<nav class="tabbar" aria-label="Tabs" data-tauri-drag-region bind:this={strip} onwheel={stripWheel}>
   {#each snap.tabs as t, i (t.id)}
     <div
       class="tab"
@@ -804,6 +839,7 @@
       class:agent={t.agent}
       class:asleep={t.asleep}
       class:pinned={t.pinned}
+      style:left={t.pinned ? `${i * PIN_W}px` : undefined}
       class:dragging={t.id === dragId}
       class:overl={overId === t.id && dragId !== t.id && snap.tabs.findIndex((x) => x.id === dragId) > i}
       class:overr={overId === t.id && dragId !== t.id && snap.tabs.findIndex((x) => x.id === dragId) < i}
@@ -932,7 +968,6 @@
         <button class="zoom" title="Reset zoom" aria-label="Zoom {zoomPct}%, click to reset" onclick={() => snap.active !== null && call('reset_zoom', { id: snap.active })}>{zoomPct}%</button>
       {/if}
       <button class="ib in star" class:marked class:keep={marked} title={marked ? 'Edit bookmark' : 'Bookmark this page'} aria-label={marked ? 'Edit bookmark' : 'Bookmark this page'} aria-haspopup="dialog" bind:this={starBtn} disabled={!current?.url} onclick={toggleBookmark}>{@render icon('M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z', !!marked)}</button>
-      {#if loading}<span class="load" transition:fade={{ duration: T(150) }}></span>{/if}
 
       {#if suggestions.length || webAsk}
         <ul class="pop suggest" role="listbox" aria-label="Suggestions" in:scale={{ start: 0.97, duration: T(250), easing: quintOut }} out:scale={{ start: 0.99, duration: T(150), easing: quintOut }}>
@@ -991,6 +1026,7 @@
     </div>
   </div>
 </header>
+{#if loading}<div class="prog" transition:fade={{ duration: T(150) }}></div>{/if}
 
 {#if bmOn}
   <div class="bmbar" style:top="{TABSTRIP + TOOLBAR}px" aria-label="Bookmarks bar">
@@ -1101,7 +1137,8 @@
 {/if}
 
 <style>
-  .tabbar { position: absolute; left: 0; top: 0; right: 0; height: 38px; display: flex; align-items: center; gap: 2px; padding: 0 8px 0 78px; background: var(--win); overflow: hidden; }
+  .tabbar { position: absolute; left: 0; top: 0; right: 0; height: 38px; display: flex; align-items: center; gap: 2px; padding: 0 8px 0 78px; background: var(--win); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .tabbar::-webkit-scrollbar { display: none; }
   header { position: absolute; left: 0; top: 38px; right: 0; height: 44px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; padding: 0 8px; background: var(--win); border-bottom: 1px solid var(--hairline); }
   .grp { display: flex; align-items: center; gap: 6px; flex: none; }
   .center { display: flex; justify-content: center; min-width: 0; }
@@ -1118,7 +1155,7 @@
   .ib { width: 32px; height: 100%; display: grid; place-items: center; flex: none; border-radius: 16px; transition: background-color 0.15s ease-out, opacity 0.15s ease-out; }
   .ib:active:not(:disabled) { background: var(--hairline); }
   .ib[aria-pressed='true'] { background: var(--hover); }
-  .plus { width: 28px; height: 28px; border-radius: 14px; }
+  .plus { width: 28px; height: 28px; border-radius: 14px; position: sticky; right: 8px; background: var(--win); z-index: 2; }
   .dl { position: relative; }
   .ring { position: absolute; inset: 0; margin: auto; transform: rotate(-90deg); pointer-events: none; }
   .ring circle { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; transition: stroke-dasharray 0.25s linear; }
@@ -1147,7 +1184,8 @@
   .star { opacity: 0; }
   .field:hover .star, .field:focus-within .star, .star.keep { opacity: 1; }
   .star.marked { color: var(--accent); }
-  .load { position: absolute; left: 16px; right: 16px; bottom: 0; height: 2px; border-radius: 1px; background: var(--accent); transform-origin: left; animation: load 1.2s ease-out infinite; }
+  /* The load line sits on the toolbar's lower edge; only transform and opacity change, so it costs no layout. */
+  .prog { position: absolute; left: 0; right: 0; top: 80px; height: 2px; z-index: 3; pointer-events: none; background: var(--accent); transform-origin: left; animation: load 1.2s ease-out infinite; }
   @keyframes load { 0% { transform: scaleX(0.05); } 70% { transform: scaleX(0.9); } 100% { transform: scaleX(1); opacity: 0.3; } }
 
   .tabsearch { position: fixed; left: 50%; transform: translateX(-50%); width: min(520px, calc(100% - 32px)); box-sizing: border-box; padding: 4px; background: var(--popover); border-radius: 12px; box-shadow: var(--shadow); z-index: 6; }
@@ -1180,7 +1218,8 @@
   .fav { flex: none; width: 16px; height: 16px; color: var(--text-2); opacity: 0.7; }
   .fav:has(.ico) { opacity: 1; }
   .ico { display: block; width: 16px; height: 16px; object-fit: contain; }
-  .tab.pinned { flex: 0 0 34px; min-width: 34px; }
+  .tab.pinned { flex: 0 0 34px; min-width: 34px; position: sticky; z-index: 2; }
+  .tab.pinned:not(.active):not(:hover) { background: var(--win); }
   .tab.pinned .tt { display: none; }
   .tab.dragging { opacity: 0.5; }
   .tab.overl { box-shadow: inset 2px 0 0 var(--accent); }
