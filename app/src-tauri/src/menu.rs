@@ -55,7 +55,6 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("tab_7", "Tab 7", "CmdOrCtrl+7", true),
     ("tab_8", "Tab 8", "CmdOrCtrl+8", true),
     ("tab_last", "Last Tab", "CmdOrCtrl+9", true),
-    // Inspect stays disabled until developer tools exist.
     ("downloads", "Downloads", "CmdOrCtrl+Alt+L", true),
     // Chrome's own key for Downloads (QoL 2); Cmd+Alt+L stays.
     ("downloads_alt", "Downloads", "CmdOrCtrl+Shift+J", true),
@@ -70,12 +69,20 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("bookmark", "Bookmark This Page", "CmdOrCtrl+D", true),
     ("history", "Show History", "CmdOrCtrl+Y", true),
     ("sidebar", "Toggle Sidebar", "CmdOrCtrl+Shift+L", true),
-    ("inspect", "Inspect", "CmdOrCtrl+Alt+C", false),
+    // QoL 3: Cmd+Alt+I tells Ali how to open Safari's Web Inspector (mac/devtools.rs). Cmd+Alt+U shows the page's source.
+    ("inspect", "Inspect", "CmdOrCtrl+Alt+I", true),
+    ("view_source", "View Page Source", "CmdOrCtrl+Alt+U", true),
 ];
 
 pub const DARK_PAGES: &str = "dark_pages";
 /// View > Always Show Bookmarks Bar (bmbar.rs). Off by default.
 pub const BMBAR: &str = "bmbar";
+/// View > Developer Tools: lets Safari's Develop menu attach to every tab (mac/devtools.rs). Off at every start.
+#[cfg(target_os = "macos")]
+pub const DEV_TOOLS: &str = "dev_tools";
+/// View > Picture in Picture: the shown page's playing (or largest) video.
+#[cfg(target_os = "macos")]
+pub const PIP_PAGE: &str = "pip_page";
 /// History > Clear Data for This Site (mac/sitedata.rs). Enabled only while a web tab is shown.
 #[cfg(target_os = "macos")]
 const CLEAR_SITE: &str = "clear_site";
@@ -186,7 +193,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     for id in ["find", "find_next", "find_prev", "use_selection"] {
         edit.append(&item(app, id)?)?;
     }
-    let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "downloads_alt", "inspect"])?;
+    let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "downloads_alt", "view_source", "inspect"])?;
     view.append(&CheckMenuItem::with_id(app, BMBAR, "Always Show Bookmarks Bar", true, crate::bmbar::is_on(), Some("CmdOrCtrl+Shift+B"))?)?;
     // shortcut: Mac only, add WebView2 when Phase 2c starts
     if cfg!(target_os = "macos") {
@@ -195,6 +202,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         view.append(&PredefinedMenuItem::fullscreen(app, Some("Enter Full Screen"))?)?;
         // Disabled until a web page is shown (`sync_clear_site` turns it on and off).
         view.append(&MenuItem::with_id(app, TRANSLATE_PAGE, "Translate Page\u{2026}", false, None::<&str>)?)?;
+        #[cfg(target_os = "macos")]
+        view.append(&MenuItem::with_id(app, PIP_PAGE, "Picture in Picture", true, None::<&str>)?)?;
+        #[cfg(target_os = "macos")]
+        view.append(&CheckMenuItem::with_id(app, DEV_TOOLS, "Developer Tools", true, crate::mac::devtools::inspector_on(), None::<&str>)?)?;
         view.append(&sep()?)?;
         view.append(&CheckMenuItem::with_id(app, DARK_PAGES, "Dark Pages", true, crate::dark::is_on(), None::<&str>)?)?;
         view.append(&CheckMenuItem::with_id(app, SLEEP_TABS, "Sleep Background Tabs", true, crate::sleep::is_on(), None::<&str>)?)?;
@@ -1281,6 +1292,23 @@ pub fn pw_popup(app: &AppHandle, x: f64, y: f64) -> Result<(), String> {
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
 }
 
+/// Inspect (Cmd+Alt+I): Iron has no inspector of its own. With Developer Tools on, say where Safari's is;
+/// off, say how to turn it on. A note only: it changes nothing.
+fn inspect_note(app: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let text = if crate::mac::devtools::inspector_on() {
+            "In Safari, open the Develop menu, pick this Mac, then Iron. If Safari has no Develop menu, turn on \"Show features for web developers\" in Safari > Settings > Advanced."
+        } else {
+            "Turn on View > Developer Tools first. It lets Safari's Develop menu attach to Iron's tabs. It is off every time Iron starts."
+        };
+        let _ = crate::mac::cookies::alert(app, "Inspect with Safari", text, &[]);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+    Ok(())
+}
+
 pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
     use crate::tabs;
     if crate::addrmenu::claims(id) {
@@ -1457,6 +1485,19 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "close_window" => app.get_window("main").map_or(Ok(()), |w| w.close().map_err(|e| e.to_string())),
         "focus_address" | "focus_address_k" => focus_address(app),
         "open_file" => open_file_panel(app),
+        "view_source" => tabs::view_source(app),
+        "inspect" => inspect_note(app),
+        #[cfg(target_os = "macos")]
+        PIP_PAGE => tabs::picture_in_picture(app, None),
+        #[cfg(target_os = "macos")]
+        DEV_TOOLS => {
+            tabs::set_inspector(app, !crate::mac::devtools::inspector_on());
+            // The native item flips itself on click: put it back in step with the real state.
+            if let Some(c) = check_item(app, DEV_TOOLS) {
+                let _ = c.set_checked(crate::mac::devtools::inspector_on());
+            }
+            Ok(())
+        }
         "downloads" | "downloads_alt" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
         QR_PAGE => app.emit_to(CHROME, "show-qr", ()).map_err(|e| e.to_string()),
         // The chrome opens the sidebar and asks through the usual claude_ask, so the page text goes in `<page>`.
@@ -1507,7 +1548,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "tab_search" => show_tab_search(app),
         _ => match id.strip_prefix("tab_").and_then(|n| n.parse::<usize>().ok()) {
             Some(n) if (1..=8).contains(&n) => tabs::nth(app, Some(n - 1)),
-            _ => Ok(()), // disabled items (inspect)
+            _ => Ok(()), // ids with no action here
         },
     }
 }

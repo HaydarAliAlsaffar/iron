@@ -37,7 +37,7 @@ impl Run {
         println!("NEEDS ALI File > Open File (Cmd+O) picks a .html file. Cmd+K selects the address bar. Cmd+Shift+J opens Downloads. Right-click a link, an image and some selected text: Copy Link Address, Copy Image Address, Open Image in New Tab and Search Google for \"...\" show up and work. Open 40 tabs: the strip scrolls with the trackpad and the active tab stays in view. Load a slow page: a thin line shows under the toolbar.");
     }
 
-    fn qol2_view(&self, id: u32) -> Result<usize, String> {
+    pub(super) fn qol2_view(&self, id: u32) -> Result<usize, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let w = self.app.get_webview(&format!("tab-{id}")).ok_or("no view")?;
         w.with_webview(move |pw| {
@@ -128,7 +128,7 @@ impl Run {
     }
 
     // The page menu's items, built the way WebKit builds them but never shown.
-    fn qol2_menu(app: &AppHandle, view: usize, ids: &[(&str, &str)]) -> Retained<NSMenu> {
+    pub(super) fn qol2_menu(app: &AppHandle, view: usize, ids: &[(&str, &str)]) -> Retained<NSMenu> {
         let mtm = MainThreadMarker::new().expect("main thread");
         let menu = NSMenu::new(mtm);
         for (title, id) in ids {
@@ -142,7 +142,7 @@ impl Run {
         menu
     }
 
-    fn qol2_titles(menu: &NSMenu) -> Vec<String> {
+    pub(super) fn qol2_titles(menu: &NSMenu) -> Vec<String> {
         menu.itemArray().iter().map(|i| i.title().to_string()).collect()
     }
 

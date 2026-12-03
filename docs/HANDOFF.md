@@ -1,5 +1,10 @@
 # Handoff
 
+## Session 03/12/26: comfort batch 3 (qol3 worktree)
+- Built: View Source (Cmd+Alt+U, View menu, page menu), Developer Tools switch plus Inspect (Cmd+Alt+I), View > Picture in Picture, tab drag auto scroll, Cmd/Cmd+Shift/middle click on a link. DECISIONS 03/12/26 "QoL 3" and MODULES "QoL 3" have the details.
+- Checks: cargo test 584 pass; `cargo check --features selftest` clean; npm run check 0 errors; IRON_ONLY_QOL3 8 PASS plus 1 SKIP line (Picture in Picture entry); IRON_ONLY_QOL2 8/8, IRON_ONLY_QOLD, QOLC2, APPLINKS, ATTACK and AGENT_ACT all pass (QOLD pops real right-click menus, hidden). IRON_ONLY_POPUPS fails one line ("target=_blank link ... ACL denials: a command passed the guard") the same way on the untouched HEAD, so it is not from this batch.
+- Hand checks: PiP enter, leave, enter again on a real site, from View > Picture in Picture and from the page menu (WebKit's own item on a bare video, Iron's item when a layer covers it; hidden runs entered and left unreliably); the drag scroll's frame loop in a real window (a hidden window runs no frames); Develop menu in Safari lists Iron; real Cmd+click, Cmd+Shift+click and middle click on a link (the test's made middle event reaches the page as button 0).
+
 ## Session 02/12/26 to 03/12/26: comfort list done (lead summary)
 - Shipped to Iron Dev and the public repo: search suggestions (232846d, opt-in, Mac only), site info panel (0ebf8f7), Settings pane Cmd+, (13abd40), CiC round 5 tools (bbc5b48), Translate Page (7b165e4), tab placement + bookmark star card + download warnings with Delete to Trash, Clear list, search (a3954df), bookmarks bar (4208f0f). Last test count 533 pass.
 - Bookmarks bar: two Codex review rounds. Bar clicks and menu actions carry id plus shown URL (row ids can be reused); bookmark tabs get no opener chain and go after the pinned group when the active tab is pinned. Details in MODULES and DECISIONS.

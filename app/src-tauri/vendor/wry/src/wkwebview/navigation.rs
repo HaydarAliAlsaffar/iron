@@ -112,6 +112,8 @@ pub(crate) fn navigation_policy(
       super::NAV_HISTORY.with(|c| c.set(kind == WKNavigationType::BackForward));
       // Iron patch: a link was followed (`crate::navigation_link_activated`).
       super::NAV_LINK.with(|c| c.set(kind == WKNavigationType::LinkActivated));
+      // Iron patch: the modifier keys and button of the action itself (`crate::navigation_click`).
+      super::NAV_CLICK.with(|c| c.set((action.modifierFlags().0, action.buttonNumber())));
       // Iron patch: the frame that asked for this navigation (`crate::navigation_source`).
       let source = action.sourceFrame().map(|f| {
         let o = f.securityOrigin();
@@ -127,6 +129,7 @@ pub(crate) fn navigation_policy(
       let allow = function(url.to_string());
       super::NAV_SOURCE.with(|s| *s.borrow_mut() = None);
       super::NAV_LINK.with(|c| c.set(false));
+      super::NAV_CLICK.with(|c| c.set((0, 0)));
       super::NAV_HISTORY.with(|c| c.set(false));
       super::NAV_RESUBMIT.with(|c| c.set(false));
       super::NAV_MAIN.with(|c| c.set(true));

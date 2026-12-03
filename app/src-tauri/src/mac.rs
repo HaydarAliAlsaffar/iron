@@ -15,6 +15,7 @@ pub mod gif;
 // shortcut: `Verified::describe` and `Unpacked::files` are used only by the selftest; drop the allow when they get a normal caller.
 #[allow(dead_code)]
 pub mod crx;
+pub mod devtools;
 pub mod dlctl;
 pub mod dlpanel;
 pub mod input;
@@ -456,6 +457,45 @@ fn chrome_point(e: &objc2_app_kit::NSEvent, chrome: &objc2_app_kit::NSView) -> O
     Some((p.x, y))
 }
 
+// The latest real mouse press on a page: when, which tab view (the WKWebView's address) and how it was
+// made: 0 plain, 1 with Cmd, 2 with Cmd and Shift, 3 the middle button. tabs.rs reads it when a link
+// click starts a navigation, to open the link in a new tab like Chrome does. Claude's own events never
+// get here (the monitor skips them first). Overwritten by every press, so it is never older than the click.
+static PAGE_PRESS: std::sync::Mutex<Option<(std::time::Instant, usize, u8)>> = std::sync::Mutex::new(None);
+/// How long after the press the link navigation may still use it.
+const PRESS_LIFE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn note_press(e: &objc2_app_kit::NSEvent, chrome: &objc2_app_kit::NSView, middle: bool) {
+    use objc2_app_kit::NSEventModifierFlags as F;
+    let Some(view) = page_hit(e, chrome).and_then(|h| {
+        // SAFETY: the view the hit test just returned, on the main thread.
+        save::web_view_of(unsafe { &*(h as *const objc2_app_kit::NSView) })
+    }) else {
+        return;
+    };
+    let f = e.modifierFlags();
+    let kind = if middle { 3 } else if f.contains(F::Command) && f.contains(F::Shift) { 2 } else if f.contains(F::Command) { 1 } else { 0 };
+    *PAGE_PRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), view, kind));
+}
+
+/// The press a link click in the view `view` came from, once: `Some(background)` for a Cmd click or a
+/// middle click (a tab behind the page), `Some(false)` for Cmd+Shift (a tab in front), `None` for a plain
+/// click, an old press or another view's. Main thread.
+pub fn modified_click(view: usize) -> Option<bool> {
+    let mut held = PAGE_PRESS.lock().unwrap_or_else(|e| e.into_inner());
+    // The view is checked before the record is taken: a navigation in another tab must not spend this press.
+    if held.is_none_or(|h| h.1 != view) {
+        return None;
+    }
+    let taken = held.take()?;
+    (taken.0.elapsed() <= PRESS_LIFE).then_some(())?;
+    match taken.2 {
+        1 | 3 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
 /// Watch real mouse clicks and key presses with an AppKit local event monitor, which sees
 /// every event before it is delivered to a window. Page script cannot make these events.
 /// Counted: left and other mouse button releases (a click finishes on release, so a click is
@@ -505,6 +545,7 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
                 on_chrome(true, chrome_point(e, chrome));
                 let on = page_hit(e, chrome);
                 PRESS_ON.store(on.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+                note_press(e, chrome, false);
                 if on.is_some() {
                     names::pressed(e);
                     save::pressed(e);
@@ -525,6 +566,10 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
                 }
                 click
             }
+            NSEventType::OtherMouseDown => {
+                note_press(e, chrome, true);
+                false
+            }
             NSEventType::OtherMouseUp => aimed_at_page(e, chrome, false),
             // isARepeat is valid for key events only, which this arm is.
             NSEventType::KeyDown => {
@@ -544,7 +589,7 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
     });
     #[cfg(feature = "selftest")]
     MONITOR.with(|m| *m.borrow_mut() = Some(block.clone()));
-    let mask = NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp | NSEventMask::OtherMouseUp | NSEventMask::KeyDown;
+    let mask = NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp | NSEventMask::OtherMouseDown | NSEventMask::OtherMouseUp | NSEventMask::KeyDown;
     // SAFETY: the block returns the event it was given, a valid pointer.
     if let Some(monitor) = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) } {
         // The monitor runs for the life of the app; never removed.
@@ -571,6 +616,23 @@ pub fn test_monitor(e: &objc2_app_kit::NSEvent) -> bool {
 #[cfg(test)]
 mod click_tests {
     use super::same_page_click;
+
+    #[test]
+    fn a_modified_press_is_used_once_for_its_own_view_and_only_while_fresh() {
+        use super::{modified_click, PAGE_PRESS};
+        use std::time::{Duration, Instant};
+        let put = |age: u64, view: usize, kind: u8| *PAGE_PRESS.lock().unwrap() = Some((Instant::now() - Duration::from_millis(age), view, kind));
+        for (kind, want) in [(0, None), (1, Some(true)), (2, Some(false)), (3, Some(true))] {
+            put(0, 7, kind);
+            assert_eq!(modified_click(7), want, "kind {kind}");
+            assert_eq!(modified_click(7), None, "used once");
+        }
+        put(0, 7, 1);
+        assert_eq!(modified_click(8), None, "another view");
+        assert_eq!(modified_click(7), Some(true), "another view's ask does not spend it");
+        put(2000, 7, 1);
+        assert_eq!(modified_click(7), None, "too old");
+    }
 
     #[test]
     fn a_click_needs_press_and_release_on_the_same_page_view() {

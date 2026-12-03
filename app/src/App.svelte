@@ -217,6 +217,7 @@
   function dropOn(i: number) {
     if (dragId !== null) call('move_tab', { id: dragId, index: i });
     dragId = overId = null;
+    stopDragScroll();
   }
 
   // Tab search (Cmd+Shift+A): a list of the open tabs under the toolbar. Type to narrow it, Enter shows
@@ -652,6 +653,48 @@
     queueMicrotask(revealActive);
     return () => clearTimeout(t);
   });
+  // Dragging a tab near either edge of the strip scrolls it. One step runs at once on the edge `dragover`
+  // (the first one, so a hidden window can be checked), then a frame loop goes on while the pointer stays in the zone.
+  // The loop exists only during a drag. The left zone starts after the pinned group, which is sticky.
+  const DRAG_EDGE = 56; // how deep into the strip the zone reaches, in px
+  const DRAG_MAX = 16; // px per frame at the very edge
+  let dragX = 0;
+  let dragAt = 0; // when the last dragover arrived: the loop stops by itself if they stop (the pointer left the window)
+  let dragFrame = 0;
+  function dragStep(): boolean {
+    if (!strip || dragId === null || performance.now() - dragAt > 800) return false;
+    const x = dragX - strip.getBoundingClientRect().left;
+    const pinnedEdge = STRIP_LEFT + snap.tabs.filter((t) => t.pinned).length * PIN_W;
+    const left = pinnedEdge + DRAG_EDGE;
+    const right = strip.clientWidth - STRIP_RIGHT - DRAG_EDGE;
+    let d = 0;
+    if (x >= pinnedEdge && x < left) d = -DRAG_MAX * (1 - (x - pinnedEdge) / DRAG_EDGE);
+    else if (x > right && x <= strip.clientWidth) d = DRAG_MAX * Math.min(1, (x - right) / DRAG_EDGE);
+    if (!d) return false;
+    stripTouched = true; // the late reveal must not pull the strip back
+    strip.scrollLeft += d;
+    return true;
+  }
+  function dragLoop() {
+    dragFrame = 0;
+    if (dragStep()) dragFrame = requestAnimationFrame(dragLoop);
+  }
+  function stripDragOver(e: DragEvent) {
+    if (dragId === null) return;
+    dragX = e.clientX;
+    dragAt = performance.now();
+    if (!dragFrame && dragStep()) dragFrame = requestAnimationFrame(dragLoop);
+  }
+  // WebKit may leave relatedTarget empty, so the pointer's place decides: a move from one tab to the next stays inside.
+  function stripDragLeave(e: DragEvent) {
+    const r = strip?.getBoundingClientRect();
+    if (!r || e.clientX < r.left || e.clientX >= r.right || e.clientY < r.top || e.clientY >= r.bottom) stopDragScroll();
+  }
+  function stopDragScroll() {
+    dragX = -1e9;
+    if (dragFrame) cancelAnimationFrame(dragFrame);
+    dragFrame = 0;
+  }
   // A mouse wheel turns sideways on the strip; a trackpad already scrolls it. Either one cancels the late reveal.
   function stripWheel(e: WheelEvent) {
     stripTouched = true;
@@ -830,7 +873,7 @@
      button, tab or the address field inside it. -->
 <svelte:window bind:innerWidth={winW} ondblclick={(e) => { if (e.button === 0 && (e.target as HTMLElement | null)?.getAttribute?.('data-tauri-drag-region') === '') call('title_double_click'); }} />
 
-<nav class="tabbar" aria-label="Tabs" data-tauri-drag-region bind:this={strip} onwheel={stripWheel}>
+<nav class="tabbar" aria-label="Tabs" data-tauri-drag-region bind:this={strip} onwheel={stripWheel} ondragover={stripDragOver} ondragleave={stripDragLeave}>
   {#each snap.tabs as t, i (t.id)}
     <div
       class="tab"
@@ -848,7 +891,7 @@
       ondragstart={(e) => { dragId = t.id; if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('application/x-iron-tab', String(t.id)); } }}
       ondragover={(e) => { if (dragId === null) return; e.preventDefault(); overId = t.id; }}
       ondrop={(e) => { e.preventDefault(); dropOn(i); }}
-      ondragend={() => (dragId = overId = null)}
+      ondragend={() => { dragId = overId = null; stopDragScroll(); }}
       onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
       onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); call('close_tab', { id: t.id }); } }}
       transition:slide={{ axis: 'x', duration: T(250), easing: quintOut }}

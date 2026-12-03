@@ -6,7 +6,7 @@ diff -ru a/src/lib.rs b/src/lib.rs
  use wkwebview::*;
  #[cfg(any(target_os = "macos", target_os = "ios"))]
 -pub use wkwebview::{PrintMargin, PrintOptions, WryWebView};
-+pub use wkwebview::{adopt_download, current_download, live_downloads, release_download, set_download_redirect_check, committing_navigation, navigation_history, navigation_main_frame, navigation_link_activated, navigation_resubmits, navigation_source, new_window_source, media_source, PrintMargin, PrintOptions, WryWebView};
++pub use wkwebview::{adopt_download, current_download, live_downloads, release_download, set_download_redirect_check, committing_navigation, navigation_history, navigation_main_frame, navigation_link_activated, navigation_click, navigation_resubmits, navigation_source, new_window_source, media_source, PrintMargin, PrintOptions, WryWebView};
 +
 +/// Iron patch: the frame that asked for a new window (see `new_window_source`).
 +#[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -333,7 +333,7 @@ diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
  #[cfg(target_os = "macos")]
  mod drag_drop;
  mod navigation;
-@@ -105,6 +106,94 @@
+@@ -105,6 +106,106 @@
  use crate::util::Counter;
  
  static COUNTER: Counter = Counter::new();
@@ -407,6 +407,18 @@ diff -ru a/src/wkwebview/mod.rs b/src/wkwebview/mod.rs
 +  pub(crate) static NAV_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 +}
 +
++// Iron patch: the modifier keys and mouse button WebKit's own navigation action carries (main thread), see below.
++thread_local! {
++  pub(crate) static NAV_CLICK: std::cell::Cell<(usize, isize)> = const { std::cell::Cell::new((0, 0)) };
++}
++
++/// Iron patch: inside the navigation handler (macOS, main thread), the navigation action's own
++/// `modifierFlags` (NSEventModifierFlags bits) and `buttonNumber` (WebKit: 1 left, 2 right, 4 other).
++/// (0, 0) anywhere else.
++pub fn navigation_click() -> (usize, isize) {
++  NAV_CLICK.with(|c| c.get())
++}
++
 +/// Iron patch: inside the navigation handler (macOS, main thread), is this navigation a followed link
 +/// (WebKit's LinkActivated; a script's click on a link counts too)? False anywhere else.
 +pub fn navigation_link_activated() -> bool {
@@ -451,7 +463,7 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
      }
  
      // Inject scripts
-@@ -93,7 +96,41 @@
+@@ -93,7 +96,44 @@
        }
      } else {
        let function = &this.ivars().navigation_policy_function;
@@ -472,6 +484,8 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
 +      super::NAV_HISTORY.with(|c| c.set(kind == WKNavigationType::BackForward));
 +      // Iron patch: a link was followed (`crate::navigation_link_activated`).
 +      super::NAV_LINK.with(|c| c.set(kind == WKNavigationType::LinkActivated));
++      // Iron patch: the modifier keys and button of the action itself (`crate::navigation_click`).
++      super::NAV_CLICK.with(|c| c.set((action.modifierFlags().0, action.buttonNumber())));
 +      // Iron patch: the frame that asked for this navigation (`crate::navigation_source`).
 +      let source = action.sourceFrame().map(|f| {
 +        let o = f.securityOrigin();
@@ -487,6 +501,7 @@ diff -ru a/src/wkwebview/navigation.rs b/src/wkwebview/navigation.rs
 +      let allow = function(url.to_string());
 +      super::NAV_SOURCE.with(|s| *s.borrow_mut() = None);
 +      super::NAV_LINK.with(|c| c.set(false));
++      super::NAV_CLICK.with(|c| c.set((0, 0)));
 +      super::NAV_HISTORY.with(|c| c.set(false));
 +      super::NAV_RESUBMIT.with(|c| c.set(false));
 +      super::NAV_MAIN.with(|c| c.set(true));

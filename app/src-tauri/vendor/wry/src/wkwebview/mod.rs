@@ -176,6 +176,18 @@ thread_local! {
   pub(crate) static NAV_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Iron patch: the modifier keys and mouse button WebKit's own navigation action carries (main thread), see below.
+thread_local! {
+  pub(crate) static NAV_CLICK: std::cell::Cell<(usize, isize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Iron patch: inside the navigation handler (macOS, main thread), the navigation action's own
+/// `modifierFlags` (NSEventModifierFlags bits) and `buttonNumber` (WebKit: 1 left, 2 right, 4 other).
+/// (0, 0) anywhere else.
+pub fn navigation_click() -> (usize, isize) {
+  NAV_CLICK.with(|c| c.get())
+}
+
 /// Iron patch: inside the navigation handler (macOS, main thread), is this navigation a followed link
 /// (WebKit's LinkActivated; a script's click on a link counts too)? False anywhere else.
 pub fn navigation_link_activated() -> bool {

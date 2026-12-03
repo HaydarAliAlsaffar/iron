@@ -23,7 +23,6 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Imp, Sel};
 use objc2::{msg_send, sel, ClassType};
-#[cfg(feature = "selftest")]
 use objc2::Message;
 use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
@@ -44,6 +43,10 @@ const COPY_IMAGE: &str = "Copy Image Address";
 const OPEN_IMAGE: &str = "Open Image in New Tab";
 /// The search item's title: the text is read when it is chosen, so it is not in the title.
 const SEARCH_LABEL: &str = "Search Google for selected text";
+const VIEW_SOURCE: &str = "View Page Source";
+/// WebKit's own video item, measured on a real menu over a video (03/12/26). When it is there Iron adds nothing.
+const STOCK_PIP: &str = "WKMenuItemIdentifierTogglePictureInPicture";
+const PIP_TITLE: &str = "Picture in Picture";
 const NEW_TAB: &str = "Open Link in New Tab";
 const BACKGROUND: &str = "Open Link in Background Tab";
 // wry 0.57.3 names its view class after the module path and version (as mac/popup.rs relies on).
@@ -83,8 +86,91 @@ extern "C-unwind" fn will_open_menu(this: &AnyObject, cmd: Sel, menu: *mut AnyOb
                 }
             }
             let _ = changed;
+            add_dev_items(app, menu, view);
+            add_video_item(app, menu, view, event);
         }
     });
+}
+
+// Where the latest Picture in Picture item was offered: (the tab's view, the click's place in the page).
+// The menu `add_video_item` last served (a number, and when): a late answer for an older or closed menu does nothing.
+static VIDEO_MENU: std::sync::Mutex<(u64, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+/// How long after a menu opened its video answer may still change it.
+const VIDEO_LIFE: std::time::Duration = std::time::Duration::from_millis(1000);
+static PIP_AT: std::sync::Mutex<Option<(usize, f64, f64)>> = std::sync::Mutex::new(None);
+
+/// A video under the click, looking through everything stacked there (`elementsFromPoint`, and open shadow roots).
+const FIND_VIDEO_JS: &str = r"(function(x,y){var f=function(r,d){var l=r.elementsFromPoint?r.elementsFromPoint(x,y):[];for(var i=0;i<l.length;i++){var e=l[i];if(String(e.tagName).toUpperCase()==='VIDEO')return 1;if(e.shadowRoot&&d<8&&f(e.shadowRoot,d+1))return 1;}return 0};return f(document,0)+''})";
+
+/// QoL 3: the page menu of a click on or over a video, where WebKit has no Picture in Picture item of its own (a
+/// transparent layer on top of the video takes the click, so WebKit sees a plain page): ask the page whether a video
+/// is under the click, and when the answer comes (long before a person can choose) put "Picture in Picture" at the
+/// top of the open menu. Never waits. Main thread.
+pub fn add_video_item(app: &AppHandle, menu: &NSMenu, view: usize, event: usize) {
+    use objc2_app_kit::NSEvent;
+    use objc2_web_kit::{WKContentWorld, WKWebView};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    if crate::tabs::menu_tab(app, view).is_none() || menu.itemArray().iter().any(|i| identifier(&i).as_deref() == Some(STOCK_PIP)) {
+        return;
+    }
+    // SAFETY: both are live objects AppKit gave to willOpenMenu, read on the main thread within it.
+    let (Some(wk), Some(ev)) = (unsafe { (view as *const WKWebView).as_ref() }, unsafe { (event as *const NSEvent).as_ref() }) else { return };
+    let (x, y) = click_point(wk, ev);
+    let held = menu.retain();
+    let gen = {
+        let mut v = VIDEO_MENU.lock().unwrap_or_else(|e| e.into_inner());
+        *v = (v.0 + 1, Some(std::time::Instant::now()));
+        v.0
+    };
+    let block = block2::RcBlock::new(move |r: *mut AnyObject, _e: *mut objc2_foundation::NSError| {
+        // Only the newest menu, and only soon after it opened (a closed menu gets nothing and sets no point).
+        let fresh = VIDEO_MENU.lock().unwrap_or_else(|e| e.into_inner());
+        if fresh.0 != gen || fresh.1.is_none_or(|t| t.elapsed() > VIDEO_LIFE) {
+            return;
+        }
+        drop(fresh);
+        // SAFETY: a string result is an NSString; anything else is ignored.
+        if unsafe { r.as_ref() }.and_then(|r| r.downcast_ref::<NSString>()).is_none_or(|s| s.to_string() != "1") {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        *PIP_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, x, y));
+        held.insertItem_atIndex(&iron_item(mtm, PIP_TITLE, sel!(pictureInPicture:), view), 0);
+        held.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 1);
+    });
+    // SAFETY: main thread; WebKit copies the block. Iron's own named world, as `find_link` uses.
+    unsafe {
+        let world = WKContentWorld::worldWithName(&NSString::from_str("iron-menu"), mtm);
+        wk.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&NSString::from_str(&format!("{FIND_VIDEO_JS}({x:.2},{y:.2})")), None, &world, Some(&block));
+    }
+}
+
+// Picture in Picture chosen from the page menu: the video under the click, if this is still the shown tab.
+extern "C-unwind" fn picture_in_picture(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    let sender = sender as usize;
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: AppKit passes the item that was chosen.
+        let (Some(item), Some(app)) = (unsafe { (sender as *const NSMenuItem).as_ref() }, APP.get()) else { return };
+        let view = item.tag() as usize;
+        let at = PIP_AT.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|a| a.0 == view).map(|a| (a.1, a.2));
+        if crate::tabs::menu_tab(app, view).is_some_and(|t| crate::tabs::active_id(app) == Some(t)) {
+            if let Err(e) = crate::tabs::picture_in_picture(app, at) {
+                eprintln!("pagemenu: picture in picture: {e}");
+            }
+        }
+    });
+}
+
+/// QoL 3: "View Page Source" at the end of the page menu of an ordinary tab, below a separator. It is
+/// the same for every page, so it is not part of `prepare` (which the selftest checks item by item).
+/// Main thread.
+pub fn add_dev_items(app: &AppHandle, menu: &NSMenu, view: usize) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    if crate::tabs::menu_tab(app, view).is_none() {
+        return;
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&iron_item(mtm, VIEW_SOURCE, sel!(viewSource:), view));
 }
 
 /// Everything Iron does to a menu about to open for tab view `view` (`event` is the click): swap and add
@@ -368,6 +454,20 @@ extern "C-unwind" fn open_image(_this: *mut AnyObject, _cmd: Sel, sender: *mut A
     web_chosen(sender as usize, true);
 }
 
+// View Page Source: only for the tab Ali is looking at (a menu can only open on that one).
+extern "C-unwind" fn view_source(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    let sender = sender as usize;
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: AppKit passes the item that was chosen.
+        let (Some(item), Some(app)) = (unsafe { (sender as *const NSMenuItem).as_ref() }, APP.get()) else { return };
+        if crate::tabs::menu_tab(app, item.tag() as usize).is_some_and(|t| crate::tabs::active_id(app) == Some(t)) {
+            if let Err(e) = crate::tabs::view_source(app) {
+                eprintln!("pagemenu: view source: {e}");
+            }
+        }
+    });
+}
+
 extern "C-unwind" fn search_selection(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
     let sender = sender as usize;
     let _ = std::panic::catch_unwind(|| {
@@ -486,6 +586,16 @@ var s=function(v){return typeof v==='string'?v:''};
 var a=up(e,'a[href]'),im=up(e,'img');
 return s(a&&a.href)+'\n'+s(im&&(im.currentSrc||im.src));})";
 
+/// The click's place in the page (CSS pixels from its top left), from the event given to `willOpenMenu`.
+fn click_point(wk: &objc2_web_kit::WKWebView, ev: &objc2_app_kit::NSEvent) -> (f64, f64) {
+    let p = wk.convertPoint_fromView(ev.locationInWindow(), None);
+    let y = if wk.isFlipped() { p.y } else { wk.bounds().size.height - p.y };
+    // SAFETY: a plain property read (macOS 11 and later; 1 if it is missing).
+    let zoom: f64 = if wk.respondsToSelector(sel!(pageZoom)) { unsafe { msg_send![wk, pageZoom] } } else { 1.0 };
+    let zoom = if zoom > 0.0 { zoom } else { 1.0 };
+    (p.x / zoom, y / zoom)
+}
+
 /// Ask the page which link is under the click, with the public `evaluateJavaScript` in Iron's own
 /// named content world (page script cannot see or change that world). `elementFromPoint` runs in the
 /// top frame only, so a link inside a frame is never found: its menu choice then does nothing.
@@ -498,12 +608,8 @@ fn find_link(view: usize, event: usize) -> Option<u64> {
     let (wk, ev) = (unsafe { (view as *const WKWebView).as_ref() }?, unsafe { (event as *const NSEvent).as_ref() }?);
     let n = MENUS.fetch_add(1, Ordering::SeqCst) + 1;
     *LINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let p = wk.convertPoint_fromView(ev.locationInWindow(), None);
-    let y = if wk.isFlipped() { p.y } else { wk.bounds().size.height - p.y };
-    // SAFETY: a plain property read (macOS 11 and later; 1 if it is missing).
-    let zoom: f64 = if wk.respondsToSelector(sel!(pageZoom)) { unsafe { msg_send![wk, pageZoom] } } else { 1.0 };
-    let zoom = if zoom > 0.0 { zoom } else { 1.0 };
-    let js = format!("{FIND_LINK_JS}({:.2},{:.2})", p.x / zoom, y / zoom);
+    let (x, y) = click_point(wk, ev);
+    let js = format!("{FIND_LINK_JS}({x:.2},{y:.2})");
     let block = block2::RcBlock::new(move |r: *mut AnyObject, _e: *mut objc2_foundation::NSError| {
         // SAFETY: a string result is an NSString; anything else is ignored.
         let Some(s) = (unsafe { r.as_ref() }).and_then(|r| r.downcast_ref::<NSString>()) else { return };
@@ -534,6 +640,8 @@ fn target() -> Retained<AnyObject> {
             b.add_method(sel!(copyLinkAddress:), copy_link_address as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
             b.add_method(sel!(copyImageAddress:), copy_image_address as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
             b.add_method(sel!(openImage:), open_image as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            b.add_method(sel!(pictureInPicture:), picture_in_picture as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            b.add_method(sel!(viewSource:), view_source as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
             b.add_method(sel!(searchSelection:), search_selection as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
         }
         let cls = b.register();
@@ -585,12 +693,17 @@ fn act_later(app: &AppHandle, menu: &NSMenu, mode: u8) {
                 4 | 5 => {
                     press_action(&m, if mode == 4 { sel!(downloadLinked:) } else { sel!(downloadImage:) });
                 }
+                6 => *LATE.lock().unwrap_or_else(|e| e.into_inner()) = list(&m),
                 _ => {}
             }
             m.cancelTracking();
         });
     });
 }
+
+/// Selftest: the titles of the menu 600 ms after it opened, when mode 6 ran (the items that came with a late answer).
+#[cfg(feature = "selftest")]
+pub static LATE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
 /// Selftest: send the item whose action is `action` (Iron's download items keep WebKit's titles).
 #[cfg(feature = "selftest")]

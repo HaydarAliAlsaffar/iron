@@ -1385,7 +1385,12 @@ fn main() {
                         CHROME_LOADED.fetch_add(1, Ordering::SeqCst);
                     }
                 });
-            win.add_child(chrome, LogicalPosition::new(0.0, 0.0), LogicalSize::new(1280.0, 800.0))?;
+            let chrome_view = win.add_child(chrome, LogicalPosition::new(0.0, 0.0), LogicalSize::new(1280.0, 800.0))?;
+            // wry turns the Web Inspector on in a debug build; Iron's own UI is never inspectable (mac/devtools.rs).
+            #[cfg(target_os = "macos")]
+            let _ = chrome_view.with_webview(|pw| mac::devtools::set_inspectable(pw.inner(), false));
+            #[cfg(not(target_os = "macos"))]
+            let _ = chrome_view;
             tabs::layout(app.handle())?;
             #[cfg(target_os = "macos")]
             menu::sync_profiles(app.handle());

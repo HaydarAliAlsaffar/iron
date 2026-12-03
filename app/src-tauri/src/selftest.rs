@@ -323,6 +323,14 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             extra = "Set-Cookie: iron_selftest_pkother=1; Path=/; Max-Age=600\r\n".into();
             (200, String::new())
         }
+        // QoL 3: a page whose source holds markup and a script that must show as text in View Source.
+        ("GET", "/qol3src") => (200, "<!doctype html><html><head><title>qol3 source</title></head><body><p>hello <b>bold</b></p><script>window.__qol3ran=1</script><img src=\"x\" onerror=\"window.__qol3img=1\"></body></html>".into()),
+        // QoL 3: a muted video with no media, so Picture in Picture has nothing to show (the script must answer without error).
+        ("GET", "/qol3vid") => (200, "<!doctype html><title>qol3 video</title><video id=\"v\" muted playsinline style=\"width:300px;height:150px\"></video>".into()),
+        // QoL 3: a page that writes down every mouse event it gets (type:button), to see which button WebKit made of a native event.
+        ("GET", "/qol3btn") => (200, "<!doctype html><title>qol3 buttons</title><style>html,body{margin:0;height:100%}</style><body><script>var L=[];['mousedown','mouseup','click','auxclick'].forEach(function(t){addEventListener(t,function(e){L.push(t+':'+e.button);document.body.setAttribute('data-ev',L.join())},true)})</script>".into()),
+        // QoL 3 fix round 1: a page where a mouse press on a plain layer makes the script click a link (a scripted click).
+        ("GET", "/qol3syn") => (200, "<!doctype html><title>qol3 synthetic</title><style>html,body{margin:0;height:100%}</style><div style=\"position:fixed;inset:0\" onmousedown=\"document.getElementById('a').click()\"></div><a id=\"a\" href=\"/page?n=qol3syn\" style=\"position:fixed;left:-500px;top:0\">x</a>".into()),
         // QoL D (02/12/26): a page with a big link (the whole page, so a right click anywhere hits it) and a unique word.
         ("GET", "/qoldpage") => {
             let href = if param(query, "app").is_some() { "ironselftest-app://go".to_string() } else if param(query, "nolink").is_some() { String::new() } else { format!("/page?n={}", param(query, "to").unwrap_or_else(|| "qoldlinked".into())) };
@@ -1929,7 +1937,8 @@ impl Run {
             ("tab_last", "CmdOrCtrl+9"),
             ("downloads", "CmdOrCtrl+Alt+L"),
             ("downloads_alt", "CmdOrCtrl+Shift+J"), // Chrome's own key for Downloads (QoL 2)
-            ("inspect", "CmdOrCtrl+Alt+C"),
+            ("inspect", "CmdOrCtrl+Alt+I"), // QoL 3: Inspect tells Ali how to open Safari's Web Inspector
+            ("view_source", "CmdOrCtrl+Alt+U"), // QoL 3: View Page Source
             ("zoom_in", "CmdOrCtrl+="),
             ("zoom_out", "CmdOrCtrl+-"),
             ("zoom_reset", "CmdOrCtrl+0"),
@@ -12684,6 +12693,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOL2").is_some() {
             run.qol2_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the QoL 3 lines (IRON_ONLY_QOL3=1): View Source, Web Inspector switch, Picture in Picture, tab drag scroll, link clicks. Hidden.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_QOL3").is_some() {
+            run.qol3_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24496,6 +24514,10 @@ mod bmbar_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_qol2.rs"]
 mod qol2_group;
+// ---- QoL 3 (IRON_ONLY_QOL3), in selftest_qol3.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_qol3.rs"]
+mod qol3_group;
 // ---- Bookmark folders (IRON_ONLY_BMFOLDERS), in selftest_bmfold.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_bmfold.rs"]

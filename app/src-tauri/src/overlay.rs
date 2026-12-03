@@ -133,7 +133,11 @@ fn ensure(app: &AppHandle) -> Result<(), String> {
     let v = win.add_child(b, LogicalPosition::new(PARKED, 0.0), LogicalSize::new(W, 100.0)).map_err(|e| e.to_string())?;
     // Clicks and keys in it are Iron's own UI, never a click in a page (mac.rs).
     #[cfg(target_os = "macos")]
-    let _ = v.with_webview(|pw| crate::mac::set_overlay_view(pw.inner()));
+    let _ = v.with_webview(|pw| {
+        crate::mac::set_overlay_view(pw.inner());
+        // wry turns the Web Inspector on in a debug build; Iron's own UI is never inspectable.
+        crate::mac::devtools::set_inspectable(pw.inner(), false);
+    });
     let _ = v;
     Ok(())
 }

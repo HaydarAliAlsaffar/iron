@@ -2031,6 +2031,13 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             // list is not in memory (from memory only, grants::nav_refusal).
             let refusal = crate::grants::nav_refusal(u);
             let main = main_frame();
+            // Cmd+click and middle click on a link open it in a new tab, Cmd+Shift+click in front (Chrome).
+            // Only Ali's own press counts (the monitor in mac.rs), once, and only for a link followed in the
+            // top frame of an ordinary tab. The page's own address is cancelled and the link opens next to it.
+            #[cfg(target_os = "macos")]
+            if main && !is_hidden && matches!(u.scheme(), "http" | "https") && tauri_runtime_wry::wry::navigation_link_activated() && link_click_opens(&nav_app, id, u) {
+                return false;
+            }
             // Fix round 3: a scripted page's back-forward cache could not be cleared in this view.
             #[cfg(target_os = "macos")]
             if main && tauri_runtime_wry::wry::navigation_history() && crate::mac::channel::history_blocked(&label(id)) {
@@ -2331,6 +2338,13 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 crate::mac::pagemenu::ensure_hook(&app, pw.inner().cast());
             });
         }
+    }
+    // Web Inspector (View > Developer Tools): off unless the switch is on, and never for a hidden page. Set on
+    // every view, since wry turns it on by itself in a debug build.
+    #[cfg(target_os = "macos")]
+    if let Some(w) = app.get_webview(&label(id)) {
+        let on = hidden.is_none() && crate::mac::devtools::inspector_on();
+        let _ = w.with_webview(move |pw| crate::mac::devtools::set_inspectable(pw.inner(), on));
     }
     // A popover that is open stays above the new page.
     crate::overlay::raise(app);
@@ -2950,6 +2964,47 @@ pub fn menu_tab(app: &AppHandle, view: usize) -> Option<u32> {
     ids.into_iter().find(|&id| app.get_webview(&label(id)).is_some_and(|w| view_ptr(&w) == Some(view)))
 }
 
+/// A link followed in tab `id` with a Cmd or middle press (mac.rs `modified_click`): open it as a new tab next
+/// to the page and say the page itself must not navigate. False for a plain click, or a tab that is not an
+/// ordinary shown web tab (Claude's, hidden, asleep, home). Main thread, inside the navigation question.
+#[cfg(target_os = "macos")]
+fn link_click_opens(app: &AppHandle, id: u32, url: &Url) -> bool {
+    // What WebKit's own navigation action says (wry patch `navigation_click`): the Cmd and Shift bits, and button 4 (other).
+    let (flags, button) = tauri_runtime_wry::wry::navigation_click();
+    let (cmd, shift, middle) = (flags & (1 << 20) != 0, flags & (1 << 17) != 0, button == 4);
+    // Selftest: AppKit gives a made "other" mouse event button 0, so a line can say the action was a middle one.
+    #[cfg(feature = "selftest")]
+    let middle = middle || FORCE_MIDDLE.load(Ordering::SeqCst);
+    #[cfg(feature = "selftest")]
+    {
+        *LAST_ACTION.lock().unwrap_or_else(|e| e.into_inner()) = Some((flags, button));
+    }
+    if !(cmd || middle) {
+        return false;
+    }
+    let background = middle || !shift;
+    let Some(view) = app.get_webview(&label(id)).and_then(|w| view_ptr(&w)) else { return false };
+    // Second gate: Ali's own press, seen by the event monitor, said the same thing (view checked before it is taken).
+    if crate::mac::modified_click(view) != Some(background) {
+        return false;
+    }
+    if menu_tab(app, view) != Some(id) {
+        return false;
+    }
+    if !open_link(app, id, url, background) {
+        crate::crumbs::note("link", "a Cmd or middle click link did not open as a tab");
+    }
+    true
+}
+
+/// Selftest: treat the navigation action as a middle-button one (a made event cannot be).
+#[cfg(feature = "selftest")]
+pub static FORCE_MIDDLE: AtomicBool = AtomicBool::new(false);
+
+/// Selftest: the (modifier flags, button) of the latest top-frame link navigation WebKit decided.
+#[cfg(feature = "selftest")]
+pub static LAST_ACTION: Mutex<Option<(usize, isize)>> = Mutex::new(None);
+
 /// A new-window request from tab `opener`: if a pick is armed for its view, spend it and open the
 /// link. None when there is no pick (the normal popup rules apply); Some(opened) when there was.
 /// Main thread.
@@ -3462,7 +3517,8 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
         // A failed tab, or one that never committed, reopens on what we tried to load. A
         // committed address that hit the display cap may be cut, so use the target then too.
         // A local page leaves none either: reopening it would fail and block the stack.
-        if !gone.home && !gone.hidden && gone.file.is_none() {
+        // A view-source tab (about:blank with a page of text) leaves none for the same reason.
+        if !gone.home && !gone.hidden && gone.file.is_none() && saved_addr(&gone) != "about:blank" {
             let url = saved_addr(&gone);
             push_recent(&mut i.recent, Recent { id: gone.id, url: url.clone(), title: gone.title.clone(), from: gone.from.clone() });
             push_closed(&mut i.closed, gone.id, url, gone.from.clone());
@@ -4205,6 +4261,87 @@ fn shown_page(app: &AppHandle) -> Result<(Webview, String, String), String> {
 pub fn save_page(app: &AppHandle) -> Result<(), String> {
     let (w, title, _) = shown_page(app)?;
     w.with_webview(move |pw| crate::mac::pagetools::save_page(pw.inner(), title)).map_err(|e| e.to_string())
+}
+
+/// View > Developer Tools: set the switch and every shown tab's view (hidden pages never).
+#[cfg(target_os = "macos")]
+pub fn set_inspector(app: &AppHandle, on: bool) {
+    crate::mac::devtools::set_switch(on);
+    let ids: Vec<u32> = with(app, |i| i.tabs.iter().filter(|t| !t.hidden && !t.lazy && !t.home).map(|t| t.id).collect());
+    for w in ids.into_iter().filter_map(|id| app.get_webview(&label(id))) {
+        let _ = w.with_webview(move |pw| crate::mac::devtools::set_inspectable(pw.inner(), on));
+    }
+}
+
+/// View > View Page Source (Cmd+Alt+U, and the page menu): read the shown page's DOM as text (in Iron's
+/// own world), then open it in a new tab right after the page as escaped text (`open_source`).
+#[cfg(target_os = "macos")]
+pub fn view_source(app: &AppHandle) -> Result<(), String> {
+    let (w, _, url) = shown_page(app)?;
+    let opener = active(app).ok_or("no page")?;
+    let before = commits(app, opener).ok_or("no page")?;
+    let app = app.clone();
+    w.with_webview(move |pw| {
+        crate::mac::devtools::read_source(pw.inner() as usize, move |text| {
+            let Some(text) = text else { return eprintln!("view source: the page gave no text") };
+            // Off the main thread: opening a tab takes the operation lock.
+            std::thread::spawn(move || {
+                if let Err(e) = open_source(&app, opener, before, &url, &text) {
+                    eprintln!("view source: {e}");
+                }
+            });
+        });
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// A new tab right after `opener` showing `text` as plain escaped text (`devtools::source_page`). The view
+/// starts on about:blank and gets the page as a string with no base address (like `open_file`), so it is
+/// no site's origin and has no capability, so no IPC. Reload shows a blank page (shortcut: the text is not kept).
+#[cfg(target_os = "macos")]
+pub fn open_source(app: &AppHandle, opener: u32, seen: u32, url: &str, text: &str) -> Result<u32, String> {
+    let blank = Url::parse("about:blank").map_err(|e| e.to_string())?;
+    let _op = op_lock(app);
+    if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
+        return Err(TOO_MANY.into());
+    }
+    // The page must still be the one that was read: shown, and not committed again since.
+    if active(app) != Some(opener) || commits(app, opener) != Some(seen) {
+        return Err("the page changed before its source could be shown".into());
+    }
+    let id = with(app, |i| i.tabs.iter().any(|t| t.id == opener).then(|| reserve_after(i, &blank, opener, false))).ok_or("the page is gone")?;
+    if let Err(e) = build(app, id, blank, None, None) {
+        with(app, |i| i.tabs.retain(|t| t.id != id));
+        push(app);
+        return Err(e);
+    }
+    show_only(app, id)?;
+    let w = webview(app, id)?;
+    let end = Instant::now() + Duration::from_secs(2);
+    while loading(&w) == Some(true) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let page = crate::mac::devtools::source_page(url, text);
+    let watch = Watch::start(app, id);
+    w.with_webview(move |pw| crate::mac::devtools::load_text(pw.inner(), &page)).map_err(|e| e.to_string())?;
+    watch.run(app, id);
+    Ok(id)
+}
+
+/// View > Picture in Picture and the page menu's item: the video under the click (page menu), else the shown page's
+/// playing (or largest) video goes to Picture in Picture, or back if it is out. The word the script answers is only logged.
+#[cfg(target_os = "macos")]
+pub fn picture_in_picture(app: &AppHandle, at: Option<(f64, f64)>) -> Result<(), String> {
+    let (w, _, _) = shown_page(app)?;
+    w.with_webview(move |pw| crate::mac::devtools::pip(pw.inner() as usize, at, |word| eprintln!("picture in picture: {word}"))).map_err(|e| e.to_string())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn view_source(_: &AppHandle) -> Result<(), String> {
+    Err("Not available on Windows yet.".into())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn picture_in_picture(_: &AppHandle, _: Option<(f64, f64)>) -> Result<(), String> {
+    Err("Not available on Windows yet.".into())
 }
 
 /// File > Take Screenshot: the visible page as a PNG, saved where Ali picks.

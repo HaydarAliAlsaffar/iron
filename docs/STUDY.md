@@ -170,8 +170,8 @@ Chromium underneath, so where Brave is not named it behaves like Chrome.
 ## Professional UI details
 - Shortcuts (Chrome on Mac) [C26]: Cmd+Left/Right back and forward;
   Cmd+Shift+[ and ] or Cmd+Opt+Left/Right switch tabs; Ctrl+PageUp/Down too;
-  Cmd+1 to 8 pick a tab, Cmd+9 the last tab; Cmd+Opt+L downloads; Cmd+Opt+C
-  inspect. Plus the usual Cmd+T, Cmd+W, Cmd+Shift+T, Cmd+L, Cmd+R, and
+  Cmd+1 to 8 pick a tab, Cmd+9 the last tab; Cmd+Opt+L downloads; Cmd+Opt+I
+  inspect (it names Safari's Web Inspector, see DECISIONS 03/12/26); Cmd+Opt+U view page source (added 03/12/26). Plus the usual Cmd+T, Cmd+W, Cmd+Shift+T, Cmd+L, Cmd+R, and
   Cmd+= / Cmd+- / Cmd+0 for page zoom. Added 29/11/26: Cmd+F find (Cmd+G next, Cmd+Shift+G
   previous), Cmd+P print, Cmd+D bookmark this page, Cmd+Y history, Cmd+Shift+L sidebar.
 - Tab strip [C27]: when you close tabs with the mouse, the other tabs keep
