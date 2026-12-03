@@ -44,6 +44,7 @@ const OPEN_IMAGE: &str = "Open Image in New Tab";
 /// The search item's title: the text is read when it is chosen, so it is not in the title.
 const SEARCH_LABEL: &str = "Search Google for selected text";
 const VIEW_SOURCE: &str = "View Page Source";
+const TRANSLATE: &str = "Translate Page with Claude";
 /// WebKit's own video item, measured on a real menu over a video (03/12/26). When it is there Iron adds nothing.
 const STOCK_PIP: &str = "WKMenuItemIdentifierTogglePictureInPicture";
 const PIP_TITLE: &str = "Picture in Picture";
@@ -170,6 +171,7 @@ pub fn add_dev_items(app: &AppHandle, menu: &NSMenu, view: usize) {
         return;
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&iron_item(mtm, TRANSLATE, sel!(translatePage:), view));
     menu.addItem(&iron_item(mtm, VIEW_SOURCE, sel!(viewSource:), view));
 }
 
@@ -218,6 +220,10 @@ pub fn ensure_hook(app: &AppHandle, view: *mut AnyObject) -> bool {
         // SAFETY: "v@:@@" is void (self, _cmd, NSMenu *, NSEvent *). class_addMethod says NO when the
         // class already has the method itself, so wry's own methods are never replaced.
         let added = unsafe { objc2::ffi::class_addMethod(cls as *const AnyClass as *mut AnyClass, cmd, imp, c"v@:@@".as_ptr()) };
+        // E13: the pinch method goes on the same class. If it is refused the menu still works.
+        if crate::mac::pinch::add_method(cls) == 0 {
+            eprintln!("pagemenu: no gesture-not-handled selector found; pinch zoom is off");
+        }
         added.as_bool().then_some(())
     })()
     .is_some();
@@ -226,6 +232,11 @@ pub fn ensure_hook(app: &AppHandle, view: *mut AnyObject) -> bool {
     }
     STATE.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
     ok
+}
+
+/// The app handle `ensure_hook` was given (None before the first tab).
+pub fn app() -> Option<&'static AppHandle> {
+    APP.get()
 }
 
 fn identifier(item: &NSMenuItem) -> Option<String> {
@@ -468,6 +479,20 @@ extern "C-unwind" fn view_source(_this: *mut AnyObject, _cmd: Sel, sender: *mut 
     });
 }
 
+// Translate Page with Claude (E6): the same as View > Translate Page, for the tab Ali is looking at.
+extern "C-unwind" fn translate_page(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    let sender = sender as usize;
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: AppKit passes the item that was chosen.
+        let (Some(item), Some(app)) = (unsafe { (sender as *const NSMenuItem).as_ref() }, APP.get()) else { return };
+        if crate::tabs::menu_tab(app, item.tag() as usize).is_some_and(|t| crate::tabs::active_id(app) == Some(t)) {
+            if let Err(e) = crate::menu::run(app, crate::menu::TRANSLATE_PAGE) {
+                eprintln!("pagemenu: translate: {e}");
+            }
+        }
+    });
+}
+
 extern "C-unwind" fn search_selection(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
     let sender = sender as usize;
     let _ = std::panic::catch_unwind(|| {
@@ -641,6 +666,7 @@ fn target() -> Retained<AnyObject> {
             b.add_method(sel!(copyImageAddress:), copy_image_address as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
             b.add_method(sel!(openImage:), open_image as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
             b.add_method(sel!(pictureInPicture:), picture_in_picture as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            b.add_method(sel!(translatePage:), translate_page as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
             b.add_method(sel!(viewSource:), view_source as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
             b.add_method(sel!(searchSelection:), search_selection as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
         }

@@ -145,7 +145,7 @@ impl Run {
                 let titles = Self::qol2_titles(&mk(&app, vb));
                 (titles, crate::mac::pagemenu::press(&mk(&app, va), "View Page Source"))
             })?;
-            if titles != ["Back", "Reload", "", "View Page Source"] || !behind {
+            if titles != ["Back", "Reload", "", "Translate Page with Claude", "View Page Source"] || !behind {
                 return Err(format!("the page menu is {titles:?}, pressed {behind}"));
             }
             sleep(Duration::from_millis(1200));
@@ -160,7 +160,7 @@ impl Run {
             if !wait(|| tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == new && t.loaded && t.title.starts_with("view-source: "))) {
                 return Err("the source tab did not load".into());
             }
-            Ok("Back, Reload, a separator, View Page Source; chosen for the shown tab it opened a source tab right after it; chosen for a tab behind it did nothing".to_string())
+            Ok("Back, Reload, a separator, Translate Page with Claude, View Page Source; chosen for the shown tab it opened a source tab right after it; chosen for a tab behind it did nothing".to_string())
         })();
         for id in made {
             let _ = tabs::close(&self.app, id);

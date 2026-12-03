@@ -134,6 +134,35 @@ fn write_picked(path: &std::path::Path, bytes: &[u8], what: &str) {
     }
 }
 
+/// Export Bookmarks (G4): the Save sheet over the chrome window, then the file (a temporary file next to it, then
+/// a rename, so a failed write leaves nothing half made). Ali's own data, so no web safety mark.
+pub fn save_bookmarks(app: &tauri::AppHandle, html: String) {
+    use std::io::Write;
+    let tell = app.clone();
+    // The sheet answers on the main thread; the file is written on a worker (a slow or network folder must not freeze the window).
+    let write = move |p: PathBuf| {
+        std::thread::spawn(move || {
+            let dir = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let tmp = dir.join(format!(".iron-{}-{}.tmp", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+            let done = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| f.write_all(html.as_bytes())).and_then(|()| std::fs::rename(&tmp, &p));
+            match done {
+                Ok(()) => note("bookmarks exported"),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    note(&format!("bookmarks not exported: {e}"));
+                    let _ = tauri::Emitter::emit_to(&tell, crate::ipc_guard::CHROME, "note", "The bookmarks could not be saved.");
+                }
+            }
+        });
+    };
+    let Some(chrome) = tauri::Manager::get_webview(app, crate::ipc_guard::CHROME) else { return };
+    let _ = chrome.with_webview(move |pw| {
+        // SAFETY: the chrome's own WKWebView, on the main thread.
+        let win = unsafe { pw.inner().cast::<WKWebView>().as_ref() }.and_then(|w| w.window());
+        ask_path(win, "Iron Bookmarks.html".into(), "html", write);
+    });
+}
+
 /// Save Page As (D5): WebKit's own web archive of the page (`createWebArchiveData`), then the sheet,
 /// then the file. The archive is taken first, so the page that is saved is the page Ali asked for.
 /// Main thread.

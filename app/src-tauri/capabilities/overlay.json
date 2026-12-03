@@ -19,6 +19,7 @@
     "allow-list-downloads",
     "allow-show-download",
     "allow-open-download",
+    "allow-drag-download",
     "allow-cancel-download",
     "allow-retry-download",
     "allow-delete-download",

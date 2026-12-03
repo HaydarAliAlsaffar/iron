@@ -173,7 +173,7 @@ Chromium underneath, so where Brave is not named it behaves like Chrome.
   Cmd+1 to 8 pick a tab, Cmd+9 the last tab; Cmd+Opt+L downloads; Cmd+Opt+I
   inspect (it names Safari's Web Inspector, see DECISIONS 03/12/26); Cmd+Opt+U view page source (added 03/12/26). Plus the usual Cmd+T, Cmd+W, Cmd+Shift+T, Cmd+L, Cmd+R, and
   Cmd+= / Cmd+- / Cmd+0 for page zoom. Added 29/11/26: Cmd+F find (Cmd+G next, Cmd+Shift+G
-  previous), Cmd+P print, Cmd+D bookmark this page, Cmd+Y history, Cmd+Shift+L sidebar.
+  previous), Cmd+P print, Cmd+D bookmark this page, Cmd+Shift+D bookmark all tabs, Cmd+Y history, Cmd+Shift+L sidebar.
 - Tab strip [C27]: when you close tabs with the mouse, the other tabs keep
   their width until the mouse leaves the strip, so the next close button lands
   under the cursor.
@@ -203,3 +203,9 @@ Chromium underneath, so where Brave is not named it behaves like Chrome.
 ## Reader mode (03/12/26)
 - Safari Reader and Brave Speedreader both rebuild the page from an extracted article. Iron does the same with its own small extractor (paragraph-weight pick of the container), and rebuilds the HTML from plain data instead of cleaning the page's markup, so a hole in cleaning cannot let a script through. Menu table row: `reader`, Cmd+Alt+R.
 
+
+## Comfort batch 4 (03/12/26)
+- Chrome's address bar answers a typed sum with a top row ("= 14"). Iron does the same with a 150 line parser of its own: numbers, + - * / % ^ and brackets, no eval. Only a sum with at least one operation counts, so "7" or "3.14" gets no row. Units and currency are not done: they need tables or a server.
+- Chrome and Safari pinch to scale the page. Iron maps a pinch to the same zoom steps as Cmd+plus and Cmd+minus (one step per 0.2 of pinch), so the saved level for the site and the Zoom pill stay true. WebKit's own magnification is left off. Smart magnify (two finger double tap) is not handled.
+- Chrome's "Bookmark all tabs" (Cmd+Shift+D) makes a folder of the open tabs. Iron names it "Tabs DD-MM-YY" and, because a bookmark is one row per address, leaves a tab that is already bookmarked where it is. Netscape bookmarks HTML is the format every browser exports (a `<DL>` list per folder, `<DT><H3>` for a folder name, `<DT><A HREF>` for a bookmark).
+- Dragging a file out of a web view needs an AppKit dragging session (NSDraggingSource); an HTML5 drag cannot give a file path. Menu key table row added: `bookmark_all`, Cmd+Shift+D.

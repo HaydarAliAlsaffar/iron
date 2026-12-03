@@ -23,7 +23,7 @@
   import { hostOf } from './util';
 
   type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean; pinned: boolean; audible: boolean; muted: boolean; reader: number };
-  type Suggestion = { kind: 'tab' | 'bookmark' | 'history' | 'search'; url: string; title: string; tab_id: number | null; id: number | null };
+  type Suggestion = { kind: 'tab' | 'bookmark' | 'history' | 'search' | 'calc'; url: string; title: string; tab_id: number | null; id: number | null };
   type Bookmark = { id: number; url: string; title: string; folder_id: number | null };
   type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
 
@@ -293,10 +293,22 @@
     input?.focus();
   }
 
+  // A short line under the address bar, gone after 5 seconds.
+  function say(text: string) {
+    note = text;
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => (note = ''), 5000);
+  }
+
   function pick(s: Suggestion) {
     dropWeb();
     suggestions = [];
     sel = -1;
+    // The calculator row copies its answer; nothing is opened.
+    if (s.kind === 'calc') {
+      invoke<string>('copy_calc', { query: s.url }).then((r) => say(`Copied ${r}`), () => say('Could not copy the answer.'));
+      return;
+    }
     submitted = true;
     if (s.kind === 'tab' && s.tab_id !== null) call('switch_tab', { id: s.tab_id });
     else open(s.url);
@@ -386,7 +398,7 @@
     if (e.key === 'Enter' && (e.metaKey || e.altKey) && !e.isComposing) {
       // Cmd+Enter adds .com, Alt+Enter opens in a new tab. A highlighted suggestion keeps its own address.
       e.preventDefault();
-      const text = sel >= 0 && suggestions[sel] ? suggestions[sel].url : e.metaKey ? dotCom(addr.trim()) : addr;
+      const text = sel >= 0 && suggestions[sel] && suggestions[sel].kind !== 'calc' ? suggestions[sel].url : e.metaKey ? dotCom(addr.trim()) : addr;
       suggestions = [];
       dropWeb();
       sel = -1;
@@ -786,11 +798,7 @@
       sidebar = true;
       pane = 'sync';
     });
-    const offNote = listen<string>('note', (e) => {
-      note = e.payload;
-      clearTimeout(noteTimer);
-      noteTimer = setTimeout(() => (note = ''), 5000);
-    });
+    const offNote = listen<string>('note', (e) => say(e.payload));
     // Every emit is numbered; one that arrives after a newer one is dropped, so an older question
     // never replaces the one Rust bound the buttons to.
     const offConfirm = listen<{ seq: number; confirm: Omit<Confirm, 'seq'> | null }>('agent-confirm', (e) => {
@@ -1030,10 +1038,10 @@
               <!-- mousedown, not click: the address bar must not lose focus first -->
               <button onmousedown={(e) => { e.preventDefault(); pick(s); }}>
                 <span class="k" title={s.kind} aria-label={s.kind}>
-                  {#if s.kind === 'tab'}{@render icon('M2 4.5h12v8H2zM2 4.5l2-2h3l1 2')}{:else if s.kind === 'bookmark'}{@render icon('M4 2h8v12l-4-3-4 3z')}{:else if s.kind === 'search'}{@render icon('M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM10.5 10.5L14 14')}{:else}{@render icon('M8 3a5 5 0 1 0 0 10A5 5 0 0 0 8 3zM8 5.5V8l2 1.5')}{/if}
+                  {#if s.kind === 'tab'}{@render icon('M2 4.5h12v8H2zM2 4.5l2-2h3l1 2')}{:else if s.kind === 'bookmark'}{@render icon('M4 2h8v12l-4-3-4 3z')}{:else if s.kind === 'calc'}{@render icon('M3 8h10M8 3v10')}{:else if s.kind === 'search'}{@render icon('M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM10.5 10.5L14 14')}{:else}{@render icon('M8 3a5 5 0 1 0 0 10A5 5 0 0 0 8 3zM8 5.5V8l2 1.5')}{/if}
                 </span>
                 <span class="t">{s.title || s.url}</span>
-                <span class="u">{s.url}</span>
+                <span class="u">{s.kind === 'calc' ? 'Copy answer' : s.url}</span>
               </button>
             </li>
           {/each}

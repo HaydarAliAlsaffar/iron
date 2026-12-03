@@ -55,19 +55,34 @@ pub fn level_for(app: &AppHandle, url: &str) -> f64 {
     key_of(url).map_or(1.0, |k| with_map(app, |m| m.get(&k).copied().unwrap_or(1.0)))
 }
 
-/// Remember `z` for the site of `url`. The file write goes to a thread (the caller may be the main thread).
+/// One writer thread takes every save in the order it was asked, so an older level can never land after a newer
+/// one for the same site (a pinch can save several steps in a row). It sleeps on the channel when nothing is
+/// asked, and starts at the first save.
+fn writer(app: &AppHandle) -> &'static std::sync::mpsc::Sender<(String, f64)> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(String, f64)>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, f64)>();
+        let app = app.clone();
+        std::thread::spawn(move || {
+            for (site, z) in rx {
+                let _ = app.state::<crate::db::Db>().run(|c| put(c, &site, z));
+            }
+        });
+        tx
+    })
+}
+
+/// Remember `z` for the site of `url`. The file write goes to the writer thread (the caller may be the main thread).
 pub fn save(app: &AppHandle, url: &str, z: f64) {
     let Some(k) = key_of(url) else { return };
     with_map(app, |m| if (z - 1.0).abs() < 0.001 { m.remove(&k); } else { m.insert(k.clone(), clamp(z)); });
-    let app = app.clone();
-    std::thread::spawn(move || { let _ = app.state::<crate::db::Db>().run(|c| put(c, &k, z)); });
+    let _ = writer(app).send((k, z));
 }
 
 /// Clear Data for This Site: forget that site's zoom too (`key` is already a site key).
 pub fn forget(app: &AppHandle, key: &str) {
     with_map(app, |m| { m.remove(key); });
-    let (app, key) = (app.clone(), key.to_string());
-    std::thread::spawn(move || { let _ = app.state::<crate::db::Db>().run(|c| put(c, &key, 1.0)); });
+    let _ = writer(app).send((key.to_string(), 1.0));
 }
 
 #[cfg(test)]

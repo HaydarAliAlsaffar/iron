@@ -11,7 +11,7 @@ impl Run {
         let r = self.set_toggles();
         self.report("settings: each switch flipped by IPC from the chrome (dark, sleep, ask, suggest) changes the same state and menu check mark the View menu uses, on and off; an unknown name is refused", r);
         let r = self.set_pane();
-        self.report("settings: the pane lists four boxes that match the state, and the Settings menu item opens it", r);
+        self.report("settings: the pane lists six boxes that match the state, and the Settings menu item opens it", r);
         let r = self.set_menu_side();
         self.report("settings: a change made from the View menu while the pane is open is shown in the pane (the event fires and the pane re-reads)", r);
         let _ = crate::dark::set_enabled(&self.app, before.0);
@@ -75,10 +75,10 @@ impl Run {
 
     fn set_pane(&self) -> Result<String, String> {
         crate::menu::run(&self.app, "settings")?;
-        let want = (crate::dark::is_on(), crate::sleep::is_on(), crate::downloads::ask_on(), crate::websuggest::is_on(), crate::bmbar::is_on());
+        let want = (crate::dark::is_on(), crate::sleep::is_on(), crate::downloads::ask_on(), crate::websuggest::is_on(), crate::bmbar::is_on(), crate::mac::pinch::is_on());
         let js = "[...document.querySelectorAll('.settings input[type=checkbox]')].map((c) => (c.checked ? 1 : 0)).join('')";
         let b = |x: bool| u8::from(x).to_string();
-        let expect = format!("{}{}{}{}{}", b(want.0), b(want.1), b(want.2), b(want.3), b(want.4));
+        let expect = format!("{}{}{}{}{}{}", b(want.0), b(want.1), b(want.2), b(want.3), b(want.4), b(want.5));
         if !wait(|| self.chrome_read(js).is_ok_and(|s| s == expect)) {
             return Err(format!("pane boxes read {:?}, expected {expect}", self.chrome_read(js)));
         }

@@ -17,6 +17,9 @@ pub mod gif;
 pub mod crx;
 pub mod devtools;
 pub mod dlctl;
+// The selftest never starts a native drag (downloads.rs `drag_out` counts instead).
+#[cfg_attr(feature = "selftest", allow(dead_code))]
+pub mod dragout;
 pub mod dlpanel;
 pub mod input;
 // Names at the login field (Phase 6 step 1): a real click on a login field, the native menu.
@@ -25,6 +28,7 @@ pub mod pagefs;
 // File > Sign In with Passkey: a visible Chrome for the passkey, then that site's cookies only.
 pub mod passkey;
 pub mod pagemenu;
+pub mod pinch;
 pub mod pagetools;
 pub mod popup;
 pub mod qr;

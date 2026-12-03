@@ -825,6 +825,7 @@ const ATTACK_JS: &str = r#"
     ["toggle_reader", { id: victim }],
     ["reopen_closed_tab", {}],
     ["suggest", { query: "a" }],
+    ["copy_calc", { query: "2+3" }],
     ["web_suggest", { query: "cats", tab: null }],
     ["web_suggest_setting", { choice: true }],
     ["list_history", { query: null }],
@@ -855,6 +856,7 @@ const ATTACK_JS: &str = r#"
     ["list_downloads", {}],
     ["show_download", { id: 1 }],
     ["open_download", { id: 1 }],
+    ["drag_download", { id: 1 }],
     ["cancel_download", { id: 1 }],
     ["retry_download", { id: 1 }],
     ["delete_download", { id: 1 }],
@@ -1208,6 +1210,7 @@ const ATTACKED: &[&str] = &[
     "reset_zoom",
     "toggle_reader",
     "suggest",
+    "copy_calc",
     "web_suggest",
     "web_suggest_setting",
     "get_settings",
@@ -1241,6 +1244,7 @@ const ATTACKED: &[&str] = &[
     "list_downloads",
     "show_download",
     "open_download",
+    "drag_download",
     "cancel_download",
     "retry_download",
     "delete_download",
@@ -1971,6 +1975,7 @@ impl Run {
             ("print", "CmdOrCtrl+P"),
             ("save_page", "CmdOrCtrl+S"), // Chrome's Save Page As (QoL batch D, not in STUDY.md)
             ("bookmark", "CmdOrCtrl+D"),
+            ("bookmark_all", "CmdOrCtrl+Shift+D"), // G4: Bookmark All Tabs
             ("history", "CmdOrCtrl+Y"),
             ("sidebar", "CmdOrCtrl+Shift+L"),
         ];
@@ -12719,6 +12724,15 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only the QoL 4 lines (IRON_ONLY_QOL4=1): calculator, pinch zoom, translate item, Bookmark All Tabs, bookmarks HTML, drag out. Hidden.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_QOL4").is_some() {
+            run.qol4_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the Reader lines (IRON_ONLY_READER=1). Hidden.
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_READER").is_some() {
@@ -22544,7 +22558,7 @@ impl Run {
         let r = self.basics_print();
         self.report("basics: the print operation's view has a size", r);
         let r = self.basics_shortcuts();
-        self.report("basics: Cmd+D bookmarks and unbookmarks, Cmd+Y shows History, Cmd+Shift+L toggles the sidebar", r);
+        self.report("basics: Cmd+D bookmarks, a second Cmd+D opens the card and keeps it, Remove on the card removes it, Cmd+Y shows History, Cmd+Shift+L toggles the sidebar", r);
         let r = self.qol_back_keys();
         self.report("qol: Cmd+[ goes back and Cmd+] forward through the navigation check; Cmd+] with nothing ahead does nothing", r);
         let r = self.qol_tab_keys();
@@ -23514,8 +23528,12 @@ impl Run {
         sleep(Duration::from_millis(500)); // the chrome learns the committed address
         crate::menu::run(&self.app, "bookmark")?;
         let added = wait(marked);
+        // Since the star card, a second Cmd+D opens the card (the bookmark stays); Remove on the card removes it.
         crate::menu::run(&self.app, "bookmark")?;
-        let removed = wait(|| !marked());
+        sleep(Duration::from_millis(500));
+        let kept = marked();
+        let row = db.run(crate::bookmarks::list).unwrap_or_default().into_iter().find(|b| b.url == url);
+        let removed = row.is_some_and(|b| crate::card_remove(&self.app, id, b.id).is_ok()) && wait(|| !marked());
         crate::menu::run(&self.app, "history")?;
         let history = wait(|| self.chrome_read("document.querySelector('aside .seg .on')?.textContent ?? 'none'").is_ok_and(|s| s == "History"));
         crate::menu::run(&self.app, "sidebar")?;
@@ -23524,10 +23542,10 @@ impl Run {
         let open = wait(|| self.chrome_read(SIDEBAR_STATE).is_ok_and(|s| s == "open"));
         crate::menu::run(&self.app, "sidebar")?;
         let _ = tabs::close(&self.app, id);
-        if added && removed && history && closed && open {
-            Ok("bookmark added then removed, History pane shown, sidebar closed then opened".into())
+        if added && kept && removed && history && closed && open {
+            Ok("bookmark added, kept by a second press, removed by the card, History pane shown, sidebar closed then opened".into())
         } else {
-            Err(format!("added {added}, removed {removed}, history {history}, sidebar closed {closed}, reopened {open}"))
+            Err(format!("added {added}, kept by the second press {kept}, removed {removed}, history {history}, sidebar closed {closed}, reopened {open}"))
         }
     }
 }
@@ -24548,6 +24566,10 @@ mod qol2_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_reader.rs"]
 mod reader_group;
+// ---- QoL 4 (IRON_ONLY_QOL4), in selftest_qol4.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_qol4.rs"]
+mod qol4_group;
 // ---- QoL 3 (IRON_ONLY_QOL3), in selftest_qol3.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_qol3.rs"]

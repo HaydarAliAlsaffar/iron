@@ -60,13 +60,34 @@
   }
 
   // Every action sends only the row id; Rust looks up the file or address itself.
-  async function act(cmd: 'show_download' | 'open_download' | 'cancel_download' | 'retry_download' | 'delete_download' | 'clear_downloads', id = 0) {
+  async function act(cmd: 'show_download' | 'open_download' | 'drag_download' | 'cancel_download' | 'retry_download' | 'delete_download' | 'clear_downloads', id = 0) {
     try {
       await invoke(cmd, cmd === 'clear_downloads' ? {} : { id });
       error = '';
     } catch (e) {
       error = String(e);
     }
+  }
+
+  // Drag a finished file out of the list into Finder or another app: a press and a short move starts a native drag
+  // in Rust (by row id only). A file with an unanswered warning cannot be dragged.
+  let press: { id: number; x: number; y: number } | null = null;
+  function canDrag(r: Download): boolean {
+    return r.state === 'done' && !(r.risky && !isKept(r));
+  }
+  function pressRow(e: MouseEvent, r: Download) {
+    press = e.button === 0 && canDrag(r) && !(e.target as HTMLElement).closest('button') ? { id: r.id, x: e.clientX, y: e.clientY } : null;
+  }
+  function moveRow(e: MouseEvent) {
+    if (!press) return;
+    if (!(e.buttons & 1)) {
+      press = null;
+      return;
+    }
+    if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < 6) return;
+    const id = press.id;
+    press = null;
+    act('drag_download', id);
   }
 
   function running(r: Download): string {
@@ -97,7 +118,8 @@
   {/if}
   <ul class="list">
     {#each shown as r (r.id)}
-      <li>
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions (a mouse-only drag; Open and Show are the keyboard way) -->
+      <li class:drag={canDrag(r)} onmousedown={(e) => pressRow(e, r)} onmousemove={moveRow} onmouseup={() => (press = null)}>
         <div class="row">
           <span class="t">{r.name}</span>
           <span class="u">{r.state === 'running' ? running(r) : (LABELS[r.state] ?? r.state)}{r.bytes ? ` · ${size(r.bytes)}` : ''} · {hostOf(r.url)}</span>
@@ -129,6 +151,7 @@
   .bar input { flex: 1; margin: 0; }
   .warn { flex-basis: 100%; order: 3; margin: 0; padding: 0 0 4px; font-size: 12px; color: var(--danger, #c0392b); }
   li { flex-wrap: wrap; }
+  li.drag { cursor: grab; user-select: none; }
   .show { flex: none; height: 24px; padding: 0 8px; font-size: 12px; color: var(--accent); }
   progress { width: 100%; height: 4px; margin-top: 4px; accent-color: var(--accent); }
 </style>

@@ -1067,3 +1067,22 @@ Hidden selftest group: IRON_ONLY_QOL3 (menus, view source, its page menu item, D
 - **tabs.rs.** `Tab.reader` is 0 (nothing), 1 (the Reader button shows) or 2 (this tab is a reader view). The page-finished hook runs `CHECK_JS` once for web pages and sets 1 if the tab did not commit meanwhile. `reader_toggle` leaves if the shown tab is a reader view, else reads the page and, off the main thread, calls `open_reader`. `open_text_tab` is the part shared with View Source. `reader_leave` closes the reader tab and shows the page it came from.
 - **menu.rs, main.rs, App.svelte.** View > Reader (Cmd+Alt+R), the command `toggle_reader`, and the book button in the address bar (filled while in the reader).
 - **mac.rs.** The event monitor lets Esc go to `reader::esc` when the keyboard is in a page.
+
+## Comfort batch 4 (03/12/26)
+
+### calc.rs (new)
+The address bar calculator. A small recursive-descent parser: `expr` adds and subtracts, `term` multiplies, divides and takes the remainder, `unary` handles a leading minus, `power` does `^` (to the right, so 2^3^2 is 2^9), `atom` is a number or a bracket. Plain words: the text must be ASCII, at most 200 characters, nested at most 32 deep, and the answer must be a finite number from at least one operation (so "7" and "3.14" give nothing, and so do "1/0", "2+" and "9^9^9"). `answer` shows whole numbers as they are and others to 10 decimals with the zeros cut. It runs only when `suggest::run` is asked, never in the background.
+
+### bmhtml.rs and bmtools.rs (new)
+`bmhtml::export` turns the folders and bookmarks into a Netscape bookmarks file (one `<DL>` per folder). Every title, folder name and address is escaped (`<`, `>`, `&`, both quotes), so a title like `<script>` is only text in the file. `bmhtml::parse` reads such a file with a small scanner that looks only at `<H3>` (a folder), `<DL>` and `</DL>` (nesting) and `<A HREF>` (a bookmark); everything else is skipped. It decodes the usual entities, and stops at 50,000 bookmarks, 5,000 folders or 32 levels. `bmtools.rs` holds the three menu actions. `all_tabs` (Cmd+Shift+D) feeds the open web tabs to `bookmarks::add_batch` as one new folder named "Tabs DD-MM-YY". `export` builds the file and shows the Save sheet (`mac/pagetools::save_bookmarks`, temporary file then rename, no web safety mark). `import_file` reads a regular file of at most 16 MB (opened without blocking, so a named pipe cannot hang it) and uses `add_batch` as the Brave import does. All three are menu items with no command, so a page or Claude cannot press them.
+
+### mac/pinch.rs (new)
+Trackpad pinch. `magnifyWithEvent:` is added to wry's view class from `pagemenu::ensure_hook`. It reads the event's `magnification` and `phase`, finds the tab of the view, and `feed` turns every 0.2 of pinch into one `zoom_in` or `zoom_out` (at most 3 per event; the leftover stays inside one gesture and is dropped when a new one begins). Only the shown tab zooms. The site store (`sitezoom.rs`) and the Zoom pill follow because it uses the same functions as Cmd+plus. It runs only while fingers pinch.
+
+### mac/dragout.rs (new) and `drag_download`
+Dragging a finished download out of the list. The list (in the popover) sees a press and 6 pixels of movement on a finished row and calls `drag_download` with the row id. `downloads::drag_source` runs the same checks as Open, then `mac/dragout::begin` makes an NSDraggingItem for the file's address (with the file's icon), a drag event at the pointer, and starts a session on the asking view with a small source class that allows Copy only. Finder copies the file; the original stays. In the selftest the native session is not started: `DRAGGED` counts the call instead.
+
+### Page menu: Translate Page with Claude
+`pagemenu::add_dev_items` adds "Translate Page with Claude" above "View Page Source". Choosing it, for the shown tab only, runs the View menu's own translate action.
+
+Hidden selftest group: IRON_ONLY_QOL4 (calculator rows, pinch steps and the stored site zoom, the translate item and its question, Bookmark All Tabs, HTML export and import, the drag-out file id checks).

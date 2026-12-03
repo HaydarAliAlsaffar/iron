@@ -67,6 +67,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ("print", "Print\u{2026}", "CmdOrCtrl+P", true),
     ("save_page", "Save Page As\u{2026}", "CmdOrCtrl+S", true),
     ("bookmark", "Bookmark This Page", "CmdOrCtrl+D", true),
+    // G4: every open tab into a new dated folder (bmtools.rs).
+    ("bookmark_all", "Bookmark All Tabs\u{2026}", "CmdOrCtrl+Shift+D", true),
     ("history", "Show History", "CmdOrCtrl+Y", true),
     ("sidebar", "Toggle Sidebar", "CmdOrCtrl+Shift+L", true),
     // QoL 3: Cmd+Alt+I tells Ali how to open Safari's Web Inspector (mac/devtools.rs). Cmd+Alt+U shows the page's source.
@@ -77,6 +79,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
 ];
 
 pub const DARK_PAGES: &str = "dark_pages";
+/// File > Export Bookmarks and Import Bookmarks from HTML (bmtools.rs). No shortcut: only Ali's click reaches them.
+#[cfg(target_os = "macos")]
+pub const BM_EXPORT: &str = "bm_export";
+#[cfg(target_os = "macos")]
+pub const BM_IMPORT: &str = "bm_import";
 /// View > Always Show Bookmarks Bar (bmbar.rs). Off by default.
 pub const BMBAR: &str = "bmbar";
 /// View > Developer Tools: lets Safari's Develop menu attach to every tab (mac/devtools.rs). Off at every start.
@@ -203,7 +210,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         // toggleFullScreen: with Ctrl+Cmd+F (muda's own key for it). Zoom and full screen stay two things.
         view.append(&PredefinedMenuItem::fullscreen(app, Some("Enter Full Screen"))?)?;
         // Disabled until a web page is shown (`sync_clear_site` turns it on and off).
-        view.append(&MenuItem::with_id(app, TRANSLATE_PAGE, "Translate Page\u{2026}", false, None::<&str>)?)?;
+        view.append(&MenuItem::with_id(app, TRANSLATE_PAGE, "Translate Page with Claude", false, None::<&str>)?)?;
         #[cfg(target_os = "macos")]
         view.append(&MenuItem::with_id(app, PIP_PAGE, "Picture in Picture", true, None::<&str>)?)?;
         #[cfg(target_os = "macos")]
@@ -246,7 +253,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &PredefinedMenuItem::bring_all_to_front(app, None)?,
         ],
     )?;
-    let file = submenu(app, "File", &["new_window", "new_tab", "open_file", "reopen_tab", "close_tab", "close_window", "focus_address", "focus_address_k", "bookmark", "print", "save_page"])?;
+    let file = submenu(app, "File", &["new_window", "new_tab", "open_file", "reopen_tab", "close_tab", "close_window", "focus_address", "focus_address_k", "bookmark", "bookmark_all", "print", "save_page"])?;
     #[cfg(target_os = "macos")]
     {
         file.append(&MenuItem::with_id(app, SHOT_PAGE, "Take Screenshot\u{2026}", true, None::<&str>)?)?;
@@ -259,6 +266,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     {
         file.append(&sep()?)?;
         file.append(&MenuItem::with_id(app, crate::brave::MENU_ID, "Import from Brave\u{2026}", true, None::<&str>)?)?;
+        file.append(&MenuItem::with_id(app, BM_EXPORT, "Export Bookmarks\u{2026}", true, None::<&str>)?)?;
+        file.append(&MenuItem::with_id(app, BM_IMPORT, "Import Bookmarks from HTML\u{2026}", true, None::<&str>)?)?;
         // Only Ali's click reaches it (no shortcut, no command, no agent tool, no page).
         file.append(&MenuItem::with_id(app, crate::mac::passkey::MENU_ID, "Sign In with Passkey\u{2026}", true, None::<&str>)?)?;
         // Only Ali's click reaches these two (no shortcut, no command, no agent tool).
@@ -1489,6 +1498,11 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         "open_file" => open_file_panel(app),
         "view_source" => tabs::view_source(app),
         "reader" => tabs::reader_toggle(app, None),
+        "bookmark_all" => crate::bmtools::bookmark_all(app),
+        #[cfg(target_os = "macos")]
+        BM_EXPORT => crate::bmtools::export(app),
+        #[cfg(target_os = "macos")]
+        BM_IMPORT => crate::bmtools::import(app),
         "inspect" => inspect_note(app),
         #[cfg(target_os = "macos")]
         PIP_PAGE => tabs::picture_in_picture(app, None),
@@ -1505,7 +1519,13 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         QR_PAGE => app.emit_to(CHROME, "show-qr", ()).map_err(|e| e.to_string()),
         // The chrome opens the sidebar and asks through the usual claude_ask, so the page text goes in `<page>`.
         #[cfg(target_os = "macos")]
-        TRANSLATE_PAGE => app.emit_to(CHROME, "translate-page", crate::claude::translate_question(&preferred_language())).map_err(|e| e.to_string()),
+        TRANSLATE_PAGE => {
+            // The page menu item has no enabled state, so the View item's rule (a web page is shown) is checked here.
+            if site_in(&tabs::snapshot(app)).is_none() {
+                return Ok(());
+            }
+            app.emit_to(CHROME, "translate-page", crate::claude::translate_question(&preferred_language())).map_err(|e| e.to_string())
+        }
         // These four are only asks to the chrome, which owns the sidebar, the bookmark star and the find bar.
         "bookmark" => app.emit_to(CHROME, "toggle-bookmark", ()).map_err(|e| e.to_string()),
         "history" => app.emit_to(CHROME, "show-history", ()).map_err(|e| e.to_string()),

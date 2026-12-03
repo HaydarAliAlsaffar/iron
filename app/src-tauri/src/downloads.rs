@@ -1329,6 +1329,37 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<(), String> {
     }
 }
 
+/// The file of finished row `id` for a drag out of the list (F5): the same checks as Open (own folder, same
+/// inode and birth time, recorded size, not written since, still quarantined). Off the main thread.
+pub fn drag_source<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<PathBuf, String> {
+    let f = finished_row(app, id)?;
+    check_finished(&f)?;
+    Ok(f.path)
+}
+
+/// Counts drags that passed the checks (selftest; no native session is started there).
+#[cfg(feature = "selftest")]
+pub static DRAGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Start dragging finished download `id` out of the view `label` (a native copy-only drag). By row id only.
+pub fn drag_out(app: &AppHandle, label: &str, id: i64) -> Result<(), String> {
+    let path = drag_source(app, id)?;
+    #[cfg(feature = "selftest")]
+    {
+        let _ = (label, path);
+        DRAGGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    #[cfg(all(not(feature = "selftest"), target_os = "macos"))]
+    return crate::mac::dragout::start(app, label, path);
+    // shortcut: no drag out on Windows yet (2c).
+    #[cfg(all(not(feature = "selftest"), not(target_os = "macos")))]
+    {
+        let _ = (label, path);
+        Err("not supported on this system yet".into())
+    }
+}
+
 /// Cancel running download `id` (the downloads list). The same end as a Cancel at the Save panel: the
 /// row is marked `cancelled` first (a restart then deletes only this row's exact staging file), the
 /// answer is Cancel, and the end (mac/dlctl.rs, once WebKit stopped) removes the staging file. The row stays as

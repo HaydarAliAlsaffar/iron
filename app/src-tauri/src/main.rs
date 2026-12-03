@@ -8,6 +8,9 @@ mod agent_dev;
 mod agent_tools;
 mod applinks;
 mod bmbar;
+mod bmhtml;
+mod bmtools;
+mod calc;
 mod bookmarks;
 mod borrow;
 #[cfg(target_os = "macos")]
@@ -256,6 +259,20 @@ async fn suggest(webview: Webview, query: String) -> Result<Vec<suggest::Suggest
     ipc_guard::guard(&webview)?;
     check_query(&query)?;
     suggest::run(webview.app_handle(), &query)
+}
+
+/// The calculator row was chosen (B7): work the typed sum out again here (the chrome's answer is never trusted)
+/// and put the result on the clipboard. Chrome only.
+#[tauri::command]
+async fn copy_calc(webview: Webview, query: String) -> Result<String, String> {
+    ipc_guard::guard(&webview)?;
+    check_query(&query)?;
+    let r = calc::answer(&query).ok_or("not a sum")?;
+    #[cfg(target_os = "macos")]
+    if !mac::pagemenu::pasteboard_set(&r) {
+        return Err("could not copy".into());
+    }
+    Ok(r)
 }
 
 /// Search suggestions from the search engine (websuggest.rs). Chrome only. `tab` is the tab the chrome
@@ -700,6 +717,14 @@ async fn open_download(webview: Webview, id: i64) -> Result<(), String> {
     ipc_guard::guard_ui(&webview)?;
     check_id(id)?;
     downloads::open(webview.app_handle(), id)
+}
+
+/// Drag a finished download out of the list into Finder or another app, by its id (never by a path).
+#[tauri::command]
+async fn drag_download(webview: Webview, id: i64) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    check_id(id)?;
+    downloads::drag_out(webview.app_handle(), webview.label(), id)
 }
 
 /// Cancel a running download, by id.
@@ -1238,7 +1263,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
-            storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
+            copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply
@@ -1335,6 +1360,8 @@ fn main() {
             #[cfg(target_os = "macos")]
             sleep::start(app.handle(), &dir);
             bmbar::start(&dir);
+            #[cfg(target_os = "macos")]
+            mac::pinch::start(&dir);
             downloads::ask_start(&dir);
             websuggest::start(&dir);
             // The user scripts and CSS folder (none installed: nothing is added to any tab).

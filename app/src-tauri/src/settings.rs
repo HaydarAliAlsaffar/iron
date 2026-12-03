@@ -16,6 +16,18 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggest: Option<&'static str>,
     pub bmbar: bool,
+    /// Pinch to zoom pages (Mac only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinch: Option<bool>,
+}
+
+#[cfg(target_os = "macos")]
+fn pinch_on() -> bool {
+    crate::mac::pinch::is_on()
+}
+#[cfg(not(target_os = "macos"))]
+fn pinch_on() -> bool {
+    false
 }
 
 pub fn get() -> Settings {
@@ -26,6 +38,7 @@ pub fn get() -> Settings {
         ask: mac.then(crate::downloads::ask_on),
         suggest: mac.then(crate::websuggest::state_name),
         bmbar: crate::bmbar::is_on(),
+        pinch: mac.then(pinch_on),
     }
 }
 
@@ -37,6 +50,8 @@ pub fn set(app: &AppHandle, name: &str, on: bool) -> Result<(), String> {
             crate::menu::sync_bmbar(app);
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        "pinch" => crate::mac::pinch::set(app, on),
         "dark" => {
             crate::dark::set_enabled(app, on)?;
             crate::menu::sync_dark(app);

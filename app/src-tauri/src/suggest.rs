@@ -192,6 +192,12 @@ pub fn run(app: &AppHandle, query: &str) -> Result<Vec<Suggestion>, String> {
         out.insert(0, Suggestion { kind: "search", title: format!("Search {} for {}", e.name, e.query), url: e.url.to_string(), tab_id: None, id: None });
         out.truncate(MAX_RESULTS);
     }
+    // A sum: the answer is the top row. Choosing it copies the answer (App.svelte); Enter on the typed text still searches.
+    if let Some(r) = crate::calc::answer(query) {
+        // `url` is the sum the row was made from; choosing the row sends it back to `copy_calc`.
+        out.insert(0, Suggestion { kind: "calc", title: format!("= {r}"), url: query.trim().to_string(), tab_id: None, id: None });
+        out.truncate(MAX_RESULTS);
+    }
     Ok(out)
 }
 
