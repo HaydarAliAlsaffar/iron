@@ -227,13 +227,7 @@ pub struct Downloads {
     stopping: Mutex<Vec<i64>>,
     /// The latest progress of each running download (sent with every `downloads-changed`).
     progress: Mutex<Vec<Progress>>,
-    /// The disk identity (device, inode) of each file finished in this run, by row id (newest last).
-    /// Open refuses a file whose identity changed. Memory only, so older rows have none.
-    files: Mutex<Vec<(i64, (u64, u64))>>,
 }
-
-/// Finished files whose identity is remembered at most.
-const MAX_IDENTITIES: usize = 256;
 
 /// Bytes so far of one running download. `total` is -1 while the size is not known.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -283,7 +277,7 @@ struct Asks {
 
 impl Downloads {
     pub fn new(dir: Option<PathBuf>, staging: Option<PathBuf>) -> Self {
-        Self { dirs: dir.zip(staging), inner: Mutex::default(), asks: Mutex::default(), stopping: Mutex::default(), progress: Mutex::default(), files: Mutex::default() }
+        Self { dirs: dir.zip(staging), inner: Mutex::default(), asks: Mutex::default(), stopping: Mutex::default(), progress: Mutex::default() }
     }
 
     #[cfg(feature = "selftest")]
@@ -724,7 +718,45 @@ pub fn verify(dir: &Path, path: &Path) -> io::Result<u64> {
 /// copies into a new file instead, made with the same no-follow exclusive create, and that
 /// file gets quarantine before any content is written. `link: false` forces the copy (tests).
 pub fn publish(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Result<PathBuf> {
+    publish_with_id(staged, dir, name, link).map(|(p, _)| p)
+}
+
+/// The identity of a file from its metadata: (inode, birth time in nanoseconds). The device number is
+/// not used: it changes when an external disk is remounted. A swapped-in file has a new birth time even
+/// if it reuses the inode. None when either cannot be read (the row then records NO_ID).
+fn id_of(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    // shortcut: Windows has no inode here; it needs a real identity (file index + creation time)
+    // before quarantine is turned on there, or every Windows row would be NO_ID and refused (2c).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let born = m.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        Some((m.ino(), u64::try_from(born).ok()?))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+/// The identity of an open file: the handle itself, so nothing can be swapped between the look and the answer.
+fn handle_id(f: &File) -> Option<(u64, u64)> {
+    f.metadata().ok().and_then(|m| id_of(&m))
+}
+
+/// `publish`, also returning the identity of the published file, taken from a handle: the staged
+/// file's (opened without following links, before the hard link: a link is the same inode) or, for a
+/// copy, the new destination file's. None means it could not be taken (the row then records that).
+fn publish_with_id(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Result<(PathBuf, Option<(u64, u64)>)> {
     if link {
+        // The staged handle stays open across the link; then the target is opened without following
+        // links and must be the very same file, else the row records NO_ID.
+        #[cfg(unix)]
+        let held = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | libc::O_NONBLOCK).open(staged).ok()
+        };
         for n in 1..=MAX_NUMBER {
             let target = dir.join(numbered(name, n));
             match std::fs::hard_link(staged, &target) {
@@ -733,7 +765,16 @@ pub fn publish(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Result<
                     if let Err(e) = std::fs::remove_file(staged) {
                         eprintln!("download: staging link not removed: {e}");
                     }
-                    return Ok(target);
+                    #[cfg(unix)]
+                    let id = {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let seen = held.as_ref().and_then(handle_id);
+                        let there = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | libc::O_NONBLOCK).open(&target).ok().and_then(|f| handle_id(&f));
+                        if seen.is_some() && seen == there { seen } else { None }
+                    };
+                    #[cfg(not(unix))]
+                    let id = None;
+                    return Ok((target, id));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) if cross_device(&e) => break,
@@ -752,8 +793,9 @@ pub fn publish(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Result<
         let _ = std::fs::remove_file(&target);
         return Err(e);
     }
+    let id = handle_id(&out);
     std::fs::remove_file(staged)?;
-    Ok(target)
+    Ok((target, id))
 }
 
 fn cross_device(e: &io::Error) -> bool {
@@ -776,11 +818,36 @@ fn insert(c: &Connection, url: &str, path: &Path, at_ms: i64) -> rusqlite::Resul
     Ok(c.last_insert_rowid())
 }
 
-fn finish_row(c: &Connection, id: i64, state: &str, path: &Path, bytes: u64, at_ms: i64) -> rusqlite::Result<usize> {
+/// The row's `done` (or other end) state and the file's disk identity are written in ONE update, so a
+/// done row never exists without it. Pass None for a state with no published file.
+fn finish_row(c: &Connection, id: i64, state: &str, path: &Path, bytes: u64, at_ms: i64, ident: Option<(u64, u64)>) -> rusqlite::Result<usize> {
+    // u64 stored as i64 bit for bit (SQLite integers are signed); `ident_of` turns it back.
+    // A done or recovered row always has an id. If none could be taken, NO_ID is stored: no file has
+    // inode 0, so Open, Show in Finder and Delete refuse that row. Only a row made before the
+    // migration is NULL (old rules).
+    let ident = if ident.is_none() && matches!(state, "done" | "recovered") { Some(NO_ID) } else { ident };
+    let (ino, birth) = ident.map_or((None, None), |(i, b)| (Some(i as i64), Some(b as i64)));
     c.execute(
-        "UPDATE downloads SET state = ?2, path = ?3, bytes = ?4, finished_ms = ?5 WHERE id = ?1",
-        params![id, state, path.to_string_lossy(), bytes as i64, at_ms],
+        "UPDATE downloads SET state = ?2, path = ?3, bytes = ?4, finished_ms = ?5, file_ino = ?6, file_birth = ?7 WHERE id = ?1",
+        params![id, state, path.to_string_lossy(), bytes as i64, at_ms, ino, birth],
     )
+}
+
+/// Stored when a published file's identity could not be taken, or a row is half NULL (inode 0 is never a real file).
+const NO_ID: (u64, u64) = (0, 0);
+
+/// The identity stored in a row. Both columns must be there; an old row (NULL) has none.
+/// Both NULL = a row from before the migration (None: old rules). Only one NULL is damage: NO_ID, refused.
+fn ident_of(ino: Option<i64>, birth: Option<i64>) -> Option<(u64, u64)> {
+    match (ino, birth) {
+        (None, None) => None,
+        (Some(i), Some(b)) => Some((i as u64, b as u64)),
+        _ => Some(NO_ID),
+    }
+}
+
+fn stored_identity(c: &Connection, id: i64) -> rusqlite::Result<Option<(u64, u64)>> {
+    c.query_row("SELECT file_ino, file_birth FROM downloads WHERE id = ?1", [id], |r| Ok(ident_of(r.get(0)?, r.get(1)?)))
 }
 
 fn row_of(c: &Connection, id: i64) -> rusqlite::Result<Option<(String, String)>> {
@@ -1034,7 +1101,7 @@ fn end(app: &AppHandle, running: Option<Running>, success: bool) {
             let _ = settle(&dir, &staging, &r, false, &r.name);
             let _ = app.state::<crate::db::Db>().run(|c| {
                 if stopped {
-                    finish_row(c, r.id, "stopped", &r.staged, 0, crate::db::now_ms())
+                    finish_row(c, r.id, "stopped", &r.staged, 0, crate::db::now_ms(), None)
                 } else {
                     c.execute("DELETE FROM downloads WHERE id = ?1", [r.id])
                 }
@@ -1051,7 +1118,7 @@ fn end(app: &AppHandle, running: Option<Running>, success: bool) {
         if !control("nofallback") {
             targets.push((dir.clone(), r.name.clone()));
         }
-        let mut out = ("kept", r.staged.clone(), 0);
+        let mut out = ("kept", r.staged.clone(), 0, None);
         if !success {
             out = settle(&dir, &staging, &r, false, &r.name);
         } else {
@@ -1062,20 +1129,10 @@ fn end(app: &AppHandle, running: Option<Running>, success: bool) {
                 }
             }
         }
-        let (state, path, bytes) = out;
+        let (state, path, bytes, found) = out;
         let state = if stopped && state == "failed" { "stopped" } else { state };
-        // The identity is kept before the row says done, so Open never sees a done row without it.
-        if state == "done" {
-            if let Some(found) = identity(&path) {
-                let st = app.state::<Downloads>();
-                let mut files = st.files.lock().unwrap_or_else(|e| e.into_inner());
-                if files.len() >= MAX_IDENTITIES {
-                    files.remove(0);
-                }
-                files.push((r.id, found));
-            }
-        }
-        let _ = app.state::<crate::db::Db>().run(|c| finish_row(c, r.id, state, &path, bytes, crate::db::now_ms()));
+        // The identity (taken from the publish handle) goes into the same update that says done.
+        let _ = app.state::<crate::db::Db>().run(|c| finish_row(c, r.id, state, &path, bytes, crate::db::now_ms(), found));
         changed(&app);
     });
 }
@@ -1101,15 +1158,15 @@ fn recover_files(c: &Connection, dir: &Path, staging: &Path) -> rusqlite::Result
             continue;
         }
         if !there {
-            finish_row(c, id, "failed", &staged, 0, crate::db::now_ms())?;
+            finish_row(c, id, "failed", &staged, 0, crate::db::now_ms(), None)?;
             continue;
         }
         let name = clean_name(unstaged_name(&staged.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
         let r = Running { url: String::new(), id, staged, name: name.clone() };
-        let (state, path, bytes) = settle(dir, staging, &r, true, &name);
+        let (state, path, bytes, found) = settle(dir, staging, &r, true, &name);
         // A file from a download that never reported its end may be cut short: say so.
         let state = if was == "running" && state == "done" { "recovered" } else { state };
-        finish_row(c, id, state, &path, bytes, crate::db::now_ms())?;
+        finish_row(c, id, state, &path, bytes, crate::db::now_ms(), found)?;
     }
     Ok(())
 }
@@ -1117,32 +1174,32 @@ fn recover_files(c: &Connection, dir: &Path, staging: &Path) -> rusqlite::Result
 // What a finished download ends as, where its file is, and its size. It is published into `dir`
 // as `name` (the downloads folder and the site's name, or what Ali picked at the Save panel).
 // "kept": the file is good but could not be moved; it stays in staging (never deleted for that).
-fn settle(dir: &Path, staging: &Path, r: &Running, success: bool, name: &str) -> (&'static str, PathBuf, u64) {
+fn settle(dir: &Path, staging: &Path, r: &Running, success: bool, name: &str) -> (&'static str, PathBuf, u64, Option<(u64, u64)>) {
     let staged = r.staged.clone();
     let checked = verify(staging, &staged);
     if !success {
         if checked.is_ok() {
             let _ = std::fs::remove_file(&staged);
         }
-        return ("failed", staged, 0);
+        return ("failed", staged, 0, None);
     }
     let bytes = match checked {
         Ok(b) => b,
         Err(e) => {
             eprintln!("download: finished file failed the check: {e}");
-            return ("blocked", staged, 0);
+            return ("blocked", staged, 0, None);
         }
     };
     // Fail closed: a file that cannot be quarantined stays in staging and is never shown.
     if let Err(e) = quarantine(&staged) {
         eprintln!("download: quarantine not set: {e}");
-        return ("no-quarantine", staged, bytes);
+        return ("no-quarantine", staged, bytes, None);
     }
-    match publish(&staged, dir, name, true) {
-        Ok(path) => ("done", path, bytes),
+    match publish_with_id(&staged, dir, name, true) {
+        Ok((path, id)) => ("done", path, bytes, id),
         Err(e) => {
             eprintln!("download: could not move into {}: {e}", dir.display());
-            ("kept", staged, bytes)
+            ("kept", staged, bytes, None)
         }
     }
 }
@@ -1165,8 +1222,8 @@ fn quarantine(path: &Path) -> Result<(), String> {
     }
 }
 
-/// What Iron recorded about a finished download: its path, size, end time, and (when finished in this
-/// run) its disk identity.
+/// What Iron recorded about a finished download: its path, size, end time, and (when the row
+/// has one) its disk identity.
 struct Finished {
     path: PathBuf,
     bytes: i64,
@@ -1182,17 +1239,16 @@ fn finished_row<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<Finished, Str
 /// `finished_row` for any of the given states (Delete also takes a `recovered` row).
 fn finished_row_in<R: Runtime>(app: &AppHandle<R>, id: i64, states: &[&str]) -> Result<Finished, String> {
     let row = app.state::<crate::db::Db>().run(|c| {
-        let mut stmt = c.prepare("SELECT path, state, bytes, finished_ms FROM downloads WHERE id = ?1")?;
-        let mut rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)))?;
+        let mut stmt = c.prepare("SELECT path, state, bytes, finished_ms, file_ino, file_birth FROM downloads WHERE id = ?1")?;
+        let mut rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, ident_of(r.get(4)?, r.get(5)?))))?;
         rows.next().transpose()
     })?;
-    let (path, state, bytes, finished_ms) = row.ok_or("no such download")?;
+    let (path, state, bytes, finished_ms, identity) = row.ok_or("no such download")?;
     if !states.contains(&state.as_str()) {
         return Err("this download is not finished".into());
     }
     let st = app.state::<Downloads>();
     st.dirs.as_ref().ok_or("downloads folder not available")?;
-    let identity = st.files.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(i, _)| *i == id).map(|(_, f)| *f);
     Ok(Finished { path: PathBuf::from(path), bytes, finished_ms, identity })
 }
 
@@ -1212,13 +1268,17 @@ fn check_finished_with(f: &Finished, quarantine: bool) -> Result<Option<(u64, u6
     verify(&folder, &f.path).map_err(|_| gone())?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&f.path).map_err(|_| gone())?;
         let meta = file.metadata().map_err(|_| gone())?;
         if !meta.file_type().is_file() {
             return Err(gone());
         }
-        if f.identity.is_some_and(|known| known != (meta.dev(), meta.ino())) {
+        if f.identity == Some(NO_ID) {
+            return Err("this download has no recorded file id".into());
+        }
+        let found = id_of(&meta);
+        if f.identity.is_some_and(|known| Some(known) != found) {
             return Err("the file was replaced after it was downloaded".into());
         }
         let changed_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
@@ -1229,26 +1289,16 @@ fn check_finished_with(f: &Finished, quarantine: bool) -> Result<Option<(u64, u6
         if quarantine && !crate::mac::has_quarantine(&file) {
             return Err("the file lost its macOS safety flag".into());
         }
-        Ok(Some((meta.dev(), meta.ino())))
+        Ok(found)
     }
     // shortcut: no file checks on Windows yet (2c); Open is Mac only for now.
     #[cfg(not(unix))]
     Err("not supported on this system yet".into())
 }
 
-/// The disk identity (device, inode) of the file at `path` itself (a symlink is not followed).
-fn identity(path: &Path) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
-    }
-    // shortcut: no file identity on Windows yet (2c); Open is Mac only for now.
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+/// The identity (inode, birth time) of the file at `path` itself (a symlink is not followed).
+pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(path).ok().and_then(|m| id_of(&m))
 }
 
 /// Same size as recorded, and last written no later than when Iron finished it. Unknown means changed.
@@ -1375,6 +1425,15 @@ pub fn reveal<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<(), String> {
     let path = PathBuf::from(path);
     let (dir, _) = app.state::<Downloads>().dirs.clone().ok_or("downloads folder not available")?;
     verify(&dir, &path).map_err(|_| "the file is gone or was moved".to_string())?;
+    // A stored identity must match the file now (lstat, no follow). An old row has none and skips this.
+    if let Some(known) = app.state::<crate::db::Db>().run(|c| stored_identity(c, id))? {
+        if known == NO_ID {
+            return Err("this download has no recorded file id".into());
+        }
+        if identity(&path) != Some(known) {
+            return Err("the file was replaced after it was downloaded".into());
+        }
+    }
     #[cfg(feature = "selftest")]
     {
         REVEALED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1403,7 +1462,8 @@ pub fn trash(app: &AppHandle, id: i64) -> Result<(), String> {
     #[cfg(feature = "selftest")]
     TRASHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Right before the move: the name must still be the very file that passed the checks (lstat, no follow).
-    if identity(&path) != checked {
+    // No identity to compare means nothing proves it is the same file: refuse (fail closed).
+    if checked.is_none() || identity(&path) != checked {
         return Err("the file was replaced just now".into());
     }
     #[cfg(all(not(feature = "selftest"), target_os = "macos"))]
@@ -1464,7 +1524,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::create_dir(&staging).unwrap();
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE downloads (id INTEGER PRIMARY KEY, url TEXT NOT NULL, path TEXT NOT NULL, state TEXT NOT NULL, bytes INTEGER NOT NULL, started_ms INTEGER NOT NULL, finished_ms INTEGER);").unwrap();
+        c.execute_batch("CREATE TABLE downloads (id INTEGER PRIMARY KEY, url TEXT NOT NULL, path TEXT NOT NULL, state TEXT NOT NULL, bytes INTEGER NOT NULL, started_ms INTEGER NOT NULL, finished_ms INTEGER, file_ino INTEGER, file_birth INTEGER);").unwrap();
         (c, dir.canonicalize().unwrap(), staging.canonicalize().unwrap())
     }
 
@@ -1743,7 +1803,7 @@ mod tests {
         let f = |identity| Finished { path: path.clone(), bytes: 3, finished_ms: Some(i64::MAX), identity };
         // No quarantine on a test file: the good file stops at the last check.
         assert_eq!(check_finished(&f(identity(&path))).unwrap_err(), "the file lost its macOS safety flag");
-        assert!(check_finished(&f(Some((0, 0)))).unwrap_err().contains("replaced"));
+        assert!(check_finished(&f(Some((1, 1)))).unwrap_err().contains("replaced"));
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(t.0.join("other"), &path).unwrap();
         assert!(check_finished(&f(None)).unwrap_err().contains("gone"));
@@ -1878,10 +1938,102 @@ mod tests {
     fn rows_round_trip() {
         let c = crate::db::open(":memory:").unwrap();
         let id = insert(&c, "https://e.test/f", Path::new("/d/f.bin"), 5).unwrap();
-        finish_row(&c, id, "done", Path::new("/d/f.bin"), 42, 9).unwrap();
+        finish_row(&c, id, "done", Path::new("/d/f.bin"), 42, 9, None).unwrap();
         assert_eq!(row_of(&c, id).unwrap(), Some(("/d/f.bin".into(), "done".into())));
         assert_eq!(row_of(&c, id + 100).unwrap(), None);
         let rows = list(&c).unwrap();
         assert_eq!(rows, vec![Download { id, url: "https://e.test/f".into(), name: "f.bin".into(), state: "done".into(), bytes: 42, started_ms: 5, finished_ms: Some(9), risky: false }]);
     }
+
+    #[test]
+    fn identity_round_trips_u64_max() {
+        let c = crate::db::open(":memory:").unwrap();
+        let id = insert(&c, "https://e.test/f", Path::new("/d/f.bin"), 5).unwrap();
+        finish_row(&c, id, "done", Path::new("/d/f.bin"), 42, 9, Some((u64::MAX, 1 << 63))).unwrap();
+        assert_eq!(stored_identity(&c, id).unwrap(), Some((u64::MAX, 1 << 63)));
+    }
+
+    #[test]
+    fn done_row_has_identity_in_same_update() {
+        let c = crate::db::open(":memory:").unwrap();
+        let id = insert(&c, "https://e.test/f", Path::new("/d/f.bin"), 5).unwrap();
+        assert_eq!(stored_identity(&c, id).unwrap(), None, "a running row has none");
+        finish_row(&c, id, "done", Path::new("/d/f.bin"), 42, 9, Some((7, 8))).unwrap();
+        let state: String = c.query_row("SELECT state FROM downloads WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!((state.as_str(), stored_identity(&c, id).unwrap()), ("done", Some((7, 8))));
+        // Only a published file has an identity.
+        let id2 = insert(&c, "https://e.test/g", Path::new("/d/g.bin"), 5).unwrap();
+        finish_row(&c, id2, "failed", Path::new("/d/g.bin"), 0, 9, None).unwrap();
+        assert_eq!(stored_identity(&c, id2).unwrap(), None);
+    }
+
+    #[test]
+    fn null_identity_keeps_old_rules() {
+        let c = crate::db::open(":memory:").unwrap();
+        let id = insert(&c, "https://e.test/f", Path::new("/d/f.bin"), 5).unwrap();
+        c.execute("UPDATE downloads SET state = 'done' WHERE id = ?1", [id]).unwrap(); // a row from before the migration
+        assert_eq!(stored_identity(&c, id).unwrap(), None);
+        assert_eq!(ident_of(Some(1), None), Some(NO_ID), "half an identity is damage, refused");
+        assert_eq!(ident_of(None, Some(1)), Some(NO_ID));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_failure_row_is_refused_and_not_old() {
+        let c = crate::db::open(":memory:").unwrap();
+        let id = insert(&c, "https://e.test/f", Path::new("/d/f.bin"), 5).unwrap();
+        finish_row(&c, id, "done", Path::new("/d/f.bin"), 42, 9, None).unwrap();
+        let stored = stored_identity(&c, id).unwrap();
+        assert_eq!(stored, Some(NO_ID), "done with no id records the failure, not NULL");
+        let t = TempDir::new();
+        let path = t.0.join("f.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let f = Finished { path: path.clone(), bytes: 3, finished_ms: Some(i64::MAX), identity: stored };
+        assert!(check_finished_with(&f, false).unwrap_err().contains("no recorded file id"));
+        let r = finish_row(&c, id, "recovered", Path::new("/d/f.bin"), 42, 9, None).unwrap();
+        assert_eq!((r, stored_identity(&c, id).unwrap()), (1, Some(NO_ID)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_identity_comes_from_the_handle() {
+        use std::os::unix::fs::MetadataExt;
+        for link in [true, false] {
+            let t = TempDir::new();
+            let (dir, staging) = (t.0.join("d"), t.0.join("s"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::create_dir(&staging).unwrap();
+            let staged = staging.join("x");
+            std::fs::write(&staged, b"abc").unwrap();
+            let staged_ino = std::fs::metadata(&staged).unwrap().ino();
+            let (path, id) = publish_with_id(&staged, &dir, "f.txt", link).unwrap();
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(id, id_of(&m), "link {link}");
+            assert!(id.is_some());
+            // A hard link is the staged inode; a copy is a new file.
+            assert_eq!(m.ino() == staged_ino, link);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_identity_checks_match_differ_missing_and_old_row() {
+        let t = TempDir::new();
+        let path = t.0.join("f.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let f = |identity| Finished { path: path.clone(), bytes: 3, finished_ms: Some(i64::MAX), identity };
+        let here = identity(&path).unwrap();
+        // No quarantine check here (the flag is not on a test file).
+        assert!(check_finished_with(&f(Some(here)), false).is_ok(), "matching id");
+        assert!(check_finished_with(&f(Some((here.0 + 1, here.1))), false).unwrap_err().contains("replaced"), "different inode");
+        assert!(check_finished_with(&f(Some((here.0, here.1 + 1))), false).unwrap_err().contains("replaced"), "different birth time");
+        assert!(check_finished_with(&f(ident_of(Some(here.0 as i64), None)), false).unwrap_err().contains("no recorded file id"), "half NULL row");
+        assert!(check_finished_with(&f(None), false).is_ok(), "old row, no id");
+        std::fs::remove_file(&path).unwrap();
+        assert!(check_finished_with(&f(Some(here)), false).unwrap_err().contains("gone"), "missing file");
+        assert!(check_finished_with(&f(None), false).unwrap_err().contains("gone"), "missing file, old row");
+    }
 }
+
+/// Schema step 8 (see db.rs MIGRATIONS): the disk identity of a finished file. Additive; old rows keep NULL.
+pub const MIGRATION: &str = "ALTER TABLE downloads ADD COLUMN file_ino INTEGER; ALTER TABLE downloads ADD COLUMN file_birth INTEGER;";

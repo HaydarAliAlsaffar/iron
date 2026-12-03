@@ -42,7 +42,7 @@
       {#each RANGES as [value, name]}<option {value}>{name}</option>{/each}
     </select>
   </label>
-  <label class="row"><input type="checkbox" bind:checked={history} /> History (pages last visited in this range)</label>
+  <label class="row"><input type="checkbox" bind:checked={history} /> History (visits in this range)</label>
   <label class="row"><input type="checkbox" bind:checked={cookies} /> Cookies and site data</label>
   <label class="row"><input type="checkbox" bind:checked={cache} /> Cached files</label>
   <p class="sure" role="status">{what ? `This will clear ${what} from the ${rangeName === 'all time' ? 'whole time range' : rangeName}.` : 'Pick something to clear.'}{cookies ? ' You will be signed out of sites.' : ''}</p>

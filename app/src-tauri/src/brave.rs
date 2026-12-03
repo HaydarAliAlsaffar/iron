@@ -936,25 +936,25 @@ fn import_history(app: &AppHandle, profile: &Path) -> Result<usize, String> {
 
 /// The bookmarks part. Goes through `bookmarks::add`, the writer behind the add_bookmark command,
 /// and tells sync once at the end, as that command does after each add.
-fn import_bookmarks(app: &AppHandle, profile: &Path) -> Result<(usize, usize), String> {
+fn import_bookmarks(app: &AppHandle, profile: &Path) -> Result<(usize, usize, bool), String> {
     use tauri::Manager;
     let copy = copy_named(profile, "Bookmarks")?;
-    let (items, mut skipped) = read_bookmarks(&copy.db(), crate::db::now_ms())?;
+    let (items, folders, mut skipped, cut) = read_bookmarks(&copy.db(), crate::db::now_ms())?;
     drop(copy);
-    let items: Vec<_> = items.into_iter().map(|b| (b.url, b.title, b.added_ms)).collect();
+    let items: Vec<_> = items.into_iter().map(|b| (b.url, b.title, b.added_ms, b.folder)).collect();
     let deadline = std::time::Instant::now() + BOOKMARK_BUDGET;
-    let (added, over) = app.state::<crate::db::Db>().run(|c| crate::bookmarks::add_batch(c, &items, deadline))?;
+    let (added, over) = app.state::<crate::db::Db>().run(|c| crate::bookmarks::add_batch(c, &items, &folders, IMPORT_FOLDER, deadline))?;
     skipped += over;
     if added > 0 {
         crate::sync_app::changed(app);
     }
     crate::crumbs::note("brave", &format!("run: bookmarks added {added}, skipped {skipped}"));
-    Ok((added, skipped))
+    Ok((added, skipped, cut))
 }
 
 /// The alert text. Cookies keep their old wording. History and Bookmarks are added only when the
 /// profile has that file; a part that failed says so (the reason has no paths or page text).
-fn summary(cookies: &Result<(usize, usize), String>, history: Option<&Result<usize, String>>, bookmarks: Option<&Result<(usize, usize), String>>) -> String {
+fn summary(cookies: &Result<(usize, usize), String>, history: Option<&Result<usize, String>>, bookmarks: Option<&Result<(usize, usize, bool), String>>) -> String {
     let mut s = match cookies {
         Ok((n, m)) => format!("Imported {n} cookies from Brave. Skipped {m}."),
         Err(e) => format!("Cookies failed: {e}"),
@@ -965,7 +965,12 @@ fn summary(cookies: &Result<(usize, usize), String>, history: Option<&Result<usi
         None => {}
     }
     match bookmarks {
-        Some(Ok((n, m))) => s.push_str(&format!(" Bookmarks: {n} added, {m} skipped.")),
+        Some(Ok((n, m, cut))) => {
+            s.push_str(&format!(" Bookmarks: {n} added, {m} skipped."));
+            if *cut {
+                s.push_str(" Import stopped at the size limit; some bookmarks were not imported.");
+            }
+        }
         Some(Err(e)) => s.push_str(&format!(" Bookmarks failed: {e}")),
         None => {}
     }
@@ -1000,11 +1005,10 @@ fn run(app: &AppHandle) -> Result<Option<String>, String> {
 
 // ---- History and bookmarks ----
 
-/// Most history rows read (newest first), bookmark nodes walked, and folder depth followed.
+/// Most history rows read (newest first) and bookmark nodes walked.
 const MAX_HISTORY: i64 = 50_000;
 const MAX_URL_CHARS: usize = crate::nav::MAX_INPUT;
 const MAX_NODES: usize = 200_000;
-const MAX_DEPTH: usize = 32;
 /// Most bytes of the Bookmarks file read.
 const MAX_BOOKMARKS_FILE: u64 = 32 * 1024 * 1024;
 /// Most time the bookmark merge may take, counted between items; the whole merge is one transaction.
@@ -1027,7 +1031,7 @@ struct HistoryRow {
 }
 
 /// Read the copied History database (read-only). Bad rows are dropped: not http(s), not
-/// `recordable`, no valid time. A visit time in the future is cut to `now_ms`.
+/// `recordable`, no valid time. A visit time in the future is skipped.
 fn read_history(db: &Path, now_ms: i64) -> Result<Vec<HistoryRow>, String> {
     let mut conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_| BAD_HISTORY.to_string())?;
     history_rows(&mut conn, now_ms)
@@ -1064,11 +1068,11 @@ fn history_rows(conn: &mut rusqlite::Connection, now_ms: i64) -> Result<Vec<Hist
         };
         let (Ok(url), Ok(visits), Ok(time)) = (row.get::<_, String>(0), row.get::<_, i64>(2), row.get::<_, i64>(3)) else { continue };
         let title = row.get::<_, String>(1).unwrap_or_default();
-        let Some(ms) = chromium_to_ms(time) else { continue };
+        let Some(ms) = chromium_to_ms(time).filter(|&ms| ms <= now_ms) else { continue }; // a future time is skipped
         if !crate::history::recordable(&url) {
             continue;
         }
-        out.push(HistoryRow { url, title: crate::bookmarks::clean_title(&title), visits: visits.clamp(1, 1_000_000), last_ms: ms.min(now_ms) });
+        out.push(HistoryRow { url, title: crate::bookmarks::clean_title(&title), visits: visits.clamp(1, 1_000_000), last_ms: ms });
     }
     Ok(out)
 }
@@ -1085,8 +1089,14 @@ fn merge_history(c: &rusqlite::Connection, rows: &[HistoryRow]) -> rusqlite::Res
              last_visit_ms = max(last_visit_ms, excluded.last_visit_ms),
              title = CASE WHEN title = '' THEN excluded.title ELSE title END",
         )?;
+        // One visit per row at its last time, unless that visit is already there (so twice adds none).
+        let mut vis = tx.prepare(
+            "INSERT INTO visits (url_id, at_ms, transition) SELECT id, ?2, 'link' FROM history
+             WHERE url = ?1 AND NOT EXISTS (SELECT 1 FROM visits WHERE url_id = history.id AND at_ms = ?2)",
+        )?;
         for r in rows {
             st.execute(rusqlite::params![r.url, r.title, r.visits, r.last_ms])?;
+            vis.execute(rusqlite::params![r.url, r.last_ms])?;
         }
     }
     tx.commit()?;
@@ -1098,10 +1108,18 @@ struct BookmarkItem {
     url: String,
     title: String,
     added_ms: i64,
+    /// Its folder: an index into the file's folder list; None is directly in the import's own folder.
+    folder: Option<usize>,
 }
 
-/// Read the copied Bookmarks file: at most 32 MB. (items, skipped).
-fn read_bookmarks(file: &Path, now_ms: i64) -> Result<(Vec<BookmarkItem>, usize), String> {
+/// The folders of the file, as the source has them (same-named ones stay separate entries).
+type Folders = Vec<crate::bookmarks::ImportFolder>;
+
+/// The one new top-level folder an import goes into (Chrome does the same).
+const IMPORT_FOLDER: &str = "Imported from Brave";
+
+/// Read the copied Bookmarks file: at most 32 MB. (items, folders, skipped).
+fn read_bookmarks(file: &Path, now_ms: i64) -> Result<(Vec<BookmarkItem>, Folders, usize, bool), String> {
     let mut bytes = vec![];
     let f = std::fs::File::open(file).map_err(|_| BAD_BOOKMARKS.to_string())?;
     std::io::Read::read_to_end(&mut std::io::Read::take(f, MAX_BOOKMARKS_FILE + 1), &mut bytes).map_err(|_| BAD_BOOKMARKS.to_string())?;
@@ -1111,46 +1129,90 @@ fn read_bookmarks(file: &Path, now_ms: i64) -> Result<(Vec<BookmarkItem>, usize)
     parse_bookmarks(&bytes, now_ms)
 }
 
-/// Flatten the three roots (bar, other, synced). Folders are walked, not kept. A bad node (no url,
-/// not an http(s) address, bad title, too deep, over the node cap) is skipped and counted.
-fn parse_bookmarks(bytes: &[u8], now_ms: i64) -> Result<(Vec<BookmarkItem>, usize), String> {
-    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| BAD_BOOKMARKS.to_string())?;
-    let roots = v.get("roots").and_then(|r| r.as_object()).ok_or(BAD_BOOKMARKS)?;
-    let (mut out, mut skipped, mut seen) = (vec![], 0usize, 0usize);
-    let mut stack: Vec<(&serde_json::Value, usize)> = vec![];
-    for name in ["synced", "other", "bookmark_bar"] {
-        if let Some(n) = roots.get(name) {
-            stack.push((n, 0)); // popped last-first, so the bar comes out first
+/// The bookmarks under `kids` (a folder's children), counted for the skipped total of a folder that is too
+/// deep. Each node counts once in `seen`. The bool is true if the node budget ran out before the end.
+fn count_urls(kids: &[serde_json::Value], seen: &mut usize, max: usize) -> (usize, bool) {
+    let (mut stack, mut n) = (kids.iter().collect::<Vec<_>>(), 0);
+    while let Some(x) = stack.pop() {
+        *seen += 1;
+        if *seen > max {
+            return (n, true);
+        }
+        match x.get("type").and_then(|t| t.as_str()) {
+            Some("url") => n += 1,
+            Some("folder") => stack.extend(x.get("children").and_then(|c| c.as_array()).into_iter().flatten()),
+            _ => {}
         }
     }
-    while let Some((node, depth)) = stack.pop() {
+    (n, false)
+}
+
+/// Read the three roots (bar, other, synced) with their folders, exactly as the source has them: the
+/// bar's contents go straight into the import's folder, Other bookmarks and Mobile bookmarks become
+/// folders of those names in it. Folder names are cleaned (a bad one is "Untitled folder") but never
+/// merged. The depth limit is on folders (the import's folder counts as the first): a bookmark inside a
+/// folder at the limit is imported, one inside a folder past it is skipped and counted. A bad bookmark (no
+/// url, not an http(s) address, bad title) is skipped and counted. The last value is true if the node
+/// budget (`MAX_NODES`) ran out: the rest of the file was not read, so the import is incomplete.
+fn parse_bookmarks(bytes: &[u8], now_ms: i64) -> Result<(Vec<BookmarkItem>, Folders, usize, bool), String> {
+    parse_with(bytes, now_ms, MAX_NODES)
+}
+
+fn parse_with(bytes: &[u8], now_ms: i64, max_nodes: usize) -> Result<(Vec<BookmarkItem>, Folders, usize, bool), String> {
+    use crate::bookmarks::ImportFolder;
+    let mut cut = false;
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| BAD_BOOKMARKS.to_string())?;
+    let roots = v.get("roots").and_then(|r| r.as_object()).ok_or(BAD_BOOKMARKS)?;
+    let (mut out, mut folders, mut skipped, mut seen) = (vec![], Vec::<ImportFolder>::new(), 0usize, 0usize);
+    // (node, parent folder, folders between the import's folder and this node)
+    let mut stack: Vec<(&serde_json::Value, Option<usize>, usize)> = vec![];
+    for (name, label) in [("synced", Some("Mobile bookmarks")), ("other", Some("Other bookmarks")), ("bookmark_bar", None)] {
+        let Some(kids) = roots.get(name).and_then(|n| n.get("children")).and_then(|c| c.as_array()).filter(|k| !k.is_empty()) else { continue };
+        let (parent, level) = match label {
+            Some(l) => {
+                folders.push(ImportFolder { parent: None, name: l.to_string(), keep: false });
+                (Some(folders.len() - 1), 1)
+            }
+            None => (None, 0),
+        };
+        stack.extend(kids.iter().rev().map(|k| (k, parent, level))); // popped last-first, so the bar comes out first
+    }
+    while let Some((node, parent, level)) = stack.pop() {
         seen += 1;
-        if seen > MAX_NODES {
+        if seen > max_nodes {
             skipped += 1;
+            cut = true;
             break;
-        }
-        if depth > MAX_DEPTH {
-            skipped += 1;
-            continue;
         }
         match node.get("type").and_then(|t| t.as_str()) {
             Some("folder") => {
-                if let Some(kids) = node.get("children").and_then(|c| c.as_array()) {
-                    // Reversed so the file's order is kept.
-                    stack.extend(kids.iter().rev().map(|k| (k, depth + 1)));
+                if level + 2 > crate::bookmarks::MAX_FOLDER_DEPTH {
+                    let (n, ran_out) = count_urls(node.get("children").and_then(|c| c.as_array()).map_or(&[][..], |k| &k[..]), &mut seen, max_nodes);
+                    skipped += n;
+                    if ran_out {
+                        cut = true;
+                        break;
+                    }
+                    continue;
                 }
+                let kids = node.get("children").and_then(|c| c.as_array());
+                let name = crate::bookmarks::import_name(node.get("name").and_then(|n| n.as_str()).unwrap_or(""));
+                folders.push(ImportFolder { parent, name, keep: kids.is_none_or(|k| k.is_empty()) });
+                let me = Some(folders.len() - 1);
+                // Reversed so the file's order is kept.
+                stack.extend(kids.into_iter().flatten().rev().map(|k| (k, me, level + 1)));
             }
-            Some("url") => match bookmark_item(node, now_ms) {
+            Some("url") => match bookmark_item(node, now_ms, parent) {
                 Some(b) => out.push(b),
                 _ => skipped += 1,
             },
             _ => skipped += 1,
         }
     }
-    Ok((out, skipped))
+    Ok((out, folders, skipped, cut))
 }
 
-fn bookmark_item(node: &serde_json::Value, now_ms: i64) -> Option<BookmarkItem> {
+fn bookmark_item(node: &serde_json::Value, now_ms: i64, folder: Option<usize>) -> Option<BookmarkItem> {
     let url = node.get("url")?.as_str()?;
     let name = node.get("name").and_then(|n| n.as_str()).unwrap_or("");
     // Over-long names are cut by clean_title; an empty one becomes the address, as add_bookmark does.
@@ -1159,7 +1221,7 @@ fn bookmark_item(node: &serde_json::Value, now_ms: i64) -> Option<BookmarkItem> 
         return None;
     }
     let added = node.get("date_added").and_then(|d| d.as_str()).and_then(|d| d.parse::<i64>().ok()).and_then(chromium_to_ms).map_or(now_ms, |ms| ms.min(now_ms));
-    Some(BookmarkItem { url: url.to_string(), title, added_ms: added })
+    Some(BookmarkItem { url: url.to_string(), title, added_ms: added, folder })
 }
 
 /// Selftest hooks: a fake Brave folder and a test password (no Keychain), scripted answers for the
@@ -1364,8 +1426,8 @@ mod tests {
         let rows = history_rows(&mut src, i64::MAX).unwrap();
         assert_eq!(rows.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), ["https://a.test/", "http://b.test/x"]);
         assert_eq!(rows[0].last_ms, 1_893_456_000_000);
-        // A visit time in the future is cut to now.
-        assert_eq!(history_rows(&mut src, 1_000).unwrap()[0].last_ms, 1_000);
+        // A visit time in the future is skipped, not moved to now.
+        assert!(history_rows(&mut src, 1_000).unwrap().is_empty());
         let iron = crate::db::open(":memory:").unwrap();
         // An existing row with more visits, a newer time and its own title.
         iron.execute("INSERT INTO history (url, title, visit_count, last_visit_ms) VALUES ('https://a.test/', 'Mine', 9, 2000000000000)", []).unwrap();
@@ -1374,8 +1436,11 @@ mod tests {
         assert_eq!(get("https://a.test/"), ("Mine".into(), 9, 2_000_000_000_000));
         assert_eq!(get("http://b.test/x"), ("B".into(), 2, 1_893_455_999_000));
         // Twice is the same as once.
+        let visits = || iron.query_row("SELECT count(*) FROM visits", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(visits(), 2, "one visit per imported row");
         merge_history(&iron, &rows).unwrap();
         assert_eq!(get("http://b.test/x").1, 2);
+        assert_eq!(visits(), 2, "import twice adds no visit");
         // The real file path: a missing History file is an error, not a panic.
         assert!(read_history(Path::new("/nonexistent/History"), 0).is_err());
     }
@@ -1406,16 +1471,16 @@ mod tests {
     fn a_db_error_midway_leaves_no_bookmarks() {
         let iron = crate::db::open(":memory:").unwrap();
         iron.execute_batch("CREATE TRIGGER boom BEFORE INSERT ON bookmarks WHEN NEW.url = 'https://boom.test/' BEGIN SELECT RAISE(ABORT, 'x'); END").unwrap();
-        let item = |u: &str| (u.to_string(), "t".to_string(), 1i64);
+        let item = |u: &str| (u.to_string(), "t".to_string(), 1i64, None);
         let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let items = [item("https://one.test/"), item("https://two.test/"), item("https://boom.test/"), item("https://four.test/")];
-        assert!(crate::bookmarks::add_batch(&iron, &items, far).is_err());
+        assert!(crate::bookmarks::add_batch(&iron, &items, &[], "Imp", far).is_err());
         assert!(crate::bookmarks::list(&iron).unwrap().is_empty(), "rolled back");
         // Past the deadline: also nothing kept.
-        assert!(crate::bookmarks::add_batch(&iron, &items[..2], std::time::Instant::now() - std::time::Duration::from_secs(1)).is_err());
+        assert!(crate::bookmarks::add_batch(&iron, &items[..2], &[], "Imp", std::time::Instant::now() - std::time::Duration::from_secs(1)).is_err());
         assert!(crate::bookmarks::list(&iron).unwrap().is_empty());
         // Without the bad one, all go in, once.
-        assert_eq!(crate::bookmarks::add_batch(&iron, &[items[0].clone(), items[1].clone(), items[0].clone()], far).unwrap(), (2, 1));
+        assert_eq!(crate::bookmarks::add_batch(&iron, &[items[0].clone(), items[1].clone(), items[0].clone()], &[], "Imp", far).unwrap(), (2, 1));
     }
 
     #[test]
@@ -1436,7 +1501,7 @@ mod tests {
             "other": {"type":"folder","children":[{"type":"url","name":"O","url":"https://o.test/"}]},
             "synced": {"type":"folder","children":[]}
         }});
-        let (items, skipped) = parse_bookmarks(doc.to_string().as_bytes(), NOW).unwrap();
+        let (items, _, skipped, _) = parse_bookmarks(doc.to_string().as_bytes(), NOW).unwrap();
         let urls: Vec<&str> = items.iter().map(|b| b.url.as_str()).collect();
         assert_eq!(urls, ["https://a.test/", "http://b.test/", "https://c.test/", "https://long.test/", "https://o.test/"]);
         assert_eq!(items[0].added_ms, 1_893_456_000_000);
@@ -1446,6 +1511,108 @@ mod tests {
         assert_eq!(skipped, 3, "javascript, no url, too deep");
         assert!(parse_bookmarks(b"{}", 0).is_err());
         assert!(parse_bookmarks(b"not json", 0).is_err());
+    }
+
+    #[test]
+    fn parse_bookmarks_keeps_tree() {
+        let doc = serde_json::json!({"roots": {
+            "bookmark_bar": {"type":"folder","children":[
+                {"type":"url","name":"Top","url":"https://top.test/"},
+                {"type":"folder","name":"Work","children":[
+                    {"type":"url","name":"W1","url":"https://w1.test/"},
+                    {"type":"folder","name":"Docs\u{202E}","children":[{"type":"url","name":"D1","url":"https://d1.test/"}]},
+                    {"type":"folder","name":"Empty","children":[]}
+                ]},
+                {"type":"folder","name":"Work","children":[{"type":"url","name":"W2","url":"https://w2.test/"}]},
+                {"type":"folder","name":"  \n ","children":[{"type":"url","name":"U","url":"https://u.test/"}]}
+            ]},
+            "other": {"type":"folder","children":[{"type":"url","name":"O","url":"https://o.test/"}]},
+            "synced": {"type":"folder","children":[{"type":"folder","name":"Phone","children":[{"type":"url","name":"M","url":"https://m.test/"}]}]}
+        }});
+        let (items, folders, skipped, _) = parse_bookmarks(doc.to_string().as_bytes(), NOW).unwrap();
+        assert_eq!(skipped, 0);
+        // Into a database: everything is in ONE new folder; the two "Work" folders stay two; the empty one is made.
+        let iron = crate::db::open(":memory:").unwrap();
+        let batch: Vec<_> = items.iter().map(|b| (b.url.clone(), b.title.clone(), b.added_ms, b.folder)).collect();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        crate::bookmarks::add(&iron, "https://elsewhere.test/", "Mine", 1).unwrap();
+        let mine = crate::bookmarks::add_folder(&iron, None, "Imported from Brave", 1).unwrap().unwrap();
+        let mine_work = crate::bookmarks::add_folder(&iron, Some(mine), "Work", 1).unwrap().unwrap();
+        assert_eq!(crate::bookmarks::add_batch(&iron, &batch, &folders, IMPORT_FOLDER, far).unwrap(), (7, 0));
+        let at = |u: &str| crate::bookmarks::path_of(&iron, u).unwrap().join("/");
+        assert_eq!(at("https://top.test/"), "Imported from Brave (2)", "a taken name gets a number: never merged into the folder that is there");
+        let root = at("https://top.test/");
+        assert_eq!(at("https://w1.test/"), format!("{root}/Work"));
+        assert_eq!(at("https://w2.test/"), format!("{root}/Work (2)"), "same-named source folders stay separate");
+        assert_eq!(at("https://d1.test/"), format!("{root}/Work/Docs"), "bidi dropped from a name");
+        assert_eq!(at("https://u.test/"), format!("{root}/Untitled folder"));
+        assert_eq!(at("https://o.test/"), format!("{root}/Other bookmarks"));
+        assert_eq!(at("https://m.test/"), format!("{root}/Mobile bookmarks/Phone"));
+        let names: Vec<String> = crate::bookmarks::list_folders(&iron).unwrap().iter().map(|f| crate::bookmarks::folder_path(&iron, f.id).unwrap().join("/")).collect();
+        assert!(names.contains(&format!("{root}/Work/Empty")), "the empty folder is made: {names:?}");
+        let folders_now = crate::bookmarks::list_folders(&iron).unwrap();
+        assert!(folders_now.iter().find(|f| f.id == mine_work).is_some_and(|f| f.bookmarks == 0 && f.folders == 0), "the folder that was there is untouched");
+        assert!(crate::bookmarks::path_of(&iron, "https://elsewhere.test/").unwrap().is_empty());
+        // A rerun adds nothing and makes no folder (every address is known); a known address keeps its place.
+        let n = folders_now.len();
+        assert_eq!(crate::bookmarks::add_batch(&iron, &batch, &folders, IMPORT_FOLDER, far).unwrap(), (0, 7));
+        assert_eq!(crate::bookmarks::list_folders(&iron).unwrap().len(), n, "no empty skeleton the second time");
+    }
+
+    #[test]
+    fn depth_limit_is_on_folders_and_counts_bookmarks() {
+        // The import's folder is the first of 32. A bookmark in the 32nd folder is imported; one in the 33rd is skipped and counted.
+        let chain = |n: usize, url: &str| (0..n).fold(serde_json::json!({"type":"url","name":"B","url":url}), |inner, i| serde_json::json!({"type":"folder","name":format!("d{i}"),"children":[inner, {"type":"url","name":"S","url":format!("https://sib{i}.test/")}]}));
+        let doc = |n: usize| serde_json::json!({"roots": {"bookmark_bar": {"type":"folder","children":[chain(n, "https://deep.test/")]}}});
+        let (items, folders, skipped, _) = parse_bookmarks(doc(crate::bookmarks::MAX_FOLDER_DEPTH - 1).to_string().as_bytes(), NOW).unwrap();
+        assert_eq!((items.len(), folders.len(), skipped), (crate::bookmarks::MAX_FOLDER_DEPTH, 31, 0), "a bookmark inside a folder at the limit is imported");
+        let (items, folders, skipped, _) = parse_bookmarks(doc(crate::bookmarks::MAX_FOLDER_DEPTH).to_string().as_bytes(), NOW).unwrap();
+        assert_eq!((folders.len(), skipped), (31, 2), "the folder past the limit is not made; its 2 bookmarks are counted");
+        assert_eq!(items.len(), 31, "the siblings above it are imported");
+        // And into a database: all of it lands, 32 folders deep.
+        let iron = crate::db::open(":memory:").unwrap();
+        let batch: Vec<_> = items.iter().map(|b| (b.url.clone(), b.title.clone(), b.added_ms, b.folder)).collect();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(crate::bookmarks::add_batch(&iron, &batch, &folders, IMPORT_FOLDER, far).unwrap(), (31, 0));
+        assert_eq!(crate::bookmarks::list_folders(&iron).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn running_out_of_nodes_inside_a_too_deep_folder_is_reported() {
+        // A chain of folders to the depth limit, then a folder past it holding 50 bookmarks.
+        let marks: Vec<_> = (0..50).map(|i| serde_json::json!({"type":"url","name":"x","url":format!("https://n{i}.test/")})).collect();
+        let doc = (0..crate::bookmarks::MAX_FOLDER_DEPTH).fold(serde_json::json!({"type":"folder","name":"deep","children":marks}), |inner, _| serde_json::json!({"type":"folder","name":"f","children":[inner]}));
+        let doc = serde_json::json!({"roots": {"bookmark_bar": {"type":"folder","children":[doc]}}}).to_string();
+        // The whole budget: nothing is cut, and the 50 bookmarks past the limit are counted once each.
+        let (items, _, skipped, cut) = parse_with(doc.as_bytes(), NOW, 10_000).unwrap();
+        assert_eq!((items.len(), skipped, cut), (0, 50, false));
+        // A budget that ends inside the too-deep folder: reported as cut, never as complete.
+        let (_, _, skipped, cut) = parse_with(doc.as_bytes(), NOW, 20 + 10).unwrap();
+        assert!(cut, "the budget ran out below the folder");
+        assert!(skipped < 50);
+        // The folder itself is counted once: with exactly enough budget for every node, nothing is cut.
+        let nodes = crate::bookmarks::MAX_FOLDER_DEPTH + 1 + 50; // the chain, the deep folder, its bookmarks
+        assert!(!parse_with(doc.as_bytes(), NOW, nodes).unwrap().3, "no double count of the folder");
+        assert!(parse_with(doc.as_bytes(), NOW, nodes - 1).unwrap().3);
+        assert!(summary(&Ok((1, 0)), None, Some(&Ok((3, 50, true)))).contains("Import stopped at the size limit"));
+        assert!(!summary(&Ok((1, 0)), None, Some(&Ok((3, 50, false)))).contains("stopped"));
+    }
+
+    #[test]
+    fn same_names_after_cleaning_stay_separate() {
+        let doc = serde_json::json!({"roots": {"bookmark_bar": {"type":"folder","children":[
+            {"type":"folder","name":"A\u{202E}","children":[{"type":"url","name":"1","url":"https://1.test/"}]},
+            {"type":"folder","name":"A","children":[{"type":"url","name":"2","url":"https://2.test/"}]},
+            {"type":"folder","name":"","children":[{"type":"url","name":"3","url":"https://3.test/"}]},
+            {"type":"folder","name":"\n","children":[{"type":"url","name":"4","url":"https://4.test/"}]}
+        ]}}});
+        let (items, folders, _, _) = parse_bookmarks(doc.to_string().as_bytes(), NOW).unwrap();
+        let iron = crate::db::open(":memory:").unwrap();
+        let batch: Vec<_> = items.iter().map(|b| (b.url.clone(), b.title.clone(), b.added_ms, b.folder)).collect();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        crate::bookmarks::add_batch(&iron, &batch, &folders, IMPORT_FOLDER, far).unwrap();
+        let places: std::collections::BTreeSet<Vec<String>> = (1..=4).map(|i| crate::bookmarks::path_of(&iron, &format!("https://{i}.test/")).unwrap()).collect();
+        assert_eq!(places.len(), 4, "four source folders, four Iron folders: {places:?}");
     }
 
     #[test]
@@ -1460,18 +1627,18 @@ mod tests {
         assert!(copy_named(&dir, "History").is_err());
         // Bookmarks still copies, reads and imports.
         let copy = copy_named(&dir, "Bookmarks").unwrap();
-        let (items, skipped) = read_bookmarks(&copy.db(), 1).unwrap();
+        let (items, _, skipped, _) = read_bookmarks(&copy.db(), 1).unwrap();
         drop(copy);
         assert_eq!((items.len(), skipped), (3, 0));
         let iron = crate::db::open(":memory:").unwrap();
         crate::bookmarks::add(&iron, "https://a.test/", "Mine", 7).unwrap();
-        let batch: Vec<_> = items.into_iter().map(|b| (b.url, b.title, b.added_ms)).collect();
+        let batch: Vec<_> = items.into_iter().map(|b| (b.url, b.title, b.added_ms, b.folder)).collect();
         let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        assert_eq!(crate::bookmarks::add_batch(&iron, &batch, later).unwrap(), (1, 2));
+        assert_eq!(crate::bookmarks::add_batch(&iron, &batch, &[], "Imp", later).unwrap(), (1, 2));
         let titles: Vec<String> = crate::bookmarks::list(&iron).unwrap().into_iter().map(|b| b.title).collect();
         assert!(titles.contains(&"Mine".to_string()) && titles.contains(&"N".to_string()) && titles.len() == 2);
         // The alert names the failed part and keeps the others.
-        let text = summary(&Ok((3, 1)), Some(&Err("x".into())), Some(&Ok((1, 2))));
+        let text = summary(&Ok((3, 1)), Some(&Err("x".into())), Some(&Ok((1, 2, false))));
         assert_eq!(text, "Imported 3 cookies from Brave. Skipped 1. History failed: x Bookmarks: 1 added, 2 skipped.");
         assert_eq!(summary(&Ok((1, 0)), None, None), "Imported 1 cookies from Brave. Skipped 0.");
         let _ = std::fs::remove_dir_all(&dir);

@@ -37,12 +37,13 @@ const MIGRATIONS: &[&str] = &[r#"
         updated_ms INTEGER NOT NULL,
         PRIMARY KEY (origin, kind)
     );
-"#, crate::sync::MIGRATION, "CREATE TABLE site_zoom (site TEXT PRIMARY KEY, zoom REAL NOT NULL);", "CREATE TABLE favicons (host TEXT PRIMARY KEY, data BLOB NOT NULL, fetched_ms INTEGER NOT NULL);", crate::keywords::MIGRATION];
+"#, crate::sync::MIGRATION, "CREATE TABLE site_zoom (site TEXT PRIMARY KEY, zoom REAL NOT NULL);", "CREATE TABLE favicons (host TEXT PRIMARY KEY, data BLOB NOT NULL, fetched_ms INTEGER NOT NULL);", crate::keywords::MIGRATION, crate::bookmarks::MIGRATION, crate::history::MIGRATION, crate::downloads::MIGRATION];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     Database,
     NewerVersion,
+    Incomplete,
 }
 
 /// Callers only see a fixed message. The real cause is kept in a private field, reachable
@@ -58,6 +59,11 @@ impl Error {
         Self { kind: Kind::NewerVersion, cause: None }
     }
 
+    fn incomplete() -> Self {
+        eprintln!("db: a migration slot is empty, refusing to open");
+        Self { kind: Kind::Incomplete, cause: None }
+    }
+
     #[cfg(test)]
     pub fn is_newer_version(&self) -> bool {
         self.kind == Kind::NewerVersion
@@ -69,6 +75,7 @@ impl fmt::Display for Error {
         match self.kind {
             Kind::Database => f.write_str("database operation failed"),
             Kind::NewerVersion => f.write_str("database version is newer than this app supports"),
+            Kind::Incomplete => f.write_str("this build is incomplete (an empty migration slot)"),
         }
     }
 }
@@ -197,12 +204,79 @@ pub fn open_private(path: &Path) -> Result<Connection, Error> {
 }
 
 pub fn open(path: impl AsRef<Path>) -> Result<Connection, Error> {
+    // Unit tests, and the selftest build on a temp database (or in memory), may have empty slots. A selftest
+    // build started with no flags must not open the real database with them.
+    let allow = cfg!(test) || allows_empty(path.as_ref(), &std::env::temp_dir(), cfg!(feature = "selftest"));
+    open_with(path.as_ref(), MIGRATIONS, allow)
+}
+
+/// A selftest build may leave migration slots empty only on a database inside `temp` (or in memory).
+fn allows_empty(path: &Path, temp: &Path, selftest_build: bool) -> bool {
+    if !selftest_build {
+        return false;
+    }
+    if path == Path::new(":memory:") {
+        return true;
+    }
+    let (Ok(temp), Some(parent)) = (std::fs::canonicalize(temp), path.parent()) else { return false };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    std::fs::canonicalize(parent).is_ok_and(|p| p.starts_with(&temp) && p != temp)
+}
+
+fn open_with(path: &Path, migrations: &[&str], allow_empty: bool) -> Result<Connection, Error> {
+    // Refuse before touching the file: an empty slot would stamp a real database with a
+    // version whose step never ran, and it would never get that step later.
+    if !allow_empty && migrations.iter().any(|sql| sql.trim().is_empty()) {
+        return Err(Error::incomplete());
+    }
     let mut connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_millis(5000))?;
     connection.pragma_update(None, "foreign_keys", true)?;
-    migrate_with(&mut connection, MIGRATIONS)?;
+    backup_before_migrate(&connection, path, migrations.len() as i64)?;
+    migrate_with(&mut connection, migrations)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     Ok(connection)
+}
+
+/// Copy the database to `<file>.v<old>.bak` before an upgrade, so a bad migration can be undone
+/// by hand. Only for a real file that is old (0 < version < latest). A finished `.bak` is kept.
+fn backup_before_migrate(connection: &Connection, path: &Path, latest: i64) -> Result<(), Error> {
+    let old: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if !path.is_file() || old <= 0 || old >= latest {
+        return Ok(());
+    }
+    let with_suffix = |suffix: String| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    };
+    let done = with_suffix(format!(".v{old}.bak"));
+    if done.exists() {
+        return Ok(());
+    }
+    let temp = with_suffix(format!(".v{old}.bak.tmp"));
+    match std::fs::remove_file(&temp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&temp)?; // empty file: VACUUM INTO accepts it
+    let copied = copy_into(connection, &temp);
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    copied?;
+    std::fs::rename(&temp, &done)?;
+    Ok(())
+}
+
+fn copy_into(connection: &Connection, temp: &Path) -> Result<(), Error> {
+    connection.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()])?;
+    std::fs::OpenOptions::new().write(true).open(temp)?.sync_all()?;
+    Ok(())
 }
 
 // Each step runs in its own transaction. If a step fails, its tables and the version
@@ -388,5 +462,112 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
         assert!(Db::failed("x").failure().is_some());
         assert!(Db::new(open(":memory:").unwrap()).failure().is_none());
+    }
+
+    const M1: &str = "CREATE TABLE a (x);";
+    const M2: &str = "CREATE TABLE b (x);";
+    const M3: &str = "CREATE TABLE c (x);";
+
+    fn version(c: &Connection) -> i64 {
+        c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
+    }
+
+    /// A real file at version 2 holding one row.
+    fn old_db(db: &TestDb) {
+        let mut c = Connection::open(&db.0).unwrap();
+        migrate_with(&mut c, &[M1, M2]).unwrap();
+        c.execute("INSERT INTO a VALUES (7)", []).unwrap();
+    }
+
+    fn bak(db: &TestDb, v: i64) -> std::path::PathBuf {
+        db.0.with_file_name(format!("test.db.v{v}.bak"))
+    }
+
+    #[test]
+    fn backup_before_migrate_is_private_and_old() {
+        let db = TestDb::new();
+        old_db(&db);
+        let c = open_with(&db.0, &[M1, M2, M3], false).unwrap();
+        assert_eq!(version(&c), 3);
+        let copy = Connection::open(bak(&db, 2)).unwrap();
+        assert_eq!(version(&copy), 2, "copy is the old version");
+        assert_eq!(copy.query_row("SELECT x FROM a", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(bak(&db, 2)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(!db.0.with_file_name("test.db.v2.bak.tmp").exists());
+    }
+
+    #[test]
+    fn no_backup_for_fresh_current_or_memory() {
+        let db = TestDb::new();
+        open_with(&db.0, &[M1, M2], false).unwrap();
+        let before = std::fs::read(&db.0).unwrap();
+        drop(open_with(&db.0, &[M1, M2], false).unwrap());
+        assert!(!bak(&db, 0).exists() && !bak(&db, 2).exists());
+        let _ = before;
+        open_with(Path::new(":memory:"), &[M1, M2], false).unwrap();
+        let dir = db.0.parent().unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".bak")).count(), 0);
+    }
+
+    #[test]
+    fn existing_bak_kept_and_migrates() {
+        let db = TestDb::new();
+        old_db(&db);
+        std::fs::write(bak(&db, 2), b"keep me").unwrap();
+        let c = open_with(&db.0, &[M1, M2, M3], false).unwrap();
+        assert_eq!(version(&c), 3);
+        assert_eq!(std::fs::read(bak(&db, 2)).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn stale_tmp_replaced() {
+        let db = TestDb::new();
+        old_db(&db);
+        let tmp = db.0.with_file_name("test.db.v2.bak.tmp");
+        std::fs::write(&tmp, b"junk").unwrap();
+        open_with(&db.0, &[M1, M2, M3], false).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(version(&Connection::open(bak(&db, 2)).unwrap()), 2);
+    }
+
+    #[test]
+    fn backup_failure_leaves_version() {
+        let db = TestDb::new();
+        old_db(&db);
+        // A folder where the temp file goes makes the backup fail.
+        std::fs::create_dir(db.0.with_file_name("test.db.v2.bak.tmp")).unwrap();
+        assert!(open_with(&db.0, &[M1, M2, M3], false).is_err());
+        assert_eq!(version(&Connection::open(&db.0).unwrap()), 2);
+        assert!(!bak(&db, 2).exists());
+    }
+
+    #[test]
+    fn empty_slot_refuses_outside_tests() {
+        let db = TestDb::new();
+        old_db(&db);
+        let err = open_with(&db.0, &[M1, M2, ""], false).unwrap_err();
+        assert!(err.to_string().contains("incomplete"));
+        assert_eq!(version(&Connection::open(&db.0).unwrap()), 2, "version unchanged");
+        assert!(!bak(&db, 2).exists(), "refused before any backup");
+        assert!(!db.0.with_file_name("fresh.db").exists());
+        assert!(open_with(&db.0.with_file_name("fresh.db"), &[M1, ""], false).is_err());
+        assert!(!db.0.with_file_name("fresh.db").exists(), "no file made");
+        assert!(open_with(&db.0, &[M1, M2, ""], true).is_ok(), "tests may open with empty slots");
+    }
+
+    #[test]
+    fn filled_db_at_current_version_is_not_touched() {
+        let db = TestDb::new();
+        old_db(&db);
+        drop(open_with(&db.0, &[M1, M2], false).unwrap());
+        let before = std::fs::read(&db.0).unwrap();
+        drop(open_with(&db.0, &[M1, M2], false).unwrap());
+        assert_eq!(std::fs::read(&db.0).unwrap(), before);
+        assert!(!bak(&db, 2).exists());
     }
 }

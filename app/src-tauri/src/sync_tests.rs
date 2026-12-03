@@ -1107,3 +1107,27 @@ fn folder_rules_names_empty_folder_staging_backups() {
     }
     assert_eq!(std::fs::read_dir(t.0.join("sync/backup")).unwrap().count(), BACKUPS);
 }
+
+#[test]
+fn folders_are_local_only() {
+    let (_cloud, a, b, c) = three();
+    let path_of = |m: &Mac, url: &str| m.db.run(|c| bookmarks::path_of(c, url)).unwrap();
+    a.add(&u(1), "one");
+    converged(&[&a, &b, &c]);
+    // B files it in a folder and renames the folder: no sync op, nothing published.
+    let ops = |m: &Mac| m.db.run(|c| c.query_row("SELECT count(*) FROM sync_ops", [], |r| r.get::<_, i64>(0))).unwrap();
+    let before = ops(&b);
+    let (id, f) = b.db.run(|c| Ok((c.query_row("SELECT id FROM bookmarks WHERE url = ?1", [u(1)], |r| r.get::<_, i64>(0))?, bookmarks::add_folder(c, None, "Mine", 1)?.unwrap()))).unwrap();
+    b.db.run(|c| bookmarks::move_to(c, id, &u(1), Some(f))).unwrap().unwrap();
+    b.db.run(|c| bookmarks::rename_folder(c, f, "Mine", "Mine 2")).unwrap().unwrap();
+    assert_eq!(ops(&b), before);
+    converged(&[&a, &b, &c]);
+    assert!(path_of(&a, &u(1)).is_empty() && path_of(&c, &u(1)).is_empty(), "other Macs see no folder");
+    // An incoming rename keeps B's folder; a new bookmark from A lands at the top level.
+    a.add(&u(1), "one renamed");
+    a.add(&u(2), "two");
+    converged(&[&a, &b, &c]);
+    assert_eq!(b.rows()[&u(1)], "one renamed");
+    assert_eq!(path_of(&b, &u(1)), ["Mine 2"]);
+    assert!(path_of(&b, &u(2)).is_empty());
+}

@@ -13,6 +13,7 @@
   import SettingsView from './SettingsView.svelte';
   import FindBar from './FindBar.svelte';
   import BookmarksView from './BookmarksView.svelte';
+  import { folderAsk, type FolderInfo } from './util';
   import ClaudePanel from './ClaudePanel.svelte';
   import { task, chats, chat, dropChat, ask as askClaude, stop as stopClaude, sync as syncClaude, leave as leaveClaude } from './claudeTask.svelte';
   import AgentBar, { type Confirm } from './AgentBar.svelte';
@@ -23,7 +24,7 @@
 
   type Tab = { id: number; title: string; url: string; target: string; loaded: boolean; failed: boolean; crashed: boolean; lazy: boolean; home: boolean; mode: string; fav: string; stall: string | null; doc: number; agent: boolean; side: number; zoom: number; asleep: boolean; pinned: boolean; audible: boolean; muted: boolean };
   type Suggestion = { kind: 'tab' | 'bookmark' | 'history' | 'search'; url: string; title: string; tab_id: number | null; id: number | null };
-  type Bookmark = { id: number; url: string; title: string };
+  type Bookmark = { id: number; url: string; title: string; folder_id: number | null };
   type Snapshot = { tabs: Tab[]; active: number | null; hidden: number };
 
   let snap: Snapshot = $state({ tabs: [], active: null, hidden: 0 });
@@ -269,9 +270,10 @@
     }
   }
 
-  function open(url: string) {
+  // `kind` is only for the history record: nothing given means typed.
+  function open(url: string, kind?: 'link' | 'bookmark') {
     if (snap.active === null) call('new_tab', { url });
-    else call('navigate', { id: snap.active, input: url });
+    else call('navigate', { id: snap.active, input: url, kind });
   }
 
   // The list is closed or the text is gone: an answer still on its way is dropped here, and in Rust (an empty ask).
@@ -418,6 +420,7 @@
   async function loadBookmarks() {
     try {
       bookmarks = await invoke<Bookmark[]>('list_bookmarks');
+      folders = await invoke<FolderInfo[]>('list_bookmark_folders');
     } catch (e) {
       error = String(e);
     }
@@ -536,17 +539,41 @@
   let bmOn = $state(false);
   let bmEdit = $state<number | null>(null); // the bookmark being renamed in the bar
   let bmRow = $state<HTMLElement>();
+  let folders: FolderInfo[] = $state([]);
+  let bmFEdit = $state<number | null>(null); // the bar folder being renamed
+  let bmFDel = $state<FolderInfo | null>(null); // the folder Delete is asking about
+  // The bar: top-level folders by name, then the top-level bookmarks in their order. The star uses the full list.
+  const barFolders = $derived(folders.filter((f) => f.parent_id === null).sort((a, b) => a.name.localeCompare(b.name)));
+  const barMarks = $derived(bookmarks.filter((b) => b.folder_id === null));
   let bmMore = $state(false); // some bookmarks do not fit: ">>" opens the Bookmarks pane
   const topInset = $derived(TABSTRIP + TOOLBAR + (bmOn ? BMBAR : 0) + slim * SLIM);
   $effect(() => {
     bookmarks;
+    folders;
     winW;
     bmOn;
     tick().then(() => (bmMore = !!bmRow && bmRow.scrollWidth > bmRow.clientWidth));
   });
   function bmClick(e: MouseEvent, id: number, url: string) {
     if (e.metaKey || e.ctrlKey) call('open_bookmark_tab', { id, url });
-    else open(url);
+    else open(url, 'bookmark');
+  }
+  // A click opens the folder's native dropdown under it; a right-click opens Rename and Delete.
+  function bmFolder(e: MouseEvent, f: FolderInfo, ctx: boolean) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    call(ctx ? 'bookmark_folder_ctx' : 'bookmark_folder_menu', { id: f.id, name: f.name, x: ctx ? e.clientX : r.left, y: ctx ? e.clientY : r.bottom });
+  }
+  async function bmFRename(f: FolderInfo, name: string) {
+    bmFEdit = null;
+    await call('rename_bookmark_folder', { id: f.id, oldName: f.name, name });
+    await loadBookmarks();
+  }
+  // An empty folder goes at once; one with something in it asks first (Cancel has the focus).
+  async function bmFDelete(f: FolderInfo, sure: boolean) {
+    if (!sure && f.bookmarks + f.folders > 0) return void (bmFDel = f);
+    bmFDel = null;
+    await call('delete_bookmark_folder', { id: f.id, name: f.name, digest: f.digest });
+    await loadBookmarks();
   }
   async function bmRename(id: number, url: string, title: string) {
     bmEdit = null;
@@ -648,6 +675,16 @@
     const offMarks = listen('bookmarks-changed', loadBookmarks);
     const offBmBar = listen<boolean>('bmbar-changed', (e) => (bmOn = e.payload));
     const offBmEdit = listen<number>('bookmark-edit', (e) => (bmEdit = e.payload));
+    const offFolderAct = listen<{ id: number; action: string }>('bookmark-folder-act', (e) => {
+      const f = folders.find((x) => x.id === e.payload.id);
+      if (!f) return;
+      if (e.payload.action === 'rename') bmFEdit = f.id;
+      else bmFDelete(f, false);
+    });
+    const offBmOpen = listen<string>('bookmark-open', (e) => open(e.payload));
+    const offBmPane = listen('bookmarks-pane', () => {
+      if (!(sidebar && pane === 'bookmarks')) openPane('bookmarks');
+    });
     invoke<{ bmbar: boolean }>('get_settings').then((s) => (bmOn = s.bmbar), () => {});
     const offHistory = listen('show-history', () => openPane('history'));
     const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
@@ -732,6 +769,9 @@
       offStar.then((f) => f());
       offMarks.then((f) => f());
       offBmBar.then((f) => f());
+      offFolderAct.then((f) => f());
+      offBmOpen.then((f) => f());
+      offBmPane.then((f) => f());
       offBmEdit.then((f) => f());
       offHistory.then((f) => f());
       offSidebar.then((f) => f());
@@ -955,7 +995,22 @@
 {#if bmOn}
   <div class="bmbar" style:top="{TABSTRIP + TOOLBAR}px" aria-label="Bookmarks bar">
     <div class="bmrow" bind:this={bmRow}>
-      {#each bookmarks as b (b.id)}
+      {#if bmFDel}
+        <!-- svelte-ignore a11y_autofocus -->
+        <span class="bmask" role="alertdialog" aria-label="Delete folder"><span class="bt">{folderAsk(bmFDel)}</span><button class="bmcancel" autofocus onclick={() => (bmFDel = null)} onkeydown={(e) => { if (e.key === 'Escape') bmFDel = null; }}>Cancel</button><button class="bmdelete" onclick={() => bmFDel && bmFDelete(bmFDel, true)}>Delete</button></span>
+      {:else}
+      {#each barFolders as f (f.id)}
+        {#if bmFEdit === f.id}
+          <!-- svelte-ignore a11y_autofocus -->
+          <input class="bmedit bmfedit" aria-label="Folder name" value={f.name} maxlength="100" autofocus onblur={() => (bmFEdit = null)} onkeydown={(e) => { if (e.key === 'Enter') bmFRename(f, e.currentTarget.value); else if (e.key === 'Escape') bmFEdit = null; }} />
+        {:else}
+          <button class="bm bmf" title={f.name} aria-haspopup="menu" onclick={(e) => bmFolder(e, f, false)} oncontextmenu={(e) => { e.preventDefault(); bmFolder(e, f, true); }}>
+            <span class="fav">{@render icon('M2 4.5h12v8H2zM2 4.5l2-2h3l1 2')}</span>
+            <span class="bt">{f.name}</span>
+          </button>
+        {/if}
+      {/each}
+      {#each barMarks as b (b.id)}
         {#if bmEdit === b.id}
           <!-- svelte-ignore a11y_autofocus -->
           <input class="bmedit" aria-label="Bookmark name" value={b.title} maxlength="300" autofocus onblur={() => (bmEdit = null)} onkeydown={(e) => { if (e.key === 'Enter') bmRename(b.id, b.url, e.currentTarget.value); else if (e.key === 'Escape') bmEdit = null; }} />
@@ -966,8 +1021,9 @@
           </button>
         {/if}
       {:else}
-        <span class="bmempty">Bookmarks show here. Press the star in the address field.</span>
+        {#if !barFolders.length}<span class="bmempty">Bookmarks show here. Press the star in the address field.</span>{/if}
       {/each}
+      {/if}
     </div>
     {#if bmMore}<button class="bmmore" title="More bookmarks" aria-label="More bookmarks" onclick={() => openPane('bookmarks')}>&raquo;</button>{/if}
   </div>
@@ -1007,9 +1063,9 @@
     </div>
     {/if}
     {#if pane === 'history'}
-      <HistoryView onopen={open} />
+      <HistoryView onopen={(u) => open(u, 'link')} />
     {:else if pane === 'bookmarks'}
-      <BookmarksView onopen={open} onchange={loadBookmarks} />
+      <BookmarksView onopen={(u) => open(u, 'bookmark')} onchange={loadBookmarks} />
     {:else if pane === 'clear'}
       <ClearDataView />
     {:else if pane === 'settings'}
@@ -1146,6 +1202,9 @@
   .bm { flex: none; max-width: 160px; height: 22px; padding: 0 6px; display: flex; align-items: center; gap: 5px; border-radius: 4px; }
   .bt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bmedit { height: 22px; width: 160px; margin: 0; font-size: 12px; }
+  .bmask { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .bmask button { flex: none; height: 22px; padding: 0 8px; border-radius: 4px; }
+  .bmdelete { color: var(--danger, #c0392b); }
   .bmmore { flex: none; height: 22px; padding: 0 6px; color: var(--text-2); }
   .bmempty { color: var(--text-2); white-space: nowrap; }
   .slim { position: absolute; left: 0; right: 0; }

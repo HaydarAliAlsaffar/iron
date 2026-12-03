@@ -1,15 +1,20 @@
 <script lang="ts">
-  // History list for the sidebar: search, grouped by day, filter by site, delete a day.
+  // History list for the sidebar. No search: every visit, newest first, grouped by day, with Delete per visit and per day.
+  // A search or a site filter lists pages (one row each), which also reaches pages whose visits are over 90 days old.
   // Page titles and addresses are shown as text only. Every delete is a Rust command.
   import { invoke } from '@tauri-apps/api/core';
   import { hostOf } from './util';
 
   type Entry = { id: number; url: string; title: string; visit_count: number; last_visit_ms: number };
+  type Visit = { id: number; url_id: number; at_ms: number; url: string; title: string; transition: string };
   let { onopen }: { onopen: (url: string) => void } = $props();
 
   let query = $state('');
   let rows: Entry[] = $state([]);
+  let visits: Visit[] = $state([]);
+  let more = $state(false); // the visit list may have older visits
   let error = $state('');
+  let kept = ''; // the last action's error: a refresh does not clear it
   let confirming = $state(false);
   let site = $state(''); // show only this host ('' = all)
   let dayConfirm = $state(''); // the day whose delete is waiting for a second click
@@ -34,35 +39,68 @@
       return '';
     }
   };
+  // A search or a site filter shows pages; otherwise visits.
+  const paged = $derived(!!query || !!site);
+  // Pages that no listed visit points to (their visits are trimmed). Only judged when the visit list is complete.
+  const unlisted = $derived(paged || more ? 0 : rows.filter((r) => !visits.some((v) => v.url_id === r.id)).length);
   // Rows come newest first, so each day is one run of rows.
   const days = $derived.by(() => {
-    const out: { key: string; label: string; at: number; rows: Entry[] }[] = [];
-    for (const r of rows) {
-      const key = dayKey(r.last_visit_ms);
-      if (out.at(-1)?.key !== key) out.push({ key, label: dayLabel(r.last_visit_ms), at: r.last_visit_ms, rows: [] });
-      out.at(-1)!.rows.push(r);
-    }
+    const out: { key: string; label: string; at: number; rows: Entry[]; visits: Visit[] }[] = [];
+    const add = (at: number) => {
+      const key = dayKey(at);
+      if (out.at(-1)?.key !== key) out.push({ key, label: dayLabel(at), at, rows: [], visits: [] });
+      return out.at(-1)!;
+    };
+    if (paged) for (const r of rows) add(r.last_visit_ms).rows.push(r);
+    else for (const v of visits) add(v.at_ms).visits.push(v);
     return out;
   });
 
   async function load() {
     const mine = ++seq;
     try {
-      const r = await invoke<Entry[]>('list_history', { query, site });
-      if (mine === seq) {
-        rows = r;
-        error = '';
+      if (paged) {
+        const r = await invoke<Entry[]>('list_history', { query, site });
+        if (mine === seq) {
+          rows = r;
+          error = kept;
+        }
+      } else {
+        // Pages too: a page whose visits were trimmed is still history (it keeps Clear history on).
+        const [r, p] = await Promise.all([invoke<Visit[]>('list_visits', {}), invoke<Entry[]>('list_history', { query: '', site: '' })]);
+        if (mine === seq) {
+          visits = r;
+          rows = p;
+          more = r.length >= 500;
+          error = kept;
+        }
       }
     } catch (e) {
       error = String(e);
     }
   }
 
+  async function older() {
+    const last = visits.at(-1);
+    if (!last) return;
+    const mine = seq; // a reload while this waits makes the late page stale
+    try {
+      const r = await invoke<Visit[]>('list_visits', { beforeMs: last.at_ms, beforeId: last.id });
+      if (mine !== seq) return;
+      visits = [...visits, ...r];
+      more = r.length >= 500;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   async function run(cmd: string, args: Record<string, unknown> = {}) {
+    kept = '';
     try {
       await invoke(cmd, args);
     } catch (e) {
-      error = String(e);
+      kept = String(e); // a failed delete step (such as a backup that could not be removed) stays shown after the reload
+      error = kept;
     }
     confirming = false;
     dayConfirm = '';
@@ -72,6 +110,7 @@
   $effect(() => {
     void query;
     void site;
+    void paged;
     load();
   });
 </script>
@@ -86,9 +125,9 @@
     {#each days as d (d.key)}
       <li class="day">
         <span>{d.label}</span>
-        {#if !query && !site}
+        {#if !paged}
           {#if dayConfirm === d.key}
-            <button onclick={() => run('delete_history_day', { atMs: d.at })}>Delete pages last visited this day?</button>
+            <button onclick={() => run('delete_history_day', { atMs: d.at })}>Delete all visits this day?</button>
             <button onclick={() => (dayConfirm = '')}>Cancel</button>
           {:else}
             <button onclick={() => (dayConfirm = d.key)}>Delete this day</button>
@@ -101,19 +140,32 @@
             <button class="t" title={new Date(r.last_visit_ms).toLocaleString()} onclick={() => onopen(r.url)}>{r.title || r.url}</button>
             <button class="u" title="Show only this site" onclick={() => (site = hostname(r.url))}>{hostOf(r.url)}</button>
           </div>
-          <button class="x" aria-label="Delete this entry" onclick={() => run('delete_history', { id: r.id })}>x</button>
+          <button class="x" aria-label="Delete this entry" onclick={() => run('delete_history', { id: r.id, url: r.url })}>x</button>
+        </li>
+      {/each}
+      {#each d.visits as v (v.id)}
+        <li>
+          <div class="row">
+            <button class="t" title={new Date(v.at_ms).toLocaleString()} onclick={() => onopen(v.url)}>{v.title || v.url}</button>
+            <button class="u" title="Show only this site" onclick={() => (site = hostname(v.url))}>{new Date(v.at_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} {hostOf(v.url)}</button>
+          </div>
+          <button class="x" aria-label="Delete this visit" onclick={() => run('delete_visit', { id: v.id, urlId: v.url_id, atMs: v.at_ms })}>x</button>
         </li>
       {/each}
     {:else}
-      <li class="empty">{query || site ? 'Nothing matches.' : 'No history yet.'}</li>
+      {#if paged || rows.length === 0}<li class="empty">{paged ? 'Nothing matches.' : 'No history yet.'}</li>{/if}
     {/each}
+    {#if unlisted > 0}<li class="empty">Search to find older pages.</li>{/if}
+    {#if !paged && more}
+      <li><button onclick={older}>Show older</button></li>
+    {/if}
   </ul>
   <div class="foot">
     {#if confirming}
       <button onclick={() => run('clear_history')}>Really clear all?</button>
       <button onclick={() => (confirming = false)}>Cancel</button>
     {:else}
-      <button onclick={() => (confirming = true)} disabled={rows.length === 0}>Clear history</button>
+      <button onclick={() => (confirming = true)} disabled={rows.length + visits.length === 0}>Clear history</button>
     {/if}
   </div>
 </div>

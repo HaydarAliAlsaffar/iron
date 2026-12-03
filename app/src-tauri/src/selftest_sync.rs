@@ -427,6 +427,10 @@ impl super::Run {
             q.tick()?;
             p.tick()?;
         }
+        // The child's start-up check lets in only folders a selftest marked (main.rs `selftest_root_ok`).
+        for d in [root.join("p"), shared.clone()] {
+            let _ = std::fs::write(d.join(crate::SELFTEST_MARK), b"");
+        }
         let before_files = names(&shared);
         let before_rows = p.rows();
         drop(p);

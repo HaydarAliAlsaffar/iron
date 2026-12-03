@@ -1,5 +1,14 @@
 # Handoff
 
+## Session 02/12/26 to 03/12/26: comfort list done (lead summary)
+- Shipped to Iron Dev and the public repo: search suggestions (232846d, opt-in, Mac only), site info panel (0ebf8f7), Settings pane Cmd+, (13abd40), CiC round 5 tools (bbc5b48), Translate Page (7b165e4), tab placement + bookmark star card + download warnings with Delete to Trash, Clear list, search (a3954df), bookmarks bar (4208f0f). Last test count 533 pass.
+- Bookmarks bar: two Codex review rounds. Bar clicks and menu actions carry id plus shown URL (row ids can be reused); bookmark tabs get no opener chain and go after the pinned group when the active tab is pinned. Details in MODULES and DECISIONS.
+- Waiting on Ali: location spike click (worktree agent-abdd3a44eaf681356, `spikes/21-location/run.sh live`); hand checks for every item above (real menus, real Trash move, real https site info, GIF recording); schema questions (bookmark folders, per-visit history, dev+inode in download rows).
+- Repo health: iCloud had evicted .git packs (dataless) and node_modules; fixed with `brctl download`. 10 merged worktrees removed. New build copies go in ~/Developer/iron-wt, not .claude/worktrees (iCloud load). See memory icloud-duplicates and build-copies-outside-icloud.
+- Unmerged old worktrees still under .claude/worktrees (branches not ancestors of HEAD): check each before deleting; do not force.
+- Visible selftest groups (QOLD, DOWNLOADS, BASICS) still unrun on the latest code; run only when Ali is off the Mac.
+
+
 ## CiC round 5: resize_window, browser_batch, gif_creator (02/12/26)
 - Done: three CiC tools (tools 17 to 20). browser_batch in agent.rs (same path and limits as single calls, 50 max, no nesting); resize_window and gif_creator in agent_extra.rs; the GIF encoder is macOS ImageIO (mac/gif.rs), no crate added. Details in MODULES "CiC round 5", choices in DECISIONS 02/12/26.
 - Checks: cargo test 517 pass; cargo check and cargo check --features selftest clean of new warnings; IRON_ONLY_CIC_R5 6/6 several runs in a row (control keeprec fails 2 lines); IRON_ONLY_AGENT_ACT 57/57; IRON_ONLY_CLAUDE_ACT 20/20. The PW group's tool-list tripwire was updated but the PW group was not run.

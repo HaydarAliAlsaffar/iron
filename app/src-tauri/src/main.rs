@@ -176,7 +176,7 @@ async fn switch_tab(webview: Webview, id: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn navigate(webview: Webview, id: u32, input: String) -> Result<(), String> {
+async fn navigate(webview: Webview, id: u32, input: String, kind: Option<String>) -> Result<(), String> {
     tab_guard(&webview, id)?;
     // Ali's typing is his own input: the page it loads may ask about an app link once with no click.
     applinks::real_input();
@@ -184,7 +184,8 @@ async fn navigate(webview: Webview, id: u32, input: String) -> Result<(), String
     if let Some(r) = applinks::typed(webview.app_handle(), id, &input) {
         return r;
     }
-    tabs::navigate(webview.app_handle(), id, keywords::parse(webview.app_handle(), &input)?)
+    // `kind` says how Ali asked ("link" or "bookmark", for history only); none means he typed it.
+    tabs::navigate_as(webview.app_handle(), id, keywords::parse(webview.app_handle(), &input)?, kind.as_deref().unwrap_or("typed"))
 }
 
 #[tauri::command]
@@ -292,14 +293,43 @@ async fn delete_history_day(webview: Webview, at_ms: i64) -> Result<(), String> 
     history::delete_day(webview.app_handle(), at_ms)
 }
 
+/// One page of visits, newest first (at most 500). `before_ms` and `before_id` are the last visit of
+/// the page before: both or neither.
 #[tauri::command]
-async fn delete_history(webview: Webview, id: i64, url: Option<String>) -> Result<(), String> {
+async fn list_visits(webview: Webview, before_ms: Option<i64>, before_id: Option<i64>) -> Result<Vec<history::VisitEntry>, String> {
+    ipc_guard::guard(&webview)?;
+    let before = match (before_ms, before_id) {
+        (None, None) => None,
+        (Some(at), Some(id)) if at >= 0 => {
+            check_id(id)?;
+            Some((at, id))
+        }
+        _ => return Err("bad range".into()),
+    };
+    webview.state::<db::Db>().run(|c| history::list_visits(c, before))
+}
+
+/// Delete one visit. The id, the page and the time must all still match.
+#[tauri::command]
+async fn delete_visit(webview: Webview, id: i64, url_id: i64, at_ms: i64) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
     check_id(id)?;
-    if url.as_ref().is_some_and(|u| u.len() > nav::MAX_INPUT) {
-        return Err("address too long".into());
+    check_id(url_id)?;
+    if at_ms < 0 {
+        return Err("bad time".into());
     }
-    history::delete_entry(webview.app_handle(), id, url)
+    history::delete_visit_job(webview.app_handle(), id, url_id, at_ms)
+}
+
+#[tauri::command]
+async fn delete_history(webview: Webview, id: i64, url: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    check_id(id)?;
+    // The address is required: the row must still have it (ids are reused after a delete).
+    if url.is_empty() || url.len() > nav::MAX_INPUT {
+        return Err("bad address".into());
+    }
+    history::delete_entry(webview.app_handle(), id, Some(url))
 }
 
 #[tauri::command]
@@ -326,10 +356,16 @@ async fn add_bookmark(webview: Webview, url: String, title: String) -> Result<i6
 }
 
 #[tauri::command]
-async fn remove_bookmark(webview: Webview, id: i64) -> Result<(), String> {
+async fn remove_bookmark(webview: Webview, id: i64, url: String) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
     check_id(id)?;
-    webview.state::<db::Db>().run(|c| bookmarks::remove(c, id))?;
+    if url.len() > nav::MAX_INPUT {
+        return Err("address too long".into());
+    }
+    // The screen showed this id with this address; ids can be reused, so both must still match.
+    if webview.state::<db::Db>().run(|c| bookmarks::remove_exact(c, id, &url))? == 0 {
+        return Err("no such bookmark".into());
+    }
     sync_app::changed(webview.app_handle());
     Ok(())
 }
@@ -420,6 +456,99 @@ async fn open_bookmark_tab(webview: Webview, id: i64, url: String) -> Result<u32
 async fn bookmark_menu(webview: Webview, id: i64, url: String, x: f64, y: f64) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
     menu::bookmark_popup(webview.app_handle(), id, &url, x, y)
+}
+
+/// The folders with what is under each and the digest a delete carries back. The popover's bookmark card
+/// lists them too (its Folder box).
+#[tauri::command]
+async fn list_bookmark_folders(webview: Webview) -> Result<Vec<bookmarks::Folder>, String> {
+    ipc_guard::guard_ui(&webview)?;
+    webview.state::<db::Db>().run(bookmarks::list_folders)
+}
+
+fn check_folder_text(s: &str) -> Result<(), String> {
+    if s.chars().count() > bookmarks::MAX_FOLDER_NAME {
+        return Err("The folder name is too long.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn add_bookmark_folder(webview: Webview, parent: Option<i64>, name: String) -> Result<i64, String> {
+    ipc_guard::guard(&webview)?;
+    parent.map_or(Ok(()), check_id)?;
+    check_folder_text(&name)?;
+    let id = webview.state::<db::Db>().run(|c| bookmarks::add_folder(c, parent, &name, db::now_ms()))??;
+    ipc_guard::emit_ui(webview.app_handle(), "bookmarks-changed", ()); // a folder is not synced until it holds a bookmark
+    Ok(id)
+}
+
+/// Rename folder `id`, which the screen showed as `old_name`.
+#[tauri::command]
+async fn rename_bookmark_folder(webview: Webview, id: i64, old_name: String, name: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    check_id(id)?;
+    check_folder_text(&old_name)?;
+    check_folder_text(&name)?;
+    webview.state::<db::Db>().run(|c| bookmarks::rename_folder(c, id, &old_name, &name))??;
+    card_changed(webview.app_handle());
+    Ok(())
+}
+
+/// Delete folder `id` with everything in it. `digest` is what the screen showed it holding.
+#[tauri::command]
+async fn delete_bookmark_folder(webview: Webview, id: i64, name: String, digest: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    check_id(id)?;
+    check_folder_text(&name)?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("bad digest".into());
+    }
+    webview.state::<db::Db>().run(|c| bookmarks::delete_folder(c, id, &name, &digest))??;
+    card_changed(webview.app_handle());
+    Ok(())
+}
+
+/// Move bookmark `id` (the one with address `url`) to a folder, or to the top level with None.
+#[tauri::command]
+async fn move_bookmark(webview: Webview, id: i64, url: String, folder: Option<i64>) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    folder.map_or(Ok(()), check_id)?;
+    let app = webview.app_handle();
+    let b = bookmark_row(app, id, &url)?;
+    app.state::<db::Db>().run(|c| bookmarks::move_to(c, b.id, &b.url, folder))??;
+    card_changed(app);
+    Ok(())
+}
+
+/// The bar folder's dropdown: a native menu with the folder's bookmarks and subfolders.
+#[tauri::command]
+async fn bookmark_folder_menu(webview: Webview, id: i64, name: String, x: f64, y: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    check_id(id)?;
+    check_folder_text(&name)?;
+    menu::folder_popup(webview.app_handle(), id, &name, x, y)
+}
+
+/// Right-click on a bar folder: the native menu with Rename and Delete.
+#[tauri::command]
+async fn bookmark_folder_ctx(webview: Webview, id: i64, name: String, x: f64, y: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    check_id(id)?;
+    check_folder_text(&name)?;
+    menu::folder_ctx_popup(webview.app_handle(), id, &name, x, y)
+}
+
+/// The bookmark card's Folder box.
+#[tauri::command]
+async fn bookmark_card_move(webview: Webview, tab: u32, id: i64, folder: Option<i64>) -> Result<(), String> {
+    ipc_guard::guard_ui(&webview)?;
+    folder.map_or(Ok(()), check_id)?;
+    let app = webview.app_handle();
+    let b = card_same(app, tab, id)?;
+    app.state::<db::Db>().run(|c| bookmarks::move_to(c, b.id, &b.url, folder))??;
+    card_changed(app);
+    Ok(())
 }
 
 /// Rename bookmark `id` (title only), from the bar's own Edit box. `url` is the address the box was opened on.
@@ -968,6 +1097,74 @@ async fn pw_lock(webview: Webview) -> Result<(), String> {
     Ok(())
 }
 
+/// The file a selftest root carries, so the copies of Iron a selftest starts on it (a second Iron, a profile
+/// child) are let in, while any other existing folder is not.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub const SELFTEST_MARK: &str = ".iron-selftest-root";
+
+/// `--selftest --data-dir <dir>` is allowed only inside `temp`, and only on a folder that is new or empty,
+/// or one a selftest already marked (see SELFTEST_MARK). Anything else could be Ali's real data.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+fn selftest_root_ok(dir: &std::path::Path, temp: &std::path::Path) -> Result<(), String> {
+    let temp = std::fs::canonicalize(temp).map_err(|e| format!("no temp folder: {e}"))?;
+    // The folder may not exist yet: resolve its parent, which must.
+    let real = match std::fs::canonicalize(dir) {
+        Ok(p) => p,
+        Err(_) => {
+            let name = dir.file_name().ok_or("bad --data-dir")?;
+            std::fs::canonicalize(dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")))
+                .map_err(|_| "the --data-dir parent does not exist".to_string())?
+                .join(name)
+        }
+    };
+    if !real.starts_with(&temp) || real == temp {
+        return Err(format!("{} is not inside the temp folder", dir.display()));
+    }
+    match std::fs::read_dir(&real) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot read {}: {e}", dir.display())),
+        Ok(mut it) => {
+            if it.next().is_none() || real.join(SELFTEST_MARK).is_file() {
+                Ok(())
+            } else {
+                Err(format!("{} is not empty and is not a selftest folder", dir.display()))
+            }
+        }
+    }
+}
+
+/// The selftest build's start-up check, run in every mode (--selftest, --probe, --crash-probe, --shots,
+/// --sync-crash) before the db or anything else opens. Every folder it is given (`--data-dir`, or the two of
+/// `--sync-crash`) must pass `selftest_root_ok`. `--crash-probe` and `--shots` make no temp root of their
+/// own, so without `--data-dir` they would fall back to the real data folder: refused. Exit code 2.
+#[cfg(feature = "selftest")]
+fn selftest_startup_guard() {
+    let a: Vec<String> = std::env::args().collect();
+    let temp = std::env::temp_dir();
+    let refuse = |why: String| -> ! {
+        eprintln!("selftest: refusing to start: {why}");
+        std::process::exit(2)
+    };
+    let check = |d: Option<&String>| match d {
+        Some(d) => selftest_root_ok(std::path::Path::new(d), &temp).unwrap_or_else(|e| refuse(e)),
+        None => refuse("a folder argument is missing".into()),
+    };
+    if a.iter().any(|x| x.starts_with("--data-dir=")) {
+        refuse("use --data-dir <folder>".into());
+    }
+    if let Some(i) = a.iter().position(|x| x == "--sync-crash") {
+        check(a.get(i + 2));
+        check(a.get(i + 3));
+        return;
+    }
+    let has = |f: &str| a.iter().any(|x| x == f);
+    match a.iter().position(|x| x == "--data-dir") {
+        Some(i) => check(a.get(i + 1)),
+        None if (has("--crash-probe") || has("--shots")) && !has("--selftest") && !has("--probe") => refuse("this mode needs --data-dir (it would use the real data folder)".into()),
+        None => {}
+    }
+}
+
 // The data root: the first profile's folder, which also holds profiles.json and profiles/ (profiles.rs).
 // The selftest build can point it elsewhere with --data-dir, and a plain --selftest uses a fresh temp
 // folder, so tests never touch real data.
@@ -1008,6 +1205,9 @@ fn main() {
     if fake_chrome::run_if_named() {
         return;
     }
+    // Every test mode deletes things: check its folders before anything opens (fails closed).
+    #[cfg(feature = "selftest")]
+    selftest_startup_guard();
     // The sync crash test's child: runs the engine on a data dir and aborts at one boundary.
     #[cfg(all(feature = "selftest", target_os = "macos"))]
     if let Some(code) = selftest::sync_group::crash_child() {
@@ -1029,9 +1229,9 @@ fn main() {
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom,
-            suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename,
+            suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
             storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
-            most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day,
+            most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply
         ])
@@ -1063,6 +1263,10 @@ fn main() {
         .setup(move |app| {
             let root = data_root(app.handle(), selftest || urlprobe)?;
             db::make_private_dir(&root)?;
+            #[cfg(feature = "selftest")]
+            if hidden {
+                let _ = std::fs::write(root.join(SELFTEST_MARK), b"");
+            }
             profiles::NO_RELAUNCH.store(hidden, Ordering::SeqCst);
             // One Iron per data root, whatever the profile: the root lock comes before profiles.json is
             // read, and stays for the life of the process (profiles.rs `lock_root`). Then the profile;
@@ -1112,6 +1316,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             std::thread::spawn(brave::remove_stale);
             app.manage(db::DataDir(dir.clone()));
+            history::start(app.handle());
             #[cfg(feature = "selftest")]
             if urlprobe {
                 selftest::probe_seed_lists(&dir);
@@ -1290,4 +1495,32 @@ fn main() {
             profiles::on_exit();
         }
     });
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::{selftest_root_ok, SELFTEST_MARK};
+
+    #[test]
+    fn selftest_root_rules() {
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let base = temp.join(format!("iron-root-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let (fresh, full, marked) = (base.join("fresh"), base.join("full"), base.join("marked"));
+        assert!(selftest_root_ok(&fresh, &temp).is_ok(), "a new folder");
+        std::fs::create_dir(&fresh).unwrap();
+        assert!(selftest_root_ok(&fresh, &temp).is_ok(), "an empty folder");
+        std::fs::create_dir(&full).unwrap();
+        std::fs::write(full.join("browser.db"), b"x").unwrap();
+        assert!(selftest_root_ok(&full, &temp).is_err(), "a folder with files");
+        std::fs::create_dir(&marked).unwrap();
+        std::fs::write(marked.join("browser.db"), b"x").unwrap();
+        std::fs::write(marked.join(SELFTEST_MARK), b"").unwrap();
+        assert!(selftest_root_ok(&marked, &temp).is_ok(), "a selftest's own folder");
+        assert!(selftest_root_ok(&temp, &temp).is_err(), "the temp folder itself");
+        assert!(selftest_root_ok(std::path::Path::new("/Users"), &temp).is_err(), "outside temp");
+        assert!(selftest_root_ok(&base.join("../.."), &temp).is_err(), "dot-dot out of temp");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

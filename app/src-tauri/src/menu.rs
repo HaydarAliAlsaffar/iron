@@ -924,6 +924,242 @@ pub fn arm_bookmark_popup(id: i64, url: &str) -> u64 {
     seq
 }
 
+// ---- Bar folders: the dropdown and the right-click menu (native, like the bookmark menu above) ----
+
+/// Most items at one level of a folder dropdown; more become "More in Bookmarks".
+const FOLD_LEVEL: usize = 500;
+/// The text of one item is cut to this many characters.
+const FOLD_TEXT: usize = 60;
+
+/// One entry of a folder dropdown. Pure data, so the selftest can arm the same state without a native menu.
+#[derive(Debug, PartialEq)]
+enum FoldNode {
+    Bm { id: i64, url: String, title: String },
+    Dir { name: String, kids: Vec<FoldNode> },
+    Empty,
+    More,
+}
+
+/// The dropdown items of folder `id`: its folders (by name) then its bookmarks (newest first), at most
+/// FOLD_LEVEL per level. Read from the database in one go, so the menu is one consistent picture.
+fn fold_nodes(app: &AppHandle, id: i64) -> Result<Vec<FoldNode>, String> {
+    use std::collections::BTreeMap;
+    let (folders, marks) = app.state::<crate::db::Db>().run(|c| Ok((crate::bookmarks::list_folders(c)?, crate::bookmarks::list(c)?)))?;
+    let mut kids: BTreeMap<i64, Vec<(String, i64)>> = BTreeMap::new();
+    for f in &folders {
+        if let Some(p) = f.parent_id {
+            kids.entry(p).or_default().push((f.name.to_lowercase(), f.id));
+        }
+    }
+    let names: BTreeMap<i64, &str> = folders.iter().map(|f| (f.id, f.name.as_str())).collect();
+    fn level(id: i64, kids: &BTreeMap<i64, Vec<(String, i64)>>, names: &BTreeMap<i64, &str>, marks: &[crate::bookmarks::Bookmark], depth: usize) -> Vec<FoldNode> {
+        let mut out = vec![];
+        let mut subs = kids.get(&id).cloned().unwrap_or_default();
+        subs.sort();
+        let items = subs.len() + marks.iter().filter(|m| m.folder_id == Some(id)).count();
+        for (_, sub) in subs {
+            if out.len() >= FOLD_LEVEL || depth >= crate::bookmarks::MAX_FOLDER_DEPTH {
+                break;
+            }
+            out.push(FoldNode::Dir { name: names.get(&sub).map_or(String::new(), |n| n.to_string()), kids: level(sub, kids, names, marks, depth + 1) });
+        }
+        for m in marks.iter().filter(|m| m.folder_id == Some(id)) {
+            if out.len() >= FOLD_LEVEL {
+                break;
+            }
+            out.push(FoldNode::Bm { id: m.id, url: m.url.clone(), title: m.title.clone() });
+        }
+        if items > out.len() {
+            out.push(FoldNode::More);
+        }
+        if out.is_empty() {
+            out.push(FoldNode::Empty);
+        }
+        out
+    }
+    Ok(level(id, &kids, &names, &marks, 0))
+}
+
+fn fold_ids(nodes: &[FoldNode], out: &mut std::collections::BTreeMap<i64, String>) {
+    for n in nodes {
+        match n {
+            FoldNode::Bm { id, url, .. } => {
+                out.insert(*id, url.clone());
+            }
+            FoldNode::Dir { kids, .. } => fold_ids(kids, out),
+            _ => {}
+        }
+    }
+}
+
+/// The latest folder dropdown: its number and, for each bookmark in it, the address the bar showed.
+static FOLD_POPUP: Mutex<Option<(u64, std::collections::BTreeMap<i64, String>)>> = Mutex::new(None);
+/// The latest folder right-click menu: its number, folder id and name.
+static FCTX_POPUP: Mutex<Option<(u64, i64, String)>> = Mutex::new(None);
+
+/// What a `bmfold:<seq>:<bookmark id | more | empty>` id asks for, if it names the current dropdown and
+/// one of its own items. The state is taken only then (compared under the lock).
+#[derive(Debug, PartialEq)]
+enum FoldPick {
+    Open(i64, String),
+    More,
+}
+
+fn fold_take(id: &str) -> Option<FoldPick> {
+    let mut p = id.strip_prefix("bmfold:")?.split(':');
+    let (seq, what) = (p.next()?.parse::<u64>().ok()?, p.next()?);
+    if p.next().is_some() {
+        return None;
+    }
+    let mut slot = FOLD_POPUP.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "selftest")]
+    let any_seq = crate::bookmarks::control("popup");
+    #[cfg(not(feature = "selftest"))]
+    let any_seq = false;
+    let (s, map) = slot.as_ref()?;
+    if *s != seq && !any_seq {
+        return None;
+    }
+    let pick = if what == "more" {
+        FoldPick::More
+    } else {
+        let bm = what.parse::<i64>().ok()?;
+        FoldPick::Open(bm, map.get(&bm)?.clone())
+    };
+    *slot = None;
+    Some(pick)
+}
+
+/// Check folder `id` is still called `name`, make the items and remember them as the current dropdown.
+fn fold_prepare(app: &AppHandle, id: i64, name: &str) -> Result<(u64, Vec<FoldNode>), String> {
+    let found = app.state::<crate::db::Db>().run(crate::bookmarks::list_folders)?.into_iter().any(|f| f.id == id && f.name == name);
+    if !found {
+        return Err(crate::bookmarks::CHANGED.into());
+    }
+    let nodes = fold_nodes(app, id)?;
+    let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut map = std::collections::BTreeMap::new();
+    fold_ids(&nodes, &mut map);
+    *FOLD_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, map));
+    Ok((seq, nodes))
+}
+
+fn cut(s: &str) -> String {
+    let t: String = s.chars().take(FOLD_TEXT).collect();
+    if t.chars().count() < s.chars().count() {
+        format!("{t}\u{2026}")
+    } else {
+        t
+    }
+}
+
+fn fold_items(app: &AppHandle, seq: u64, nodes: &[FoldNode]) -> Result<Vec<Box<dyn IsMenuItem<Wry>>>, String> {
+    let e = |e: tauri::Error| e.to_string();
+    let mut out: Vec<Box<dyn IsMenuItem<Wry>>> = vec![];
+    for n in nodes {
+        out.push(match n {
+            FoldNode::Bm { id, title, url } => Box::new(MenuItem::with_id(app, format!("bmfold:{seq}:{id}"), cut(if title.is_empty() { url } else { title }), true, None::<&str>).map_err(e)?),
+            FoldNode::Dir { name, kids } => {
+                let inner = fold_items(app, seq, kids)?;
+                let refs: Vec<&dyn IsMenuItem<Wry>> = inner.iter().map(|k| k.as_ref()).collect();
+                Box::new(Submenu::with_items(app, cut(name), true, &refs).map_err(e)?)
+            }
+            FoldNode::Empty => Box::new(MenuItem::with_id(app, format!("bmfold:{seq}:empty"), "Empty", false, None::<&str>).map_err(e)?),
+            FoldNode::More => Box::new(MenuItem::with_id(app, format!("bmfold:{seq}:more"), "More in Bookmarks", true, None::<&str>).map_err(e)?),
+        });
+    }
+    Ok(out)
+}
+
+fn popup_pos(app: &AppHandle, x: f64, y: f64) -> Result<(tauri::Window, LogicalPosition<f64>), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("bad position".into());
+    }
+    let win = app.get_window("main").ok_or("no window")?;
+    let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
+    Ok((win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))))
+}
+
+/// Pop up the dropdown of bar folder `id` (called `name`) at (x, y): its bookmarks and folders as nested
+/// submenus. Item ids are made here (`bmfold:<seq>:<bookmark id>`), never taken from the chrome.
+pub fn folder_popup(app: &AppHandle, id: i64, name: &str, x: f64, y: f64) -> Result<(), String> {
+    let (win, at) = popup_pos(app, x, y)?;
+    let (seq, nodes) = fold_prepare(app, id, name)?;
+    let items = fold_items(app, seq, &nodes)?;
+    let refs: Vec<&dyn IsMenuItem<Wry>> = items.iter().map(|k| k.as_ref()).collect();
+    let menu = Menu::with_items(app, &refs).map_err(|e| e.to_string())?;
+    menu.popup_at(win, at).map_err(|e| e.to_string())
+}
+
+/// Selftest: act as if the dropdown of folder `id` was just opened. Returns its number.
+#[cfg(feature = "selftest")]
+pub fn arm_folder_popup(app: &AppHandle, id: i64, name: &str) -> Result<u64, String> {
+    fold_prepare(app, id, name).map(|(seq, _)| seq)
+}
+
+/// A click in the dropdown: the bookmark is read again (id and address must still match what the
+/// dropdown showed), then the chrome opens it in the current tab as a bar click does.
+fn fold_click(app: &AppHandle, id: &str) -> Result<(), String> {
+    let Some(pick) = fold_take(id) else { return Ok(()) };
+    match pick {
+        FoldPick::More => app.emit_to(CHROME, "bookmarks-pane", ()).map_err(|e| e.to_string()),
+        FoldPick::Open(bm, url) => {
+            let row = crate::bookmark_row(app, bm, &url)?;
+            crate::applinks::real_input();
+            app.emit_to(CHROME, "bookmark-open", row.url).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// The folder and action in a `bmfctx:<seq>:<folder>:<action>` id, if it names the current menu.
+fn fctx_take(id: &str) -> Option<(i64, String, &str)> {
+    let mut p = id.strip_prefix("bmfctx:")?.split(':');
+    let (seq, f, action) = (p.next()?.parse::<u64>().ok()?, p.next()?.parse::<i64>().ok()?, p.next()?);
+    if p.next().is_some() || !matches!(action, "rename" | "delete") {
+        return None;
+    }
+    let mut slot = FCTX_POPUP.lock().unwrap_or_else(|e| e.into_inner());
+    if !slot.as_ref().is_some_and(|s| (s.0, s.1) == (seq, f)) {
+        return None;
+    }
+    slot.take().map(|s| (f, s.2, action))
+}
+
+/// Right-click on a bar folder: Rename and Delete. Each asks the chrome (its inline box and its strip).
+pub fn folder_ctx_popup(app: &AppHandle, id: i64, name: &str, x: f64, y: f64) -> Result<(), String> {
+    let (win, at) = popup_pos(app, x, y)?;
+    fctx_found(app, id, name)?;
+    let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let act = |action: &str, text: &str| MenuItem::with_id(app, format!("bmfctx:{seq}:{id}:{action}"), text, true, None::<&str>).map_err(|e| e.to_string());
+    let (rename, delete) = (act("rename", "Rename")?, act("delete", "Delete")?);
+    let menu = Menu::with_items(app, &[&rename, &delete]).map_err(|e| e.to_string())?;
+    *FCTX_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, name.to_string()));
+    menu.popup_at(win, at).map_err(|e| e.to_string())
+}
+
+fn fctx_found(app: &AppHandle, id: i64, name: &str) -> Result<(), String> {
+    let found = app.state::<crate::db::Db>().run(crate::bookmarks::list_folders)?.into_iter().any(|f| f.id == id && f.name == name);
+    if found {
+        Ok(())
+    } else {
+        Err(crate::bookmarks::CHANGED.into())
+    }
+}
+
+/// Selftest: act as if the right-click menu of folder `id` was just opened. Returns its number.
+#[cfg(feature = "selftest")]
+pub fn arm_folder_ctx(id: i64, name: &str) -> u64 {
+    let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    *FCTX_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, name.to_string()));
+    seq
+}
+
+fn fctx_click(app: &AppHandle, id: &str) -> Result<(), String> {
+    let Some((folder, name, action)) = fctx_take(id) else { return Ok(()) };
+    fctx_found(app, folder, &name)?; // the folder may be gone or renamed since the menu opened
+    app.emit_to(CHROME, "bookmark-folder-act", serde_json::json!({ "id": folder, "action": action })).map_err(|e| e.to_string())
+}
+
 /// Selftest: act as if the tab menu of tab `id` was just opened (the real one is a native popup that
 /// waits for a click). Returns its number, which the item ids carry.
 #[cfg(feature = "selftest")]
@@ -1139,6 +1375,12 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
     if id.starts_with(HIST_OPEN) || id.starts_with(HIST_REOPEN) {
         return hist_click(app, id);
     }
+    if id.starts_with("bmfold:") {
+        return fold_click(app, id);
+    }
+    if id.starts_with("bmfctx:") {
+        return fctx_click(app, id);
+    }
     if id.starts_with("bmact:") {
         // Only the latest popup and only its own bookmark: the state is taken only when the id matches it,
         // so a late event of an older popup does not use up the current one.
@@ -1319,7 +1561,7 @@ pub fn preferred_language() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_choice, bm_take, BM_POPUP, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, tabact_choice, SHORTCUTS};
+    use super::{agent_choice, bm_take, BM_POPUP, fctx_take, fold_take, FoldPick, FCTX_POPUP, FOLD_POPUP, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, tabact_choice, SHORTCUTS};
 
     #[test]
     fn history_labels_and_ids() {
@@ -1416,6 +1658,28 @@ mod tests {
         assert_eq!(bm_take("bmact:8:3:edit"), Some((3, "https://a.test/".to_string(), "edit")));
         assert!(BM_POPUP.lock().unwrap().is_none());
         assert_eq!(bm_take("bmact:8:3:edit"), None, "one choice per popup");
+    }
+
+    #[test]
+    fn folder_menu_events_use_only_their_own_popup() {
+        let map: std::collections::BTreeMap<i64, String> = [(3, "https://a.test/".to_string())].into_iter().collect();
+        *FOLD_POPUP.lock().unwrap() = Some((8, map));
+        // An older dropdown, a bookmark that is not in it, and bad shapes leave the state alone.
+        for bad in ["bmfold:7:3", "bmfold:8:4", "bmfold:8:x", "bmfold:8", "bmfold:8:3:x", "bmfold:x:3", "bmact:8:3"] {
+            assert_eq!(fold_take(bad), None, "{bad}");
+            assert!(FOLD_POPUP.lock().unwrap().is_some(), "{bad} used up the dropdown");
+        }
+        assert_eq!(fold_take("bmfold:8:3"), Some(FoldPick::Open(3, "https://a.test/".to_string())));
+        assert_eq!(fold_take("bmfold:8:3"), None, "one choice per dropdown");
+        *FOLD_POPUP.lock().unwrap() = Some((9, Default::default()));
+        assert_eq!(fold_take("bmfold:9:more"), Some(FoldPick::More));
+        *FCTX_POPUP.lock().unwrap() = Some((5, 2, "Work".to_string()));
+        for bad in ["bmfctx:4:2:delete", "bmfctx:5:3:delete", "bmfctx:5:2:nope", "bmfctx:5:2", "bmfctx:5:2:delete:x"] {
+            assert_eq!(fctx_take(bad), None, "{bad}");
+            assert!(FCTX_POPUP.lock().unwrap().is_some());
+        }
+        assert_eq!(fctx_take("bmfctx:5:2:rename"), Some((2, "Work".to_string(), "rename")));
+        assert_eq!(fctx_take("bmfctx:5:2:rename"), None);
     }
 
     #[test]

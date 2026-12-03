@@ -47,14 +47,32 @@ pub fn run(app: &tauri::AppHandle, range: &str, history: bool, cookies: bool, ca
         return Err("Pick something to clear.".into());
     }
     let since = since_ms(range, crate::db::now_ms())?;
+    // Every ticked part runs, even if an earlier one failed; the errors come back together.
+    let mut steps: Vec<Step<'_>> = vec![];
     if history {
-        crate::history::clear_since(app, since)?;
+        steps.push(Box::new(|| crate::history::clear_since(app, since)));
     }
     if cookies || cache {
-        crate::mac::sitedata::clear_since(app, since, cookies, cache).map_err(|e| format!("Could not clear site data: {e}"))?;
+        steps.push(Box::new(|| crate::mac::sitedata::clear_since(app, since, cookies, cache).map_err(|e| format!("Could not clear site data: {e}"))));
     }
-    note("cleardata", "cleared");
-    Ok(())
+    let r = run_all(steps);
+    if r.is_ok() {
+        note("cleardata", "cleared");
+    }
+    r
+}
+
+type Step<'a> = Box<dyn FnOnce() -> Result<(), String> + 'a>;
+
+/// Run every step in order, whatever the earlier ones did. All the errors, joined, or Ok.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn run_all(steps: Vec<Step<'_>>) -> Result<(), String> {
+    let errors: Vec<String> = steps.into_iter().filter_map(|s| s().err()).collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(" "))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -65,6 +83,29 @@ pub fn run(_: &tauri::AppHandle, _: &str, _: bool, _: bool, _: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_part_runs_after_an_error() {
+        use std::cell::Cell;
+        let ran = Cell::new(0);
+        let steps: Vec<Step<'_>> = vec![
+            Box::new(|| {
+                ran.set(ran.get() + 1);
+                Err("History failed.".into())
+            }),
+            Box::new(|| {
+                ran.set(ran.get() + 1);
+                Ok(())
+            }),
+            Box::new(|| {
+                ran.set(ran.get() + 1);
+                Err("Site data failed.".into())
+            }),
+        ];
+        assert_eq!(run_all(steps), Err("History failed. Site data failed.".to_string()));
+        assert_eq!(ran.get(), 3);
+        assert_eq!(run_all(vec![]), Ok(()));
+    }
 
     #[test]
     fn ranges() {

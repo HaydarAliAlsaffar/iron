@@ -799,15 +799,25 @@ const ATTACK_JS: &str = r#"
     ["web_suggest", { query: "cats", tab: null }],
     ["web_suggest_setting", { choice: true }],
     ["list_history", { query: null }],
-    ["delete_history", { id: 1 }],
+    ["delete_history", { id: 1, url: "https://x.test/" }],
     ["clear_history", {}],
     ["delete_history_day", { atMs: 1 }],
+    ["list_visits", {}],
+    ["delete_visit", { id: 1, urlId: 1, atMs: 1 }],
     ["add_bookmark", { url: pwn, title: "pwned" }],
-    ["remove_bookmark", { id: 1 }],
+    ["remove_bookmark", { id: 1, url: "https://x.test/" }],
     ["list_bookmarks", {}],
     ["open_bookmark_tab", { id: 1, url: "https://x.test/" }],
     ["bookmark_menu", { id: 1, url: "https://x.test/", x: 1, y: 1 }],
     ["bookmark_rename", { id: 1, url: "https://x.test/", title: "x" }],
+    ["list_bookmark_folders", {}],
+    ["add_bookmark_folder", { parent: null, name: "pwned" }],
+    ["rename_bookmark_folder", { id: 1, oldName: "x", name: "y" }],
+    ["delete_bookmark_folder", { id: 1, name: "x", digest: "0".repeat(64) }],
+    ["move_bookmark", { id: 1, url: "https://x.test/", folder: null }],
+    ["bookmark_folder_menu", { id: 1, name: "x", x: 1, y: 1 }],
+    ["bookmark_folder_ctx", { id: 1, name: "x", x: 1, y: 1 }],
+    ["bookmark_card_move", { tab: 1, id: 1, folder: null }],
     ["storage_status", {}],
     ["session_offer", {}],
     ["restore_session", {}],
@@ -1177,12 +1187,22 @@ const ATTACKED: &[&str] = &[
     "delete_history",
     "clear_history",
     "delete_history_day",
+    "list_visits",
+    "delete_visit",
     "add_bookmark",
     "remove_bookmark",
     "list_bookmarks",
     "open_bookmark_tab",
     "bookmark_menu",
     "bookmark_rename",
+    "list_bookmark_folders",
+    "add_bookmark_folder",
+    "rename_bookmark_folder",
+    "delete_bookmark_folder",
+    "move_bookmark",
+    "bookmark_folder_menu",
+    "bookmark_folder_ctx",
+    "bookmark_card_move",
     "storage_status",
     "session_offer",
     "restore_session",
@@ -1964,7 +1984,7 @@ impl Run {
         sleep(Duration::from_millis(500));
         let n = db.run(crate::bookmarks::list).unwrap_or_default().iter().filter(|b| b.title == "x").count();
         let id = find().map(|b| b.id).unwrap_or(0);
-        self.chrome_eval(&format!("window.__TAURI_INTERNALS__.invoke('remove_bookmark', {{ id: {id} }})"))?;
+        self.chrome_eval(&format!("window.__TAURI_INTERNALS__.invoke('remove_bookmark', {{ id: {id}, url: '{url}' }})"))?;
         if n == 0 && wait(|| find().is_none()) {
             Ok("chrome added and removed a bookmark; file:, javascript:, tauri: and junk were refused".into())
         } else {
@@ -12645,10 +12665,28 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only the per-visit history lines (IRON_ONLY_VISITS=1). Hidden, fixture pages only.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_VISITS").is_some() {
+            run.visits_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the bookmarks bar lines (IRON_ONLY_BMBAR=1). Hidden.
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_BMBAR").is_some() {
             run.bmbar_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the bookmark folder lines (IRON_ONLY_BMFOLDERS=1). Hidden.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_BMFOLDERS").is_some() {
+            run.bmfold_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -12789,6 +12827,14 @@ pub fn spawn(app: AppHandle) {
         // is the negative control for one ask line).
         if std::env::var_os("IRON_ONLY_DOWNLOADS").is_some() {
             run.downloads_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the download id lines (IRON_ONLY_DLIDS=1; selftest_dlids.rs). Hidden.
+        if std::env::var_os("IRON_ONLY_DLIDS").is_some() {
+            run.dlids_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24423,10 +24469,18 @@ mod small_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_clear.rs"]
 mod clear_group;
+// ---- Per-visit history (IRON_ONLY_VISITS), in selftest_visits.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_visits.rs"]
+mod visits_group;
 // ---- Bookmarks bar (IRON_ONLY_BMBAR), in selftest_bmbar.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_bmbar.rs"]
 mod bmbar_group;
+// ---- Bookmark folders (IRON_ONLY_BMFOLDERS), in selftest_bmfold.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_bmfold.rs"]
+mod bmfold_group;
 // ---- Settings pane (IRON_ONLY_SETTINGS), in selftest_settings.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_settings.rs"]
@@ -24458,6 +24512,9 @@ mod siteinfo_group;
 // ---- Downloads and Ask Where to Save Each File (IRON_ONLY_DOWNLOADS), in selftest_dl.rs ----
 #[path = "selftest_dl.rs"]
 mod dl;
+// ---- Download rows store dev + inode (IRON_ONLY_DLIDS), in selftest_dlids.rs ----
+#[path = "selftest_dlids.rs"]
+mod dlids;
 
 // ---- Phase 7 item 6: sync (IRON_ONLY_SYNC), in selftest_sync.rs ----
 #[cfg(target_os = "macos")]
@@ -24495,6 +24552,10 @@ struct ProfileChild {
 impl ProfileChild {
     fn spawn(root: &std::path::Path, env: &[(&str, String)], args: &[&str]) -> Result<Self, String> {
         let mut cmd = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        // The child's startup check lets in a folder a selftest marked (main.rs `selftest_root_ok`).
+        if root.is_dir() {
+            let _ = std::fs::write(root.join(crate::SELFTEST_MARK), b"");
+        }
         cmd.args(["--selftest", "--data-dir"]).arg(root).args(args).env(PROFILE_CHILD, "1");
         for k in ["IRON_ONLY_SYNC", "IRON_ONLY_PROFILES", "IRON_ONLY_OPEN", "IRON_ONLY_BASICS", "IRON_ONLY_USER", "IRON_ONLY_SLEEP", "IRON_PROFILE_URL", "IRON_PROFILE_CHROME"] {
             cmd.env_remove(k);

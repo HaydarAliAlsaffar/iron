@@ -323,6 +323,7 @@ impl Run {
         self.report("downloads progress: a running download sends its bytes (with the real total), and once nothing runs the events and the timer stop", r);
         let r = self.dl_open();
         self.report("downloads open: Open takes our own finished row only; an unknown id and a file changed after the download are refused (IRON_DLASK_CONTROL=nochange)", r);
+        self.dlids_group();
         let r = self.dl_tab_closed();
         self.report("downloads progress: closing the tab during a download still ends it, and the timer and the ring stop", r);
         let (r, stopped) = self.dl_cancel();

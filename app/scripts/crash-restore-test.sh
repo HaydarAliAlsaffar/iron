@@ -28,6 +28,7 @@ wait_for() { # file, pattern, seconds
 }
 # Tabs point at a closed local port, so nothing touches the network.
 mkdir -m 700 "$DATA"
+: > "$DATA/.iron-selftest-root" # the test build only starts on a new, empty or marked folder
 printf '{"tabs":["http://127.0.0.1:1/a","http://127.0.0.1:1/b","http://127.0.0.1:1/c"],"active":1,"closed":[]}' > "$DATA/session.json"
 
 echo "== run 1: clean start, then kill -9"

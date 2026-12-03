@@ -236,6 +236,10 @@ pub struct Tab {
     /// The tab just woke: its first commit is the old page again, not a new visit for history.
     #[serde(skip)]
     woke: bool,
+    /// How the next commit was asked for (typed, reload, back_forward, bookmark) and when. History
+    /// uses it only if under HINT_SECS old; otherwise the visit is a link. Information only.
+    #[serde(skip)]
+    hint: Option<(&'static str, Instant)>,
     /// The address the saved list ends on (what WebKit shows when it is restored). A wake is only
     /// confirmed when the view shows this address, loaded.
     #[serde(skip)]
@@ -286,7 +290,7 @@ pub struct Tab {
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, slept: None, seen: Instant::now(), touched: false, woke: false, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, slept: None, seen: Instant::now(), touched: false, woke: false, hint: None, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
     }
 
     fn home(id: u32) -> Tab {
@@ -1911,6 +1915,10 @@ fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>, 
     }
     let id = with(app, |i| {
         let id = reserve(i, &url, opener, chain, false);
+        if after.is_some() {
+            // Only the bookmarks bar opens a tab this way: its visit is a bookmark visit.
+            i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.hint = Some(("bookmark", Instant::now())));
+        }
         // A bookmark is Ali's own action, not a page opening a tab: it sits right after the tab that is
         // active now, with no opener chain and no inherited seal (`reserve` got no opener).
         // The place is worked out first (the new tab is last); a missing target leaves it last.
@@ -2158,6 +2166,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             // A freeze at this commit: (commit, freeze number, was frozen, job, store number).
             let mut froze: Option<(u32, u64, bool, u64, u64)> = None;
             let (mut revive, mut title, mut quiet, mut ended) = (false, String::new(), false, false);
+            let mut transition = "link";
             // A new page in a full-screen tab ends the full screen (before the tab lock is taken).
             if !done {
                 if let Some(n) = wv.label().strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) {
@@ -2184,6 +2193,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                         t.file = None;
                     }
                     quiet = std::mem::take(&mut t.woke);
+                    transition = t.hint.take().filter(|(_, at)| at.elapsed().as_secs() < HINT_SECS).map_or("link", |(k, _)| k);
                     // An agent tab that commits an origin Claude was not let into is frozen at once,
                     // in the same step as the commit, so no tool call can see it unfrozen.
                     // A view's first commit on about:blank is Iron's own blank start (a wake's view starts
@@ -2219,7 +2229,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 }
             } else {
                 if !hidden && !quiet {
-                    crate::history::visit(wv.app_handle(), &url);
+                    crate::history::visit(wv.app_handle(), &url, transition);
                 }
                 if !hidden {
                     crate::favicon::committed(wv.app_handle(), &url);
@@ -3902,8 +3912,28 @@ pub fn nth(app: &AppHandle, n: Option<usize>) -> Result<(), String> {
     show_only(app, t.ok_or("no such tab")?.id)
 }
 
-/// Navigate tab `id` from the chrome's address bar (Ali's own).
+/// A hint older than this is ignored (a failed navigation can leave one behind).
+const HINT_SECS: u64 = 30;
+
+/// Note how tab `id`'s next commit was asked for (see `Tab::hint`).
+pub fn set_hint(app: &AppHandle, id: u32, kind: &'static str) {
+    update(app, &label(id), |t| t.hint = Some((kind, Instant::now())));
+}
+
+/// Navigate tab `id` from the chrome's address bar (Ali's own). The visit counts as typed.
 pub fn navigate(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
+    navigate_as(app, id, url, "typed")
+}
+
+/// Same, for a load Ali started from the chrome that is not typing: `kind` is "link" or "bookmark".
+/// Anything else counts as typed (the address bar).
+pub fn navigate_as(app: &AppHandle, id: u32, url: Url, kind: &str) -> Result<(), String> {
+    let kind = match kind {
+        "link" => "link",
+        "bookmark" => "bookmark",
+        _ => "typed",
+    };
+    set_hint(app, id, kind);
     navigate_tab(app, id, url, true)
 }
 
@@ -3947,7 +3977,7 @@ fn leave_home(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
     // "pinned tabs come first").
     let pinned = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.pinned));
     let woke = with(app, |i| {
-        i.tabs.iter_mut().find(|t| t.id == id && t.home).map(|t| *t = Tab { target: url.as_str().to_string(), lazy: true, pinned: pinned && !qol2_control("losepin"), ..Tab::blank(id) }).is_some()
+        i.tabs.iter_mut().find(|t| t.id == id && t.home).map(|t| *t = Tab { target: url.as_str().to_string(), lazy: true, pinned: pinned && !qol2_control("losepin"), hint: t.hint, ..Tab::blank(id) }).is_some()
     });
     if !woke {
         return Err("that tab changed, try again".into());
@@ -3966,11 +3996,15 @@ fn leave_home(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
 }
 
 pub fn back(app: &AppHandle, id: u32) -> Result<(), String> {
-    history(&webview(app, id)?, false)
+    let w = webview(app, id)?;
+    set_hint(app, id, "back_forward");
+    history(&w, false)
 }
 
 pub fn forward(app: &AppHandle, id: u32) -> Result<(), String> {
-    history(&webview(app, id)?, true)
+    let w = webview(app, id)?;
+    set_hint(app, id, "back_forward");
+    history(&w, true)
 }
 
 #[cfg(target_os = "macos")]
@@ -4227,6 +4261,7 @@ pub fn nav_requests(app: &AppHandle, id: u32) -> u32 {
 
 fn reload_with(app: &AppHandle, id: u32, hard: bool) -> Result<(), String> {
     let w = webview(app, id)?;
+    set_hint(app, id, "reload");
     let retry = with(app, |i| i.tabs.iter().find(|t| t.id == id).filter(|t| t.failed || t.url.is_empty()).map(|t| if t.crashed && !t.url.is_empty() { t.url.clone() } else { t.target.clone() }));
     // A local page (the tab has not committed a web page since it was handed over) always reloads
     // through `load_file`, failed or not, so the file checks run again. Never `navigate` or WebKit's

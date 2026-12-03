@@ -26,6 +26,8 @@
     "allow-bookmark-card",
     "allow-bookmark-card-rename",
     "allow-bookmark-card-remove",
+    "allow-bookmark-card-move",
+    "allow-list-bookmark-folders",
     "allow-rule-log",
     "allow-allow-rule",
     "allow-agent-log",
