@@ -556,6 +556,25 @@ pub fn alert(app: &AppHandle, title: &str, text: &str, buttons: &[&str]) -> Resu
     rx.recv().map_err(|_| note("alert", "closed without an answer"))
 }
 
+/// A yes or no question where Cancel is the default button (Return and Escape both cancel). True only for `yes`.
+/// Off the main thread. Err(()) if the alert never showed.
+pub fn confirm_cancel_first(app: &AppHandle, title: &str, text: &str, yes: &str) -> Result<bool, ()> {
+    let (title, text, yes) = (title.to_string(), text.to_string(), yes.to_string());
+    let (tx, rx) = channel::<bool>();
+    app.run_on_main_thread(move || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let a = NSAlert::new(mtm);
+        a.setMessageText(&NSString::from_str(&title));
+        a.setInformativeText(&NSString::from_str(&text));
+        a.addButtonWithTitle(&NSString::from_str("Cancel"));
+        a.addButtonWithTitle(&NSString::from_str(&yes));
+        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+        let _ = tx.send(a.runModal() - objc2_app_kit::NSAlertFirstButtonReturn == 1);
+    })
+    .map_err(|_| ())?;
+    rx.recv().map_err(|_| ())
+}
+
 /// A native alert with one text box (File > Profile > New Profile). `ok` is the main button, Cancel
 /// comes after it. Some(text) for `ok`, None for Cancel; Err(()) if it never showed. Off the main thread.
 /// The text is untrusted input: the caller checks it (profiles::check_name).

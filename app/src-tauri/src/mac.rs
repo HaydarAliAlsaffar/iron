@@ -339,6 +339,18 @@ pub fn open_file(path: &std::path::Path) {
     NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
+/// Open `path` in exactly the app at `app_path` (an auto-open uses a fixed Apple app, not Ali's default).
+/// Call on the main thread.
+#[cfg(not(feature = "selftest"))]
+pub fn open_file_with(path: &std::path::Path, app_path: &str) {
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceOpenConfiguration};
+    use objc2_foundation::{NSArray, NSString, NSURL};
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let app = NSURL::fileURLWithPath(&NSString::from_str(app_path));
+    let config = NSWorkspaceOpenConfiguration::configuration();
+    NSWorkspace::sharedWorkspace().openURLs_withApplicationAtURL_configuration_completionHandler(&NSArray::from_slice(&[&*url]), &app, &config, None);
+}
+
 /// Move a file to the Trash (recoverable; never an unlink).
 #[cfg(not(feature = "selftest"))]
 pub fn trash(path: &std::path::Path) -> Result<(), String> {

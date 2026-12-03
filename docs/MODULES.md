@@ -1086,3 +1086,13 @@ Dragging a finished download out of the list. The list (in the popover) sees a p
 `pagemenu::add_dev_items` adds "Translate Page with Claude" above "View Page Source". Choosing it, for the shown tab only, runs the View menu's own translate action.
 
 Hidden selftest group: IRON_ONLY_QOL4 (calculator rows, pinch steps and the stored site zoom, the translate item and its question, Bookmark All Tabs, HTML export and import, the drag-out file id checks).
+
+## Comfort batch 5
+
+### autoopen.rs (new)
+Keeps the "always open files like this" list. The list is a small text file called `auto-open` in the data folder, one file kind per line (pdf, png and so on). `safe_ext(name)` says which kind a file name is, or nothing: it needs a real name, one safe last extension, and no code-like extension anywhere else in the name (so `x.pdf.app` is refused). `read` loads the file and throws away every line that is not on the fixed safe list, so a hand edited file cannot make Iron open an app. `add` and `remove` write a temp file and rename it, so a crash never leaves half a list. `wanted(dir, name)` is the question the download code asks when a file finishes. `downloads::end` then calls `downloads::open`, the same function the Open button uses, with all its file checks. The downloads list shows the "Always open files like this" button, and Settings lists the kinds with Remove. `plan(dir, name, tab)` is the one question the download code asks: is this kind on the list, is its fixed Apple app there, and is the rate limit (1 per tab per 10 s, 3 a minute) still open. `confirm` asks Ali once before a kind is added, with Cancel as the default. List changes take one lock. Costs nothing at rest: the file is read only when a download ends or a list is shown.
+
+### calc.rs: unit conversions
+`convert` reads "number unit in|to unit" (`5 km in mi`). `UNITS` is a fixed table: each row has its names, its kind (length, mass, volume or temperature) and its size in the base unit. Two units of one kind convert by multiplying and dividing. Temperature goes through Celsius. A mix of kinds, an unknown word or anything longer than 200 characters gives no answer. `answer` tries plain arithmetic first, then `convert`.
+
+Hidden selftest group: IRON_ONLY_QOL5 (the unit row, the open seam for a listed pdf, no open for unlisted, risky and double extension names, the refusals).

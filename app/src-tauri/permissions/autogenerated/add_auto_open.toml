@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-auto-open"
+description = "Enables the add_auto_open command without any pre-configured scope."
+commands.allow = ["add_auto_open"]
+
+[[permission]]
+identifier = "deny-add-auto-open"
+description = "Denies the add_auto_open command without any pre-configured scope."
+commands.deny = ["add_auto_open"]

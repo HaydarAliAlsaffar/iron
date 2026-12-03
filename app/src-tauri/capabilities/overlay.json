@@ -20,6 +20,8 @@
     "allow-show-download",
     "allow-open-download",
     "allow-drag-download",
+    "allow-add-auto-open",
+    "allow-list-auto-open",
     "allow-cancel-download",
     "allow-retry-download",
     "allow-delete-download",

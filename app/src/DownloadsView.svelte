@@ -4,7 +4,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { hostOf } from './util';
 
-  type Download = { id: number; url: string; name: string; state: string; bytes: number; started_ms: number; finished_ms: number | null; risky: boolean };
+  type Download = { id: number; url: string; name: string; state: string; bytes: number; started_ms: number; finished_ms: number | null; risky: boolean; autoable: boolean };
   let rows: Download[] = $state([]);
   let search = $state('');
   const shown = $derived(rows.filter((r) => r.name.toLowerCase().includes(search.trim().toLowerCase())));
@@ -26,6 +26,18 @@
       /* the warning just comes back */
     }
     keptTick++;
+  }
+  // Kinds Iron opens by itself when they finish (Rust keeps the list and refuses anything unsafe).
+  let autos: string[] = $state([]);
+  const kind = (r: Download) => r.name.split('.').pop()!.toLowerCase();
+  async function addAuto(r: Download) {
+    try {
+      await invoke('add_auto_open', { id: r.id });
+      autos = await invoke<string[]>('list_auto_open');
+      error = '';
+    } catch (e) {
+      error = String(e);
+    }
   }
   // Bytes so far of running downloads, by id (Rust sends them with downloads-changed).
   type Progress = { id: number; done: number; total: number };
@@ -53,6 +65,7 @@
   async function load() {
     try {
       rows = await invoke<Download[]>('list_downloads');
+      autos = await invoke<string[]>('list_auto_open');
       error = '';
     } catch (e) {
       error = String(e);
@@ -134,6 +147,9 @@
         {:else if r.state === 'done'}
           <button class="show" onclick={() => act('open_download', r.id)}>Open</button>
           <button class="show" onclick={() => act('show_download', r.id)}>Show</button>
+          {#if r.autoable && !autos.includes(kind(r))}
+            <button class="show" onclick={() => addAuto(r)}>Always open files like this</button>
+          {/if}
         {:else if r.state === 'running'}
           <button class="show" onclick={() => act('cancel_download', r.id)}>Cancel</button>
         {:else if r.state === 'failed' || r.state === 'stopped'}

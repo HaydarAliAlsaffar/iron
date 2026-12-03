@@ -7,6 +7,7 @@ mod agent;
 mod agent_dev;
 mod agent_tools;
 mod applinks;
+mod autoopen;
 mod bmbar;
 mod bmhtml;
 mod bmtools;
@@ -727,6 +728,31 @@ async fn drag_download(webview: Webview, id: i64) -> Result<(), String> {
     downloads::drag_out(webview.app_handle(), webview.label(), id)
 }
 
+/// Always open files like the finished download `id`: its kind goes on the list if it is a safe one.
+#[tauri::command]
+async fn add_auto_open(webview: Webview, id: i64) -> Result<String, String> {
+    ipc_guard::guard_ui(&webview)?;
+    check_id(id)?;
+    downloads::auto_open_add(webview.app_handle(), id)
+}
+
+/// The kinds Iron opens by itself when a download of that kind ends.
+#[tauri::command]
+async fn list_auto_open(webview: Webview) -> Result<Vec<String>, String> {
+    ipc_guard::guard_ui(&webview)?;
+    Ok(autoopen::read(&webview.state::<db::DataDir>().0))
+}
+
+/// Take a kind off the list (Settings).
+#[tauri::command]
+async fn remove_auto_open(webview: Webview, ext: String) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    if ext.len() > 8 {
+        return Err("Unknown file kind.".into());
+    }
+    autoopen::remove(&webview.state::<db::DataDir>().0, &ext)
+}
+
 /// Cancel a running download, by id.
 #[tauri::command]
 async fn cancel_download(webview: Webview, id: i64) -> Result<(), String> {
@@ -1263,7 +1289,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
-            copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
+            copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply

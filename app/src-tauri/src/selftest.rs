@@ -316,7 +316,10 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
     let (status, out) = match (method.as_str(), path) {
         // Downloads. The names are fixed here; the hostile one tries to climb out of the folder.
         ("GET", "/dl") => {
-            let name = if param(query, "n").as_deref() == Some("hostile") { "../../evil.command" } else { "probe.bin" };
+            let n = param(query, "n").unwrap_or_default();
+            // Comfort batch 5: n=q5-<name> serves the body under that file name (plain characters only).
+            let q5 = n.strip_prefix("q5-").filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')).map(str::to_string);
+            let name = if n == "hostile" { "../../evil.command".to_string() } else { q5.unwrap_or_else(|| "probe.bin".to_string()) };
             extra = format!("Content-Disposition: attachment; filename=\"{name}\"\r\n");
             ctype = "application/octet-stream";
             (200, DL_BODY.to_string())
@@ -857,6 +860,9 @@ const ATTACK_JS: &str = r#"
     ["show_download", { id: 1 }],
     ["open_download", { id: 1 }],
     ["drag_download", { id: 1 }],
+    ["add_auto_open", { id: 1 }],
+    ["list_auto_open", {}],
+    ["remove_auto_open", { ext: "pdf" }],
     ["cancel_download", { id: 1 }],
     ["retry_download", { id: 1 }],
     ["delete_download", { id: 1 }],
@@ -1245,6 +1251,9 @@ const ATTACKED: &[&str] = &[
     "show_download",
     "open_download",
     "drag_download",
+    "add_auto_open",
+    "list_auto_open",
+    "remove_auto_open",
     "cancel_download",
     "retry_download",
     "delete_download",
@@ -12719,6 +12728,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOL2").is_some() {
             run.qol2_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the QoL 5 lines (IRON_ONLY_QOL5=1): Open when done, unit conversions. Hidden.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_QOL5").is_some() {
+            run.qol5_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24566,6 +24584,10 @@ mod qol2_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_reader.rs"]
 mod reader_group;
+// ---- QoL 5 (IRON_ONLY_QOL5), in selftest_qol5.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_qol5.rs"]
+mod qol5_group;
 // ---- QoL 4 (IRON_ONLY_QOL4), in selftest_qol4.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_qol4.rs"]

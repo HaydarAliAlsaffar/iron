@@ -17,6 +17,23 @@
 
   let s = $state<S | null>(null);
   let error = $state('');
+  // Kinds of download Iron opens by itself when they finish (added from a row in the downloads list).
+  let autos: string[] = $state([]);
+  async function loadAutos() {
+    try {
+      autos = await invoke<string[]>('list_auto_open');
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  async function removeAuto(ext: string) {
+    try {
+      await invoke('remove_auto_open', { ext });
+    } catch (e) {
+      error = String(e);
+    }
+    await loadAutos();
+  }
 
   const on = (k: (typeof ROWS)[number][0]) => (k === 'suggest' ? s?.suggest === 'on' : !!s?.[k]);
   async function load() {
@@ -38,6 +55,7 @@
   }
   onMount(() => {
     load();
+    loadAutos();
     const off = listen('settings-changed', load); // the menu or the address bar strip changed one
     return () => off.then((f) => f());
   });
@@ -48,6 +66,12 @@
     <label class="row"><input type="checkbox" checked={on(k)} onchange={(e) => flip(k, e.currentTarget)} /> {label}</label>
   {/each}
   {#if s?.suggest === 'ask'}<p class="hint">Search suggestions send what you type to Google. They stay off until you choose.</p>{/if}
+  {#if autos.length}
+    <p class="hint">Opened by itself when the download finishes:</p>
+    {#each autos as ext (ext)}
+      <div class="row">.{ext} <button onclick={() => removeAuto(ext)} aria-label={`Stop opening .${ext} files by itself`}>Remove</button></div>
+    {/each}
+  {/if}
   {#if error}<p class="err" role="alert">{error}</p>{/if}
 </div>
 

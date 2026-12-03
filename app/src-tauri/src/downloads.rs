@@ -95,6 +95,8 @@ pub struct Running {
     staged: PathBuf,
     /// The cleaned name it gets in the downloads folder.
     name: String,
+    /// The tab that started it (0 for a recovered one).
+    tab: u32,
 }
 
 struct Credit {
@@ -867,11 +869,13 @@ pub struct Download {
     pub finished_ms: Option<i64>,
     /// A file type that can run code on a Mac (the list shows a warning with Keep and Delete).
     pub risky: bool,
+    /// A safe kind that can go on the "always open" list (autoopen.rs).
+    pub autoable: bool,
 }
 
 /// File types that run code when opened. shortcut: by extension only, an archive holding an app is not
 /// looked into (F7); upgrade when a real type check is wanted.
-const RISKY: [&str; 17] = ["dmg", "pkg", "mpkg", "command", "sh", "tool", "terminal", "workflow", "jar", "mobileconfig", "scpt", "fileloc", "inetloc", "img", "iso", "cdr", "sparseimage"];
+const RISKY: [&str; 18] = ["dmg", "pkg", "mpkg", "command", "sh", "tool", "terminal", "workflow", "jar", "mobileconfig", "scpt", "fileloc", "inetloc", "webloc", "img", "iso", "cdr", "sparseimage"];
 
 pub fn risky_name(name: &str) -> bool {
     Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| RISKY.iter().any(|r| r.eq_ignore_ascii_case(e)))
@@ -883,7 +887,7 @@ pub fn list(c: &Connection) -> rusqlite::Result<Vec<Download>> {
     let rows = stmt.query_map([MAX_LIST], |r| {
         let path: String = r.get(2)?;
         let name = Path::new(&path).file_name().map(|n| unstaged_name(&n.to_string_lossy()).to_string()).unwrap_or_default();
-        Ok(Download { id: r.get(0)?, url: r.get(1)?, risky: risky_name(&name), name, state: r.get(3)?, bytes: r.get(4)?, started_ms: r.get(5)?, finished_ms: r.get(6)? })
+        Ok(Download { id: r.get(0)?, url: r.get(1)?, risky: risky_name(&name), autoable: crate::autoopen::safe_ext(&name).is_some(), name, state: r.get(3)?, bytes: r.get(4)?, started_ms: r.get(5)?, finished_ms: r.get(6)? })
     })?;
     rows.collect()
 }
@@ -1022,7 +1026,7 @@ fn start(app: &AppHandle, label: &str, url: &Url, destination: &Path) -> Result<
     }
     #[cfg(target_os = "macos")]
     crate::mac::dlctl::track(app, id);
-    inner.begin(Running { url: url.as_str().to_string(), id, staged: path.clone(), name });
+    inner.begin(Running { url: url.as_str().to_string(), id, staged: path.clone(), name, tab });
     // A Retry replaces its failed or stopped row (that row has no file left).
     if let Some(Some(old)) = grant {
         let _ = app.state::<crate::db::Db>().run(|c| c.execute("DELETE FROM downloads WHERE id = ?1 AND state IN ('failed', 'stopped')", [old]));
@@ -1134,6 +1138,13 @@ fn end(app: &AppHandle, running: Option<Running>, success: bool) {
         // The identity (taken from the publish handle) goes into the same update that says done.
         let _ = app.state::<crate::db::Db>().run(|c| finish_row(c, r.id, state, &path, bytes, crate::db::now_ms(), found));
         changed(&app);
+        // F6: a finished file of a kind Ali listed opens by itself, through the same checks as the Open button.
+        if state == "done" {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if let Some(fixed) = crate::autoopen::plan(&app.state::<crate::db::DataDir>().0, &name, r.tab) {
+                let _ = open_inner(&app, r.id, Some(fixed));
+            }
+        }
     });
 }
 
@@ -1162,7 +1173,7 @@ fn recover_files(c: &Connection, dir: &Path, staging: &Path) -> rusqlite::Result
             continue;
         }
         let name = clean_name(unstaged_name(&staged.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
-        let r = Running { url: String::new(), id, staged, name: name.clone() };
+        let r = Running { url: String::new(), id, staged, name: name.clone(), tab: 0 };
         let (state, path, bytes, found) = settle(dir, staging, &r, true, &name);
         // A file from a download that never reported its end may be cut short: say so.
         let state = if was == "running" && state == "done" { "recovered" } else { state };
@@ -1309,6 +1320,11 @@ fn file_unchanged(size: u64, bytes: i64, changed_ms: Option<i64>, finished_ms: O
 /// Open a finished download with its app (NSWorkspace, so Gatekeeper checks the quarantined file
 /// first). By row id only; the chrome never sends a path.
 pub fn open<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<(), String> {
+    open_inner(app, id, None)
+}
+
+/// `with`: a fixed app to open it in (an auto-open); None opens it with Ali's own default app.
+fn open_inner<R: Runtime>(app: &AppHandle<R>, id: i64, with: Option<&'static str>) -> Result<(), String> {
     let f = finished_row(app, id)?;
     // The checks run here, off the main thread (a stuck volume must not freeze the app); only the
     // open itself hops to the main thread. A local process that can write the folder could swap the
@@ -1317,16 +1333,38 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<(), String> {
     #[cfg(feature = "selftest")]
     {
         OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *crate::autoopen::LAST_APP.lock().unwrap_or_else(|e| e.into_inner()) = with.map(str::to_string);
         Ok(())
     }
     #[cfg(all(not(feature = "selftest"), target_os = "macos"))]
-    return app.run_on_main_thread(move || crate::mac::open_file(&f.path)).map_err(|e| e.to_string());
+    return app.run_on_main_thread(move || match with {
+        Some(fixed) => crate::mac::open_file_with(&f.path, fixed),
+        None => crate::mac::open_file(&f.path),
+    }).map_err(|e| e.to_string());
     // shortcut: no open on Windows yet (2c).
     #[cfg(all(not(feature = "selftest"), not(target_os = "macos")))]
     {
         let _ = f;
         Err("not supported on this system yet".into())
     }
+}
+
+/// "Always open files like this" on finished row `id`: its kind goes on the list if it is a safe one.
+/// Returns the kind. The name comes from the row's own file name, never from the page.
+pub fn auto_open_add(app: &AppHandle, id: i64) -> Result<String, String> {
+    let f = finished_row(app, id)?;
+    let name = f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let dir = app.state::<crate::db::DataDir>().0.clone();
+    // Refuse an unsafe kind before asking anything.
+    let ext = crate::autoopen::safe_ext(&name).ok_or("Iron only opens a few safe kinds of file by itself (pdf, images, text and video).")?;
+    if crate::autoopen::read(&dir).contains(&ext) {
+        return Ok(ext);
+    }
+    // Opt-in: a question with Cancel as the default. Cancel changes nothing.
+    if !crate::autoopen::confirm(app, &ext)? {
+        return Ok(String::new());
+    }
+    crate::autoopen::add(&dir, &name)
 }
 
 /// The file of finished row `id` for a drag out of the list (F5): the same checks as Open (own folder, same
@@ -1522,7 +1560,7 @@ mod tests {
 
     #[test]
     fn risky_types() {
-        for n in ["a.dmg", "A.PKG", "x.mpkg", "r.command", "s.sh", "t.tool", "w.terminal", "f.workflow", "j.jar", "c.mobileconfig", "s.scpt", "a.fileloc", "b.inetloc"] {
+        for n in ["a.dmg", "A.PKG", "x.mpkg", "r.command", "s.sh", "t.tool", "w.terminal", "f.workflow", "j.jar", "c.mobileconfig", "s.scpt", "a.fileloc", "b.inetloc", "c.webloc"] {
             assert!(risky_name(n), "{n}");
         }
         for n in ["Foo.app", "a.zip", "notes.txt", "dmg", "a.dmg.txt", "", "sh"] {
@@ -1822,7 +1860,7 @@ mod tests {
     }
 
     fn run(url: &str, id: i64) -> Running {
-        Running { url: url.into(), id, staged: PathBuf::from(format!("/s/{id}")), name: format!("f{id}") }
+        Running { url: url.into(), id, staged: PathBuf::from(format!("/s/{id}")), name: format!("f{id}"), tab: 0 }
     }
 
     #[cfg(target_os = "macos")]
@@ -1973,7 +2011,7 @@ mod tests {
         assert_eq!(row_of(&c, id).unwrap(), Some(("/d/f.bin".into(), "done".into())));
         assert_eq!(row_of(&c, id + 100).unwrap(), None);
         let rows = list(&c).unwrap();
-        assert_eq!(rows, vec![Download { id, url: "https://e.test/f".into(), name: "f.bin".into(), state: "done".into(), bytes: 42, started_ms: 5, finished_ms: Some(9), risky: false }]);
+        assert_eq!(rows, vec![Download { id, url: "https://e.test/f".into(), name: "f.bin".into(), state: "done".into(), bytes: 42, started_ms: 5, finished_ms: Some(9), risky: false, autoable: false }]);
     }
 
     #[test]
