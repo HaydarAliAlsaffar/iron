@@ -880,19 +880,29 @@ async fn watchdog_dismiss(webview: Webview, tab: u32) -> Result<(), String> {
 /// agent tools instead of the page text, and the tab is shared with it. The answer streams on
 /// `on_event` as text pieces, then one done or error (see claude.rs). Returns the job's id.
 /// `history`: the chat's earlier turns as the pane shows them (claude.rs `earlier` caps and escapes
-/// them); empty for a new chat.
+/// them); empty for a new chat. `project`: a name from `claude_projects` (agent mode only); Rust
+/// checks it again and builds the path itself, the chrome never sends one.
 #[tauri::command]
-async fn claude_ask(webview: Webview, tab: u32, question: String, act: bool, history: Option<Vec<claude::Turn>>, on_event: tauri::ipc::Channel<claude::Event>) -> Result<u64, String> {
+#[allow(clippy::too_many_arguments)]
+async fn claude_ask(webview: Webview, tab: u32, question: String, act: bool, history: Option<Vec<claude::Turn>>, project: Option<String>, on_event: tauri::ipc::Channel<claude::Event>) -> Result<u64, String> {
     tab_guard(&webview, tab)?;
     let app = webview.app_handle().clone();
     // ask() waits for the page text (or the share) and the spawn, so it runs on a blocking thread.
     tauri::async_runtime::spawn_blocking(move || {
-        claude::ask_job(&app, tab, &question, act, &history.unwrap_or_default(), move |e| {
+        claude::ask_job(&app, tab, &question, act, &history.unwrap_or_default(), project.as_deref(), move |e| {
             let _ = on_event.send(e);
         })
     })
     .await
     .map_err(|_| claude::FAILED.to_string())?
+}
+
+/// The sidebar's project picker: names of the ~/DevVault/Projects folders with a memory/MEMORY.md
+/// (claude.rs `projects`). Names only, never paths.
+#[tauri::command]
+async fn claude_projects(webview: Webview) -> Result<Vec<String>, String> {
+    ipc_guard::guard(&webview)?;
+    Ok(claude::projects_root().map(|r| claude::projects(&r)).unwrap_or_default())
 }
 
 /// Is an answer running: which job, whether it is an agent job, and its tab (id, title, address,
@@ -1329,7 +1339,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
-            copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, address_list, address_save, address_delete, address_import_me, address_reset, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
+            copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, address_list, address_save, address_delete, address_import_me, address_reset, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, claude_projects, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply

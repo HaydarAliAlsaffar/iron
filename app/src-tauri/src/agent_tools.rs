@@ -5178,7 +5178,7 @@ mod tests {
         let names: Vec<&str> = l.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(names, ["list_tabs", "open_url", "read_page", "scroll", "screenshot", "click", "type", "computer", "navigate", "form_input", "tabs_close", "upload_file", "find", "get_page_text", "javascript_tool", "read_console_messages", "read_network_requests", "resize_window", "browser_batch", "gif_creator"]);
         assert!(l.as_array().unwrap().iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
-        let tools: Vec<String> = names.iter().map(|n| format!("mcp__iron__{n}")).collect();
+        let tools: Vec<String> = crate::claude::AGENT_BUILTINS.iter().map(|b| b.to_string()).chain(names.iter().map(|n| format!("mcp__iron__{n}"))).collect();
         assert!(crate::claude::init_ok(&tools, &["iron".to_string()]), "the sidebar allows exactly these");
     }
 

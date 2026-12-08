@@ -79,6 +79,7 @@ const COMMANDS: &[&str] = &[
     "claude_ask",
     "claude_cancel",
     "claude_status",
+    "claude_projects",
     "agent_set",
     "agent_status",
     "agent_stop",

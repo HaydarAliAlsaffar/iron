@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-claude-projects"
+description = "Enables the claude_projects command without any pre-configured scope."
+commands.allow = ["claude_projects"]
+
+[[permission]]
+identifier = "deny-claude-projects"
+description = "Denies the claude_projects command without any pre-configured scope."
+commands.deny = ["claude_projects"]

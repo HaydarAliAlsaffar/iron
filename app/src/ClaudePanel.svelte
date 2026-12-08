@@ -11,12 +11,14 @@
   // "Let Claude act" (off each time the pane opens) picks agent mode for the next question: Claude
   // gets Iron's agent tools instead of the page text, the tab is shared with it, and Iron asks before
   // risky steps in its own confirm bar. Its run belongs to the task, not the page, so a tab switch or
-  // a new page does not stop or clear it.
+  // a new page does not stop or clear it. Agent mode needs the switch on every time (a / command
+  // in Ask mode gets told to turn it on). With act on, a project picker loads a DevVault project's memory.
   // Each tab has its own sidebar and chat (01/12/26). `owner` is the tab whose chat this pane shows:
   // the active tab, or for a tab Claude opened in a job, the tab the job was asked from. App.svelte
   // makes the chat before it shows the pane. Only one run goes at a time: while it runs in another
   // tab's chat, this pane says where and offers to switch there.
   import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
   import { task, chats, ask as send, stop, sync, newChat } from './claudeTask.svelte';
 
   let { tab, owner, url, doc, title, onswitch }: { tab: number | null; owner: number; url: string; doc: number; title: string; onswitch: () => void } = $props();
@@ -26,15 +28,18 @@
   const mine = $derived(task.busy && !elsewhere);
   const shown = $derived(task.owner === owner && (mine || task.pill !== 'none'));
 
+  // Project names only (claude_projects); Rust checks the name again on every ask.
+  let projects: string[] = $state([]);
   onMount(() => {
     sync();
+    invoke<string[]>('claude_projects').then((p) => (projects = p)).catch(() => {});
   });
 
   let log: HTMLDivElement | undefined = $state();
 
   function ask() {
     if (task.busy || tab === null || !c.draft.trim()) return;
-    send({ tab, owner, url, doc, title, question: c.draft, act: c.act });
+    send({ tab, owner, url, doc, title, question: c.draft, act: c.act, project: c.project });
     c.draft = '';
   }
 
@@ -93,7 +98,13 @@
       <input type="checkbox" role="switch" bind:checked={c.act} disabled={mine} />
       <span>Let Claude act</span>
     </label>
-    <span class="hint">{c.act ? 'Clicks and types here. Asks first on risky steps.' : 'Sends this page’s text to Claude.'}</span>
+    {#if c.act && projects.length}
+      <select class="project" aria-label="Project memory" title="Project memory" bind:value={c.project} disabled={mine}>
+        <option value="">No project</option>
+        {#each projects as p}<option value={p}>{p}</option>{/each}
+      </select>
+    {/if}
+    <span class="hint">{c.act ? 'Uses the browser, files, shell and skills.' : 'Sends this page’s text to Claude.'}</span>
     {#if !mine && (c.history.length || c.question || c.answer || c.note)}
       <button class="new" aria-label="New chat" title="New chat" onclick={() => newChat(owner)}>
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
@@ -126,6 +137,9 @@
   .mode input:checked::after { transform: translateX(12px); }
   .mode input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .mode input:disabled { opacity: 0.35; }
+  .project { flex: 0 1 auto; min-width: 0; max-width: 40%; height: 20px; font-size: 11px; color: inherit; background: var(--field); border: 1px solid var(--hairline); border-radius: 4px; }
+  .project:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .project:disabled { opacity: 0.35; }
   .hint { margin: 0 2px; font-size: 11px; color: var(--text-2); }
   .state { display: flex; align-items: center; gap: 6px; margin: 0 2px; font-size: 12px; color: var(--text-2); min-width: 0; }
   .st { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

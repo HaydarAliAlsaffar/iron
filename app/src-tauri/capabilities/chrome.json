@@ -73,6 +73,7 @@
     "allow-claude-ask",
     "allow-claude-cancel",
     "allow-claude-status",
+    "allow-claude-projects",
     "allow-agent-set",
     "allow-agent-status",
     "allow-agent-stop",

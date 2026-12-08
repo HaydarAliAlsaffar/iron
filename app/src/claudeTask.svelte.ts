@@ -19,9 +19,11 @@ const HISTORY_MAX = 20;
 // One tab's chat. `question`, `answer` and `note` are the latest run; earlier ones are in `history`
 // (memory only, capped), shown above it. Each new message sends them to Claude (claude.rs `earlier`
 // caps and escapes them), so what Claude remembers is what the pane shows. New chat empties it.
-// `draft` is the unsent text in the box, `act` the Let Claude act switch. `url`, `doc` and `acting`
-// are the page and mode of the latest run, so its answer is moved up when that page is gone.
-export type Chat = { question: string; answer: string; note: string; history: Turn[]; draft: string; act: boolean; url: string; doc: number; acting: boolean };
+// `draft` is the unsent text in the box, `act` the Let Claude act switch, `project` the DevVault
+// project picked for agent mode ('' for none; a name only, Rust finds and checks the folder). `url`,
+// `doc` and `acting` are the page and mode of the latest run, so its answer is moved up when that
+// page is gone.
+export type Chat = { question: string; answer: string; note: string; history: Turn[]; draft: string; act: boolean; project: string; url: string; doc: number; acting: boolean };
 
 // The chats by owner tab id. A closed tab's chat goes (`dropChat`).
 export const chats: Record<number, Chat> = $state({});
@@ -29,7 +31,7 @@ export const chats: Record<number, Chat> = $state({});
 // The chat of owner tab `tab`, made empty if it has none. Call it from events and effects, never
 // while drawing.
 export function chat(tab: number): Chat {
-  if (!chats[tab]) chats[tab] = { question: '', answer: '', note: '', history: [], draft: '', act: false, url: '', doc: 0, acting: false };
+  if (!chats[tab]) chats[tab] = { question: '', answer: '', note: '', history: [], draft: '', act: false, project: '', url: '', doc: 0, acting: false };
   return chats[tab];
 }
 
@@ -69,7 +71,7 @@ function finish(how: 'done' | 'stopped') {
   linger = setTimeout(() => (task.pill = 'none'), LINGER_MS);
 }
 
-export async function ask(q: { tab: number; owner: number; url: string; doc: number; title: string; question: string; act: boolean }) {
+export async function ask(q: { tab: number; owner: number; url: string; doc: number; title: string; question: string; act: boolean; project?: string }) {
   if (task.busy) return;
   const mine = ++run;
   clearTimeout(linger);
@@ -94,7 +96,8 @@ export async function ask(q: { tab: number; owner: number; url: string; doc: num
   };
   try {
     // Rust answers with the id of the job it reserved for this question.
-    const id = await invoke<number>('claude_ask', { tab: q.tab, question: q.question, act: q.act, history, onEvent: ch });
+    const project = q.act && q.project ? q.project : undefined;
+    const id = await invoke<number>('claude_ask', { tab: q.tab, question: q.question, act: q.act, history, project, onEvent: ch });
     if (mine === run) task.job = id;
     known(id);
   } catch (e) {
