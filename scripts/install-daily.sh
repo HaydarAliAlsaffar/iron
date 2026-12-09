@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build Iron and replace /Applications/Iron.app in place. Waits for Iron to quit (up to 2 h),
+# Build Iron and replace /Applications/Iron.app in place. Waits until Iron is quit (no time limit),
 # never kills it. The built copy is unregistered and deleted, so macOS knows only
 # /Applications/Iron.app and /Applications/Iron Dev.app.
 set -eu
@@ -12,8 +12,8 @@ if nm src-tauri/target/release/iron | grep -q -e TEST_ANSWER -e SLEEP_MIN_ID -e 
   echo "test code found in the release binary, not installing" >&2
   exit 1
 fi
-for _ in $(seq 1 1440); do pgrep -x iron >/dev/null || break; sleep 5; done
-if pgrep -x iron >/dev/null; then echo "Iron is still open after 2 h, not installing" >&2; exit 1; fi
+# Never quit Iron for the user (Ali 09/12/26): wait however long it stays open.
+while pgrep -x iron >/dev/null; do sleep 5; done
 ditto "$OUT" /Applications/Iron.app
 "$LSREG" -u "$OUT" || true
 rm -rf "$OUT"
