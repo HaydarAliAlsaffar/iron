@@ -263,9 +263,10 @@ const ANYSITE_ORIGIN: &str = "iron:";
 const ANYSITE_KIND: &str = "agent_anysite";
 static ANYSITE: AtomicBool = AtomicBool::new(false);
 
-/// Is the switch on? Off by default and when its row is missing or odd.
+/// Is the switch on? Off by default and when its row is missing or odd. Let Claude Act Without
+/// Asking includes it.
 pub fn anysite() -> bool {
-    ANYSITE.load(Ordering::SeqCst)
+    ANYSITE.load(Ordering::SeqCst) || full()
 }
 
 pub fn read_anysite(c: &Connection) -> rusqlite::Result<bool> {
@@ -284,7 +285,8 @@ fn write_anysite(c: &Connection, on: bool, now_ms: i64) -> rusqlite::Result<()> 
 }
 
 /// At start-up: read the saved switch and the held-back origins. A database error reads as off,
-/// and leaves no held copy (so no page keeps loading on the switch's say).
+/// and leaves no held copy (so no page keeps loading on the switch's say). Let Claude Act Without
+/// Asking is not saved: it starts off at every launch.
 pub fn load_anysite(app: &AppHandle) {
     let db = app.state::<crate::db::Db>();
     let on = db.run(read_anysite).unwrap_or(false);
@@ -377,16 +379,43 @@ pub fn set_anysite(app: &AppHandle, on: bool) -> Result<(), String> {
         ANYSITE.store(true, Ordering::SeqCst);
         return Ok(());
     }
-    switch_off();
+    switch_off(&ANYSITE, &FULL);
     db.run(|c| write_anysite(c, false, crate::db::now_ms()))
 }
 
 /// The flag goes off under the session lock that every grant's live check takes, so that check is
-/// final: no switch grant can land after this.
-fn switch_off() {
+/// final: no switch grant can land after this. The switch's grants go only if `other` (the other
+/// switch, which also lets new sites in) is off too.
+fn switch_off(flag: &AtomicBool, other: &AtomicBool) {
     let mut g = session();
-    ANYSITE.store(false, Ordering::SeqCst);
-    g.retain(|(.., by_switch)| !by_switch);
+    flag.store(false, Ordering::SeqCst);
+    if !other.load(Ordering::SeqCst) {
+        g.retain(|(.., by_switch)| !by_switch);
+    }
+}
+
+// ---- Let Claude Act Without Asking (Agent menu, plan 2026-12-03-full-permissions) ----
+
+/// The menu item's id. Only Ali's click on it, then Touch ID, turns it on: no command, tool or job can.
+pub const FULL_MENU: &str = "agent_menu_full";
+/// Never saved (fix round 1): a failed save of "off" could bring back a stale "on" at the next start
+/// with no Touch ID. Off at every launch, like the agent switch.
+static FULL: AtomicBool = AtomicBool::new(false);
+
+/// The one reader. Off at start. On skips the delete and personal info bars (risk.rs `asks`) and
+/// the navigation stop on delete addresses (`nav_asks`), and includes Let Claude Visit Any Site.
+pub fn full() -> bool {
+    FULL.load(Ordering::SeqCst)
+}
+
+/// The menu handler, after Touch ID (on) or at once (off). Off goes under the session lock; the
+/// switch grants go only if Let Claude Visit Any Site is off too.
+pub fn set_full(on: bool) {
+    if on {
+        FULL.store(true, Ordering::SeqCst);
+    } else {
+        switch_off(&FULL, &ANYSITE);
+    }
 }
 
 /// Run `f` (a change of the Stop mark: agent.rs) under the session lock, for the same reason. Quick
@@ -718,7 +747,7 @@ pub(crate) mod tests {
         ANYSITE.store(true, Ordering::SeqCst);
         assert!(insert_if("https://sw.test:443", 0, true, yes) && insert_if("https://swjob.test:443", 9, true, yes) && insert_if("https://mine.test:443", 0, false, yes));
         assert!(insert_if("https://swboth.test:443", 0, true, yes) && insert_if("https://swboth.test:443", 0, false, yes));
-        switch_off();
+        switch_off(&ANYSITE, &FULL);
         assert!(!anysite());
         assert!(!in_session("https://sw.test:443") && !in_session("https://swjob.test:443"));
         assert!(in_session("https://mine.test:443") && in_session("https://swboth.test:443"), "Ali's own grants stay");
@@ -727,8 +756,22 @@ pub(crate) mod tests {
         assert!(insert_if("https://swjob2.test:443", 11, true, yes));
         end_job(11);
         assert!(!in_session("https://swjob2.test:443"));
-        switch_off();
+        switch_off(&ANYSITE, &FULL);
         session().retain(|(o, ..)| o != "https://mine.test:443" && o != "https://swboth.test:443");
+    }
+
+    // Let Claude Act Without Asking off: the switch grants stay while the other switch (Any Site) is
+    // still on, and go once both are off. Local flags: the real FULL is never set in unit tests.
+    #[test]
+    fn switch_grants_end_when_both_switches_are_off() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (full, any) = (AtomicBool::new(true), AtomicBool::new(true));
+        assert!(insert_if("https://both-on.test:443", 0, true, || true) && insert_if("https://mine-both.test:443", 0, false, || true));
+        switch_off(&full, &any);
+        assert!(!full.load(Ordering::SeqCst) && in_session("https://both-on.test:443"), "Any Site still on: its grants stay");
+        switch_off(&any, &full);
+        assert!(!in_session("https://both-on.test:443") && in_session("https://mine-both.test:443"), "both off: switch grants go, Ali's stay");
+        session().retain(|(o, ..)| o != "https://mine-both.test:443");
     }
 
     // The page-change path: memory only, held back by `never` and `ask` rows, and one step with the freeze.
@@ -775,7 +818,7 @@ pub(crate) mod tests {
             })
         });
         std::thread::sleep(std::time::Duration::from_millis(50));
-        switch_off();
+        switch_off(&ANYSITE, &FULL);
         let _ = t.join().unwrap();
         assert!(!in_session("https://race.pc.test:443"), "a switch grant outlived the switch");
         *held() = None;

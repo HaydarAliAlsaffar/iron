@@ -5,7 +5,8 @@
   import { onMount } from 'svelte';
   import { listen } from './events';
 
-  type S = { dark: boolean; sleep?: boolean; ask?: boolean; suggest?: 'ask' | 'on' | 'off'; bmbar: boolean; pinch?: boolean };
+  // `free` is shown only: it is not in ROWS, so no box can send it to set_setting.
+  type S = { dark: boolean; sleep?: boolean; ask?: boolean; suggest?: 'ask' | 'on' | 'off'; bmbar: boolean; pinch?: boolean; free: boolean };
   const ROWS = [
     ['dark', 'Dark pages'],
     ['sleep', 'Sleep background tabs'],
@@ -108,6 +109,7 @@
   {#each ROWS.filter((r) => s && r[0] in s) as [k, label]}
     <label class="row"><input type="checkbox" checked={on(k)} onchange={(e) => flip(k, e.currentTarget)} /> {label}</label>
   {/each}
+  {#if s}<p class="row free" role="status">Let Claude act without asking: {s.free ? 'On' : 'Off'}. Purchases and sends Iron can spot still ask. Change it in the Agent menu.</p>{/if}
   {#if s?.suggest === 'ask'}<p class="hint">Search suggestions send what you type to Google. They stay off until you choose.</p>{/if}
   {#if autos.length}
     <p class="hint">Opened by itself when the download finishes:</p>

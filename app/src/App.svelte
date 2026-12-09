@@ -550,6 +550,8 @@
   const slim = $derived((confirm ? agentRows : 0) + (storageError ? 1 : 0) + (offer > 0 ? 1 : 0) + (stuck ? 1 : 0) + (findOpen ? 1 : 0) + (note ? 1 : 0) + (error ? 1 : 0));
   // The bookmarks bar (View > Always Show Bookmarks Bar). Rust keeps the choice and says when it changes.
   let bmOn = $state(false);
+  // Let Claude Act Without Asking (Agent menu, Touch ID). Shown only: nothing here can change it.
+  let free = $state(false);
   let bmEdit = $state<number | null>(null); // the bookmark being renamed in the bar
   let bmRow = $state<HTMLElement>();
   let folders: FolderInfo[] = $state([]);
@@ -775,7 +777,8 @@
     const offBmPane = listen('bookmarks-pane', () => {
       if (!(sidebar && pane === 'bookmarks')) openPane('bookmarks');
     });
-    invoke<{ bmbar: boolean }>('get_settings').then((s) => (bmOn = s.bmbar), () => {});
+    const offFree = listen<boolean>('free-changed', (e) => (free = e.payload));
+    invoke<{ bmbar: boolean; free: boolean }>('get_settings').then((s) => ((bmOn = s.bmbar), (free = s.free)), () => {});
     const offHistory = listen('show-history', () => openPane('history'));
     const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
     // View > Translate Page: Rust sends the fixed question. It goes through the same ask as the Ask button, so the page text stays in Rust's page part.
@@ -855,6 +858,7 @@
       offStar.then((f) => f());
       offMarks.then((f) => f());
       offBmBar.then((f) => f());
+      offFree.then((f) => f());
       offFolderAct.then((f) => f());
       offBmOpen.then((f) => f());
       offBmPane.then((f) => f());
@@ -1051,6 +1055,10 @@
   </div>
 
   <div class="grp end" data-tauri-drag-region data-claude={task.pill}>
+    {#if free}
+      <!-- Agent > Let Claude Act Without Asking is on. Only the menu turns it off. -->
+      <div class="pill free" role="status" title="Claude acts without asking. Purchases and sends Iron can spot still ask. Turn it off in the Agent menu."><span class="open"><span class="pd"></span><span class="pt">Acting without asking</span></span></div>
+    {/if}
     {#if snap.hidden > 0}
       <!-- Pages Claude reads that Ali cannot see. Stop shuts the agent, which closes them. -->
       <div class="pill" role="status">
@@ -1163,7 +1171,7 @@
     {:else if pane === 'sync'}
       <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
     {:else if pane === 'claude' && owner !== null && chats[owner]}
-      <ClaudePanel tab={current ? snap.active : null} {owner} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} onswitch={showTask} />
+      <ClaudePanel tab={current ? snap.active : null} {free} {owner} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} onswitch={showTask} />
     {/if}
   </aside>
 {/if}

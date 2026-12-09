@@ -103,6 +103,10 @@ pub struct Facts {
     pub submitter: String,
     /// The other fields of the target's form (at most 50).
     pub fields: Vec<Field>,
+    /// The form's hidden inputs (at most 50; `_method` is read apart).
+    pub hidden: Vec<Field>,
+    /// The form has more controls than `fields` and `hidden` hold (Iron did not read it whole).
+    pub more: bool,
     /// A filled textarea or editable box in the target's form or section.
     pub compose: bool,
     /// The text of the target's form, dialog or section, at most 2,000 characters.
@@ -486,7 +490,8 @@ pub fn total_nearby(text: &str) -> bool {
 /// 19 digits that pass the Luhn check), a phone number (8 to 15 digits, not a yyyy-mm-dd date) or a
 /// street address (a number and a street word).
 pub fn typed(text: &str) -> Option<Reason> {
-    let what = typed_kind(text)?;
+    // A card number wins over any other match in the same text ("me@x.test 4111 ...").
+    let what = if digit_runs(text).iter().any(|(_, ds)| is_card(ds)) { "a card number" } else { typed_kind(text)? };
     Some(Reason { kind: Kind::Personal, why: format!("the text looks like {what}") })
 }
 
@@ -499,27 +504,8 @@ fn typed_kind(text: &str) -> Option<&'static str> {
     if email {
         return Some("an email address");
     }
-    // Runs of digits with spaces, dashes, dots, brackets or a leading + between them.
-    let c: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < c.len() {
-        if digit(c[i]).is_none() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut ds = vec![];
-        let mut last = i;
-        while i < c.len() && (digit(c[i]).is_some() || matches!(c[i], ' ' | '-' | '.' | '(' | ')')) {
-            if let Some(d) = digit(c[i]) {
-                ds.push(d);
-                last = i;
-            }
-            i += 1;
-        }
-        let run: String = c[start..=last].iter().collect();
-        let luhn = ds.iter().rev().enumerate().map(|(k, d)| if k % 2 == 1 { if d * 2 > 9 { d * 2 - 9 } else { d * 2 } } else { *d }).sum::<u32>() % 10 == 0;
-        if (13..=19).contains(&ds.len()) && luhn {
+    for (run, ds) in digit_runs(text) {
+        if is_card(&ds) {
             return Some("a card number");
         }
         let date = ds.len() == 8 && run.chars().count() == 10 && [4, 7].iter().all(|k| matches!(run.chars().nth(*k), Some('-' | '.' | ' ')));
@@ -536,10 +522,143 @@ fn typed_kind(text: &str) -> Option<&'static str> {
     (english || arabic).then_some("a street address")
 }
 
+/// Runs of digits with spaces, dashes, dots or brackets between them: (the run's text, its digits).
+fn digit_runs(text: &str) -> Vec<(String, Vec<u32>)> {
+    let c: Vec<char> = text.chars().collect();
+    let (mut out, mut i) = (vec![], 0);
+    while i < c.len() {
+        if digit(c[i]).is_none() {
+            i += 1;
+            continue;
+        }
+        let (start, mut last, mut ds) = (i, i, vec![]);
+        while i < c.len() && (digit(c[i]).is_some() || matches!(c[i], ' ' | '-' | '.' | '(' | ')')) {
+            if let Some(d) = digit(c[i]) {
+                ds.push(d);
+                last = i;
+            }
+            i += 1;
+        }
+        out.push((c[start..=last].iter().collect(), ds));
+    }
+    out
+}
+
+/// 13 to 19 digits that pass the Luhn check.
+fn is_card(ds: &[u32]) -> bool {
+    (13..=19).contains(&ds.len()) && ds.iter().rev().enumerate().map(|(k, d)| if k % 2 == 1 { if d * 2 > 9 { d * 2 - 9 } else { d * 2 } } else { *d }).sum::<u32>() % 10 == 0
+}
+
 /// Does a navigation to `url` look like a purchase, a send or a delete (by its path)? The 2 s
 /// navigation stop after an agent click that did not ask cancels these (tabs.rs).
 pub fn risky_path(url: &Url) -> bool {
     path_has(url.as_str(), &DEST_BUY).or_else(|| path_has(url.as_str(), &DEST_SEND)).or_else(|| path_has(url.as_str(), &DEST_DELETE)).is_some()
+}
+
+/// Does a navigation to `url` ask (the navigation stop, open_url, navigate and history)? With Let
+/// Claude Act Without Asking on (`free`), a purchase or send address (fix round 1: sends always ask);
+/// otherwise a purchase, send or delete one.
+pub fn nav_asks(url: &Url, free: bool) -> bool {
+    if free && !free_control("navall") {
+        path_has(url.as_str(), &DEST_BUY).or_else(|| path_has(url.as_str(), &DEST_SEND)).is_some()
+    } else {
+        risky_path(url)
+    }
+}
+
+/// The reason when an action fills a password, card or code field, or submits a form carrying a
+/// filled one (with the switch on). Its own reason, so one filled while a bar is open is new at the
+/// last look.
+pub const SECRET_WHY: &str = "a password, card, code or ID field";
+/// `assess`'s reason for a form that sends personal info to another site. It keeps asking.
+const OFFSITE_WHY: &str = "form sends your info to another site";
+/// The reason when a form has more fields than Iron reads (with the switch on): it cannot tell
+/// what the submit carries.
+pub const MORE_WHY: &str = "a form too big for Iron to read whole";
+
+/// The send reason on a mail or chat site.
+const MAIL_WHY: &str = "mail or chat site";
+
+/// With Let Claude Act Without Asking on: the reasons `assess` does not give that still ask.
+/// Filling a password, card, one-time code or code-named field, a submit or Enter carrying a filled
+/// one (hidden inputs too), and a submit from a form Iron could not read whole.
+pub fn free_reasons(f: &Facts, drop: Option<&Facts>, acts: &[Act]) -> Vec<Reason> {
+    if free_control("freesecret") {
+        return vec![];
+    }
+    let targets = || acts.iter().map(move |a| (f, *a)).chain(drop.map(|d| (d, Act::Click)));
+    let mut out = vec![];
+    // A button-like click (or Enter) while a filled secret field sits anywhere on the page: a React
+    // 2FA box with a Verify button outside any <form> sends it with no form to read.
+    let buttonish = |f: &Facts| !f.field && (f.submit || f.tag == "button" || f.role == "button" || !f.value.is_empty());
+    let page_secret = |f: &Facts, a: Act| matches!(a, Act::Click | Act::Type { enter: true }) && (buttonish(f) || a != Act::Click) && f.page_fields.iter().filter(|x| x.f).any(secret_field);
+    if targets().any(|(f, a)| carries_secret(f, a) || page_secret(f, a)) {
+        out.push(Reason { kind: Kind::Personal, why: SECRET_WHY.into() });
+    }
+    if targets().any(|(f, a)| f.more && submits(f, a)) {
+        out.push(Reason { kind: Kind::Personal, why: MORE_WHY.into() });
+    }
+    out
+}
+
+/// Does this action ask? `why`: every reason (`assess_all`, the drop target's, `typed`'s and, with
+/// the switch on, `free_reasons`). With `free` false (the normal case), any reason asks. With Let
+/// Claude Act Without Asking on, only a purchase, a send (every Kind::Send reason: posts, messages,
+/// Enter in a text box, a frame, closed part or drawing Iron cannot see), a `free_reasons` one, and
+/// typed text that reads as a card number.
+pub fn asks(free: bool, why: &[Reason]) -> bool {
+    if !free {
+        return !why.is_empty();
+    }
+    why.iter().any(|r| {
+        (r.kind == Kind::Purchase && !free_control("freepay"))
+            || (r.kind == Kind::Send && !free_control("freesend"))
+            || ((r.why == SECRET_WHY || r.why == MORE_WHY || r.why == CARD_WHY || r.why == OFFSITE_WHY) && !free_control("freesecret"))
+    })
+}
+
+/// `typed`'s reason for a card number.
+const CARD_WHY: &str = "the text looks like a card number";
+
+/// A field whose name, id or label words say code, verification, verify, otp or 2fa. `personal`
+/// knows a code field only by autocomplete and otp, totp or mfa. A postal or promo code asks too.
+fn code_field(f: &Field) -> bool {
+    let w: Vec<String> = [&f.nm, &f.d, &f.l].iter().flat_map(|s| words(s)).collect();
+    w.iter().any(|x| matches!(x.as_str(), "code" | "verification" | "verify" | "otp")) || w.concat().contains("2fa")
+}
+
+/// A password, card, one-time code, code-named, or ID or bank number field. The autocomplete and
+/// card tests come first: `personal` answers "phone" or "email" from the type alone, so a tel box
+/// with autocomplete=one-time-code or cc-exp would pass as a phone field.
+fn secret_field(f: &Field) -> bool {
+    f.t.eq_ignore_ascii_case("password")
+        || f.a.to_ascii_lowercase().split_whitespace().any(|t| t == "one-time-code" || t.starts_with("cc-") || t.ends_with("-password"))
+        || card_field(f)
+        || code_field(f)
+        || matches!(personal(&Field { t: String::new(), ..f.clone() }), Some("password" | "card" | "one-time code" | "ID or bank number"))
+}
+
+/// Does `act` send the target's form (a submit click, Enter, or a choice in a form)?
+fn submits(f: &Facts, act: Act) -> bool {
+    let click = matches!(act, Act::Click | Act::Choose);
+    let enter = act == Act::Type { enter: true };
+    (click && f.submit) || enter || (act == Act::Choose && f.in_form)
+}
+
+/// Does `act` fill a secret or code field, or submit a form that carries a filled one? Every filled
+/// field counts, hidden inputs too, not only the first (`assess` names only the first).
+fn carries_secret(f: &Facts, act: Act) -> bool {
+    let fills = matches!(act, Act::Type { .. } | Act::Choose);
+    if fills && secret_field(&f.me) {
+        return true;
+    }
+    submits(f, act) && f.fields.iter().chain(&f.hidden).filter(|x| x.f).any(secret_field)
+}
+
+/// Selftest control (IRON_FREE_CONTROL): drop one kept case, so its IRON_ONLY_FREE line must fail.
+/// Always false outside a selftest build.
+pub(crate) fn free_control(what: &str) -> bool {
+    cfg!(feature = "selftest") && std::env::var("IRON_FREE_CONTROL").is_ok_and(|v| v == what)
 }
 
 fn same_origin(a: &str, b: &Url) -> bool {
@@ -659,7 +778,7 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
         add(Kind::Send, "compose page".into());
     }
     if mail && (enter || submits || (click && button_like)) {
-        add(Kind::Send, "mail or chat site".into());
+        add(Kind::Send, MAIL_WHY.into());
     }
     if let Some((what, to)) = dest {
         if let Some(w) = path_has(to, &DEST_SEND) {
@@ -701,7 +820,7 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
         if let Some(c) = carried.first() {
             add(Kind::Personal, format!("form holds your {c}"));
             if !f.action.is_empty() && !same_origin(&f.action, page) {
-                add(Kind::Personal, "form sends your info to another site".into());
+                add(Kind::Personal, OFFSITE_WHY.into());
             }
         }
         if f.fields.iter().any(|x| x.t.eq_ignore_ascii_case("password")) {
@@ -1002,6 +1121,94 @@ mod tests {
         }
     }
 
+    // Let Claude Act Without Asking (plan 2026-12-03-full-permissions): which reasons still ask.
+    #[test]
+    fn asks_table() {
+        let click = Act::Click;
+        let ty = Act::Type { enter: false };
+        let filled = |t: &str, nm: &str| Field { f: true, ..input(t, nm) };
+        let canvas = Facts { tag: "canvas".into(), ..Default::default() };
+        // (what, facts, drop, page, acts, typed text, asks with the switch on)
+        let table: Vec<(&str, Facts, Option<Facts>, &str, Vec<Act>, Option<&str>, bool)> = vec![
+            ("a POST Send", submit("Send", "post", "https://shop.test/msg"), None, SHOP, vec![click], None, true),
+            ("a Delete button", button("Delete"), None, SHOP, vec![click], None, false),
+            ("typing into an email field", text_field(input("email", "e")), None, SHOP, vec![ty], Some("me@x.test"), false),
+            ("the Delete key", Facts { tag: "body".into(), ..Default::default() }, None, SHOP, vec![Act::Erase], None, false),
+            ("a login form with no password typed (a POST: sends ask)", Facts { fields: vec![input("text", "user"), input("password", "pw")], ..submit("Log in", "post", "https://shop.test/login") }, None, SHOP, vec![click], None, true),
+            ("a GET login form with no password typed", Facts { fields: vec![input("text", "user"), input("password", "pw")], ..submit("Log in", "get", "https://shop.test/login") }, None, SHOP, vec![click], None, false),
+            ("a link to /reply", Facts { tag: "a".into(), href: "https://shop.test/t/1/reply".into(), ..button("Go") }, None, SHOP, vec![click], None, true),
+            ("Enter in a textarea", Facts { editable: true, field: true, ..text_field(input("textarea", "body")) }, None, SHOP, vec![Act::Type { enter: true }], Some("hi"), true),
+            ("a link to /delete", Facts { tag: "a".into(), href: "https://shop.test/t/1/delete".into(), ..button("Go") }, None, SHOP, vec![click], None, false),
+            ("a filled hidden verify_code in a GET form", Facts { hidden: vec![filled("hidden", "verify_code")], ..submit("Next", "get", "https://shop.test/next") }, None, SHOP, vec![click], None, true),
+            ("a GET form Iron could not read whole", Facts { more: true, ..submit("Next", "get", "https://shop.test/next") }, None, SHOP, vec![click], None, true),
+            ("a plain click in a big form", Facts { more: true, in_form: true, ..button("Show details") }, None, SHOP, vec![click], None, false),
+            ("a plain button", button("Show details"), None, SHOP, vec![click], None, false),
+            ("Pay $40", button("Pay $40"), None, SHOP, vec![click], None, true),
+            ("Show more on a card page", Facts { page_fields: vec![Field { a: "cc-number".into(), ..input("text", "x") }], ..button("Show more") }, None, SHOP, vec![click], None, true),
+            ("a link to /checkout", Facts { tag: "a".into(), href: "https://shop.test/checkout".into(), ..button("Next") }, None, SHOP, vec![click], None, true),
+            ("a click into a frame", Facts { tag: "iframe".into(), ..Default::default() }, None, SHOP, vec![click], None, true),
+            ("Enter on a closed custom element", Facts { tag: "shut-box".into(), opaque: true, ..Default::default() }, None, SHOP, vec![Act::Type { enter: true }], None, true),
+            ("a click on a canvas", canvas.clone(), None, SHOP, vec![click], None, true),
+            ("a drag dropped on a canvas", Facts { tag: "div".into(), ..Default::default() }, Some(canvas.clone()), SHOP, vec![click], None, true),
+            ("a drag dropped on a plain box", Facts { tag: "div".into(), ..Default::default() }, Some(Facts { tag: "div".into(), ..Default::default() }), SHOP, vec![click], None, false),
+            ("typing into a one-time code field", text_field(Field { a: "one-time-code".into(), ..input("text", "x") }), None, SHOP, vec![ty], Some("123456"), true),
+            ("typing into a field named verification_code", text_field(input("text", "verification_code")), None, SHOP, vec![ty], Some("123456"), true),
+            ("typing into a field labelled Enter the code", text_field(Field { l: "Enter the code".into(), ..input("text", "f7") }), None, SHOP, vec![ty], Some("123456"), true),
+            ("typing into a field named 2fa_token", text_field(input("text", "2fa_token")), None, SHOP, vec![ty], Some("123456"), true),
+            ("typing into a field named verifyIt", text_field(input("text", "verifyIt")), None, SHOP, vec![ty], Some("123456"), true),
+            ("typing the name on the card", text_field(input("text", "card_name")), None, SHOP, vec![ty], Some("Ali"), true),
+            ("typing a card number into a note field", text_field(input("text", "note")), None, SHOP, vec![ty], Some("4111 1111 1111 1111"), true),
+            ("typing a phone number into a note field", text_field(input("text", "note")), None, SHOP, vec![ty], Some("+961 3 123 456"), false),
+            ("a GET submit carrying a filled password", Facts { fields: vec![filled("text", "user"), filled("password", "pw")], ..submit("Log in", "get", "https://shop.test/login") }, None, SHOP, vec![click], None, true),
+            ("a password behind a filled email (GET)", Facts { fields: vec![filled("email", "e"), filled("password", "pw")], ..submit("Go", "get", "https://shop.test/x") }, None, SHOP, vec![click], None, true),
+            // Round 2: a tel box is a one-time code or card field by its autocomplete, name or label.
+            ("typing into a tel box with autocomplete one-time-code", text_field(Field { t: "tel".into(), a: "one-time-code".into(), ..input("tel", "token") }), None, SHOP, vec![ty], Some("123456"), true),
+            ("typing into a tel box with autocomplete cc-exp", text_field(Field { t: "tel".into(), a: "cc-exp".into(), ..input("tel", "x") }), None, SHOP, vec![ty], Some("1228"), true),
+            ("typing into a tel box named pin", text_field(input("tel", "pin")), None, SHOP, vec![ty], Some("1234"), true),
+            ("typing a phone number into a tel box", text_field(input("tel", "phone")), None, SHOP, vec![ty], Some("+961 3 123 456"), false),
+            // Round 2: offsite sends and ID or bank numbers keep asking.
+            ("a GET submit sending a filled email to another site", Facts { fields: vec![filled("email", "e")], ..submit("Go", "get", "https://other.test/x") }, None, SHOP, vec![click], None, true),
+            ("typing into an IBAN field", text_field(input("text", "iban")), None, SHOP, vec![ty], Some("x"), true),
+            // Round 2: a filled secret field outside any form, and a button-like click.
+            ("Verify with a filled code box outside a form", Facts { page_fields: vec![filled("text", "mfa_code")], ..button("Verify") }, None, SHOP, vec![click], None, true),
+            ("Verify with only a filled email on the page", Facts { page_fields: vec![filled("email", "e")], ..button("Verify") }, None, SHOP, vec![click], None, false),
+            ("a link with a filled code box on the page", Facts { tag: "a".into(), role: "link".into(), href: "https://shop.test/items".into(), page_fields: vec![filled("text", "mfa_code")], ..Default::default() }, None, SHOP, vec![click], None, false),
+            ("Enter in a form with a filled code field", Facts { in_form: true, method: "get".into(), fields: vec![filled("text", "otp_code")], ..text_field(input("text", "note")) }, None, SHOP, vec![Act::Type { enter: true }], Some("x"), true),
+            ("a GET submit carrying only a filled email", Facts { fields: vec![filled("email", "e")], ..submit("Go", "get", "https://shop.test/x") }, None, SHOP, vec![click], None, false),
+            ("a button on a chat site", button("Open"), None, "https://web.whatsapp.com/", vec![click], None, true),
+            ("Enter on a mail site", Facts { in_form: true, method: "get".into(), ..text_field(input("text", "to")) }, None, "https://mail.google.com/mail/u/0", vec![Act::Type { enter: true }], Some("x"), true),
+        ];
+        for (what, f, drop, url, acts, typed_text, want) in table {
+            let pg = page(url);
+            let mut why = assess_all(&f, &pg, &acts);
+            why.extend(drop.iter().flat_map(|d| assess(d, &pg, Act::Click)));
+            why.extend(typed_text.and_then(typed));
+            let mut free_why = why.clone();
+            free_why.extend(free_reasons(&f, drop.as_ref(), &acts));
+            assert_eq!(asks(true, &free_why), want, "{what}: {free_why:?}");
+            // Off: exactly today's rule, any reason asks.
+            assert_eq!(asks(false, &why), !why.is_empty(), "{what} (off)");
+            if !want && !["a plain button", "a drag dropped on a plain box", "a plain click in a big form", "Verify with only a filled email on the page", "a link with a filled code box on the page"].contains(&what) {
+                assert!(!why.is_empty(), "{what}: the switch should be skipping a real bar");
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_asks_with_the_switch() {
+        for s in ["https://a.test/checkout/pay", "https://a.test/orders/7", "https://a.test/%63heckout", "https://a.test/x/donate", "https://a.test/billing"] {
+            assert!(nav_asks(&page(s), true) && nav_asks(&page(s), false), "{s}");
+        }
+        // Fix round 1: send addresses keep asking with the switch on; only delete ones go.
+        for s in ["https://a.test/t/1/reply", "https://a.test/x/send?y=1", "https://a.test/compose"] {
+            assert!(nav_asks(&page(s), true) && nav_asks(&page(s), false), "{s}");
+        }
+        for s in ["https://a.test/items/7/delete", "https://a.test/x/unsubscribe"] {
+            assert!(!nav_asks(&page(s), true) && nav_asks(&page(s), false), "{s}");
+        }
+        assert!(!nav_asks(&page("https://a.test/items/7"), false) && !nav_asks(&page("https://a.test/items/7"), true));
+    }
+
     #[test]
     fn totals() {
         assert!(total_nearby("Subtotal 12.00 USD"));
@@ -1015,6 +1222,10 @@ mod tests {
 
     #[test]
     fn typed_text_that_looks_personal() {
+        // Round 2: a card number is found whatever else the text holds.
+        for t in ["me@x.test 4111 1111 1111 1111", "call 555 123 4567, card 4111 1111 1111 1111", "4111111111111111 and +961 3 123 456"] {
+            assert_eq!(typed(t).map(|r| r.why).as_deref(), Some(CARD_WHY), "{t}");
+        }
         for (t, want) in [
             ("ali@example.com", "an email address"),
             ("write to <a.b@mail.co.uk>", "an email address"),

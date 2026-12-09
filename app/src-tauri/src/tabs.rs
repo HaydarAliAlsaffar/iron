@@ -79,11 +79,12 @@ pub const GUARD: Duration = Duration::from_secs(2);
 pub static STEPS_STOPPED: AtomicUsize = AtomicUsize::new(0);
 
 /// The navigation stop, pure: is a navigation to `url` at `now` cancelled? Only inside the guard
-/// time and only for a path that looks like a purchase, a send or a delete (risk.rs), or a form sent
-/// again (`resubmit`: a reload or Back onto a POST result). The one address Ali let through with
+/// time and only for a path that looks like a purchase, a send or a delete (risk.rs `nav_asks`; with
+/// Let Claude Act Without Asking on, a purchase or send one), or a form sent again (`resubmit`: a reload or
+/// Back onto a POST result). The one address Ali let through with
 /// Continue passes once.
 fn guard_stops(guard: Option<Instant>, now: Instant, pass: &mut Option<String>, url: &Url, resubmit: bool) -> bool {
-    if !guard.is_some_and(|g| now < g) || !(resubmit || crate::risk::risky_path(url)) {
+    if !guard.is_some_and(|g| now < g) || !(resubmit || crate::risk::nav_asks(url, crate::grants::full())) {
         return false;
     }
     // Continue lets that exact address through once: the query too (/delete?id=2 is not ?id=1), not

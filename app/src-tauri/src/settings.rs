@@ -19,6 +19,8 @@ pub struct Settings {
     /// Pinch to zoom pages (Mac only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinch: Option<bool>,
+    /// Let Claude Act Without Asking, shown only: the Agent menu and Touch ID set it, never `set`.
+    pub free: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -39,6 +41,7 @@ pub fn get() -> Settings {
         suggest: mac.then(crate::websuggest::state_name),
         bmbar: crate::bmbar::is_on(),
         pinch: mac.then(pinch_on),
+        free: crate::grants::full(),
     }
 }
 

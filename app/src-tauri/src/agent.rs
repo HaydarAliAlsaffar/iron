@@ -220,6 +220,8 @@ pub fn set(app: &AppHandle, on: bool, seen: u64) -> Result<Status, String> {
 
 /// The kill switch: "Stop Claude", `agent_stop`, or the switch off. Never blocks.
 pub fn kill(app: &AppHandle) {
+    // Let Claude Act Without Asking goes off with Stop and the agent switch (round 2).
+    drop(crate::menu::full_click(app, false));
     stop();
     crate::claude::cancel();
     // Claude's tabs become normal tabs again (never blocks: no tab operation lock).

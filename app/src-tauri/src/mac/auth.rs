@@ -82,6 +82,12 @@ pub fn touch_id_code(host: &str) -> Result<(), AuthError> {
     sheet(reason(host).map(|_| format!("fill a verification code on {host}")))
 }
 
+/// The same, before turning on Let Claude Act Without Asking (Agent menu): another app with
+/// Accessibility access can press a menu item, so the click alone does not prove it was Ali's.
+pub fn touch_id_full() -> Result<(), AuthError> {
+    sheet(Some("let Claude act without asking".into()))
+}
+
 fn sheet(reason: Option<String>) -> Result<(), AuthError> {
     if MainThreadMarker::new().is_some() {
         return Err(AuthError::Failed);

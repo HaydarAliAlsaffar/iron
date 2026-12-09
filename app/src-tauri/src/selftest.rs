@@ -630,6 +630,10 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
         ("GET", "/agframe") => (200, approvals_group::AGENT_FRAME.replace("__FRAME__", &fx.url("127.0.0.1", "/page?n=agframe"))),
         #[cfg(target_os = "macos")]
         ("GET", "/agselfgrant") => (200, approvals_group::AGENT_SELFGRANT.into()),
+        #[cfg(target_os = "macos")]
+        ("GET", "/agentfree") => (200, free_group::AGENT_FREE.replace("__FRAME__", &fx.url("127.0.0.1", "/page?n=frframe"))),
+        #[cfg(target_os = "macos")]
+        ("GET", "/agfreeacl") => (200, free_group::FREE_ACL.into()),
         // Step 5: every form and link of AGENT_ACT lands here, counted as "<method> <path>".
         (m, p) if p.starts_with("/act/") => {
             *fx.hits.lock().unwrap().entry(format!("{m} {p}")).or_default() += 1;
@@ -13216,6 +13220,15 @@ pub fn spawn(app: AppHandle) {
             run.app.exit(i32::from(!ok));
             return;
         }
+        // Developer shortcut: only Let Claude Act Without Asking (IRON_ONLY_FREE=1; selftest_free.rs; controls listed there).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_FREE").is_some() {
+            run.free_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
         // Developer shortcut: only the agent approval lines (IRON_ONLY_APPROVALS=1; selftest_approvals.rs).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_APPROVALS").is_some() {
@@ -24966,6 +24979,10 @@ mod cic_r5_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_approvals.rs"]
 mod approvals_group;
+// ---- Let Claude Act Without Asking (IRON_ONLY_FREE), in selftest_free.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_free.rs"]
+mod free_group;
 // ---- Tab audio and mute (IRON_ONLY_MUTE), in selftest_mute.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_mute.rs"]

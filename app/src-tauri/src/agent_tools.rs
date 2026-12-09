@@ -1073,17 +1073,21 @@ fn open_url(app: &AppHandle, seen: u64, a: OpenUrl) -> Result<Reply, &'static st
     } else {
         verdict
     };
+    // Let Claude Act Without Asking: a purchase or send address asks before any request goes (the
+    // navigation stop would only catch it at commit). Selftest control `openbuy` drops it.
+    let buy = verdict == Verdict::Act && grants::full() && crate::risk::nav_asks(&a.url, true) && !crate::risk::free_control("openbuy");
     // On an `ask` site or an http origin each main-frame commit asks again, so the approval is single use.
     let mut once = false;
     match verdict {
-        Verdict::Act => {}
+        Verdict::Act if !buy => {}
         Verdict::Refuse => {
             note("open_url refused", &shown, "The site is blocked.");
             return Err(SITE_REFUSED);
         }
-        Verdict::Ask | Verdict::NewSite => {
+        Verdict::Ask | Verdict::NewSite | Verdict::Act => {
             let kind = if verdict == Verdict::NewSite { Kind::Site } else { Kind::Once };
-            let req = Request { bind: bind(target.as_ref()), kind, url: a.url.clone(), reason: "Claude wants to open this page.".into(), label: String::new(), risky: false, folder: String::new() };
+            let reason = if buy { NAV_RISKY } else { "Claude wants to open this page." };
+            let req = Request { bind: bind(target.as_ref()), kind, url: a.url.clone(), reason: reason.into(), label: String::new(), risky: buy, folder: String::new() };
             let pass = confirm::ask(app, req, seen).inspect_err(|why| note("open_url not allowed", &shown, why))?;
             // The tab may have changed while Ali answered: the pass is good only for the same target.
             let now = match target.as_ref() {
@@ -2844,19 +2848,41 @@ fn reasons(p: &Probe, page: &Url, acts: &[crate::risk::Act]) -> Vec<crate::risk:
     out
 }
 
+/// `reasons`, plus with Let Claude Act Without Asking on the kept ones `assess` does not give (a
+/// filled secret or code field, a form Iron could not read whole). Both looks use it, so one that
+/// appears while a bar is open is a new reason at the last look.
+fn reasons_now(p: &Probe, page: &Url, acts: &[crate::risk::Act], free: bool) -> Vec<crate::risk::Reason> {
+    let mut out = reasons(p, page, acts);
+    if free {
+        out.extend(crate::risk::free_reasons(&p.facts, p.drop.as_ref(), acts));
+    }
+    out
+}
+
+/// The bar's reason for a navigation to a purchase, send or delete address.
+const NAV_RISKY: &str = "It looks like a purchase, a send or a delete.";
+
 /// The risk decision an action was allowed on, to check again with the last look's facts.
 #[derive(Clone)]
 struct Recheck {
     page: Url,
     acts: Vec<crate::risk::Act>,
-    /// The reasons Ali saw (or none, if nothing asked).
+    /// The reasons Ali saw (none if nothing asked, also when Let Claude Act Without Asking skipped the bar).
     approved: Vec<String>,
 }
 
 impl Recheck {
-    /// No reason now that was not there before. Enter after Continue is checked as Enter.
+    /// No reason now that was not there before, or Let Claude Act Without Asking is still on (read
+    /// now) and no reason now is one it keeps. So a switch-off or a new kept reason ("Pay $500")
+    /// between the look and the send cancels. Enter after Continue is checked as Enter.
     fn allows(&self, p: &Probe) -> bool {
-        reasons(p, &self.page, &self.acts).iter().all(|r| self.approved.contains(&r.why))
+        // Selftest control `norecheck`: the switch as it was at the look (on).
+        self.allows_with(p, grants::full() || crate::risk::free_control("norecheck"))
+    }
+
+    fn allows_with(&self, p: &Probe, free: bool) -> bool {
+        let why = reasons_now(p, &self.page, &self.acts, free);
+        why.iter().all(|r| self.approved.contains(&r.why)) || !crate::risk::asks(free, &why)
     }
 }
 
@@ -3165,6 +3191,11 @@ fn aim_args(aim: &Aim, doing: &Doing, shot: Option<(f64, f64)>) -> Value {
     a
 }
 
+/// Selftest only (IRON_ONLY_FREE line 9): run once at the start of the next `send`, between the look
+/// and the last look (the switch goes off there).
+#[cfg(feature = "selftest")]
+pub static BEFORE_SEND: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
 /// An action looked at, decided and (if it asked) approved, ready to go.
 #[cfg(target_os = "macos")]
 struct Looked {
@@ -3235,16 +3266,26 @@ fn look(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Result<Looked, Reply>
         }
     })?;
     let acts = if act_control("keyrisk") && matches!(doing, Doing::Key(_)) { vec![] } else { acts };
-    let mut why = reasons(&p, &page, &acts);
+    // Let Claude Act Without Asking: only the kept reasons ask (risk.rs `asks`); an `ask` site still does.
+    let free = grants::full();
+    let mut why = reasons_now(&p, &page, &acts, free);
     if let Doing::Type { text, .. } = &doing {
         why.extend(risk::typed(text));
     }
     let site_asks = r.verdict == Verdict::Ask;
-    let ask = site_asks || !why.is_empty();
+    let ask = site_asks || risk::asks(free, &why);
     let element = format!("{nav}.{}", p.id);
     let bind = Binding { tab: a.tab, origin: r.bound.origin.clone(), nav, element, action, fingerprint: fingerprint(&p), gen: r.bound.gen };
     let all: Vec<&str> = site_asks.then_some(SITE_ASKS).into_iter().chain(why.iter().map(|r| r.why.as_str())).collect();
-    note(&format!("{what} checked"), &r.t.url, &if ask { format!("asks: {}", all.join("; ")) } else { "no question".into() });
+    let checked = if ask {
+        format!("asks: {}", all.join("; "))
+    } else if all.is_empty() {
+        "no question".into()
+    } else {
+        // The log lists every bar the switch skipped.
+        format!("no question (acting without asking): {}", all.join("; "))
+    };
+    note(&format!("{what} checked"), &r.t.url, &checked);
     if ask {
         let reason = if site_asks && why.is_empty() { SITE_ASKS.to_string() } else { risk::summary(&why) };
         let req = Request { bind: bind.clone(), kind: Kind::Once, url: page.clone(), reason, label: bar_label(&p.facts), risky: true, folder: String::new() };
@@ -3252,7 +3293,9 @@ fn look(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Result<Looked, Reply>
         same_page(app, &r, seen)?;
         pass.spend(app, &bind).inspect_err(|why| note(&format!("{what} not allowed"), &r.t.url, why))?;
     }
-    let check = Recheck { page: page.clone(), acts, approved: why.iter().map(|r| r.why.clone()).collect() };
+    // Only what Ali saw: nothing when the switch skipped the bar, so `allows` reads the switch again.
+    let approved = if ask { why.iter().map(|r| r.why.clone()).collect() } else { vec![] };
+    let check = Recheck { page: page.clone(), acts, approved };
     Ok(Ok(Looked { r, nav, p, doing, check, bind, asked: ask, shot }))
 }
 
@@ -3260,6 +3303,13 @@ fn look(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Result<Looked, Reply>
 /// checked again right before it goes.
 #[cfg(target_os = "macos")]
 fn send(app: &AppHandle, seen: u64, a: &ActArgs, l: &Looked) -> Result<(), &'static str> {
+    #[cfg(feature = "selftest")]
+    {
+        let hook = BEFORE_SEND.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
     let (_, what) = action_of(&l.doing);
     let arm = !l.asked && arms(&l.doing);
     dispatch(app, &l.r, a.tab, l.nav, &a.aim, &l.doing, &l.p, &l.check, arm, None, l.shot, seen).inspect_err(|why| note(&format!("{what} cancelled"), &l.r.t.url, why))?;
@@ -3415,7 +3465,7 @@ fn go_history(app: &AppHandle, seen: u64, tab: u32, back: bool) -> Result<Reply,
         }
         Verdict::NewSite => Some((Kind::Site, "Claude wants to open this page.")),
         Verdict::Ask => Some((Kind::Once, SITE_ASKS)),
-        Verdict::Act if !skip && crate::risk::risky_path(&dest) => Some((Kind::Once, "It looks like a purchase, a send or a delete.")),
+        Verdict::Act if !skip && crate::risk::nav_asks(&dest, grants::full()) => Some((Kind::Once, NAV_RISKY)),
         Verdict::Act => None,
     };
     let (mut once, mut pass) = (false, None);
@@ -5577,6 +5627,20 @@ mod tests {
         // Every kind a key press counts as: Enter in a form field is a click and an Enter.
         let field = Facts { tag: "input".into(), field: true, in_form: true, method: "post".into(), action: "https://shop.test/send".into(), ..Default::default() };
         assert!(!Recheck { acts: vec![Act::Click, Act::Type { enter: true }], ..none.clone() }.allows(&p(field)));
+        // Let Claude Act Without Asking skipped the bar (nothing approved): a skipped reason (a
+        // Delete word) still passes, but a filled code field or a Pay button appearing cancels.
+        assert!(none.allows_with(&p(Facts { name: "Delete".into(), ..plain.clone() }), true));
+        let code = crate::risk::Field { f: true, t: "text".into(), nm: "verification_code".into(), ..Default::default() };
+        let with_code = p(Facts { fields: vec![code], ..plain.clone() });
+        assert!(none.allows_with(&with_code, false), "off: no reason, no question (as before)");
+        assert!(!none.allows_with(&with_code, true));
+        assert!(!none.allows_with(&p(Facts { name: "Pay $40".into(), ..plain.clone() }), true));
+        // Ali saw the code-field bar: the same field is fine at the last look.
+        assert!(Recheck { approved: vec![crate::risk::SECRET_WHY.into()], ..none.clone() }.allows_with(&with_code, true));
+        // Fix round 1: Ali approved a POST; a code field filled while the bar was open is new.
+        let posted = Recheck { approved: vec!["POST form".into()], ..none.clone() };
+        assert!(posted.allows_with(&p(Facts { method: "post".into(), ..plain.clone() }), true));
+        assert!(!posted.allows_with(&p(Facts { method: "post".into(), ..with_code.facts.clone() }), true));
         // The fingerprint covers what the rules read: an autocomplete or a formmethod change differs.
         let a = p(plain.clone());
         assert_ne!(fingerprint(&a), fingerprint(&p(Facts { method: "post".into(), ..plain.clone() })));

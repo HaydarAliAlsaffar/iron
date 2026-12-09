@@ -682,7 +682,7 @@
   function facts(el) {
     var t = el.localName, form = el.form || el.closest("form");
     var submit = !!form && submitter(el);
-    var action = "", method = "", over = "", fields = [], compose = false, sub = "";
+    var action = "", method = "", over = "", fields = [], hid = [], more = false, compose = false, sub = "";
     if (form) {
       // A submit button's formaction and formmethod win; Enter uses the default button's.
       var src = submit ? el : defaultButton(form);
@@ -690,15 +690,22 @@
       action = abs((src && attr(src, "formaction").trim()) || formGet(form, "action") || location.href);
       method = String((src && attr(src, "formmethod").trim()) || formGet(form, "method") || "get").trim().toLowerCase();
       // The form's own controls, from this world's getter: fields outside it with form="id" count.
+      // Past a cap, `more` tells Rust the form was not read whole (with the switch on, a submit asks).
       var ctl = formGet(form, "elements") || [];
+      more = ctl.length > 1000;
       for (var i = 0; i < ctl.length && i < 1000; i++) {
         var c = ctl[i], cn = c.localName, ct = String(c.type || "").toLowerCase();
-        if (cn === "input" && ct === "hidden") { if (!over && !marked(c) && attr(c, "name") === "_method") over = String(c.value).trim().toLowerCase(); continue; }
-        if (c !== el && fields.length < 50 && (cn === "textarea" || cn === "select" || (cn === "input" && !/^(button|submit|reset|image)$/.test(ct)))) fields.push(fieldOf(c, true));
+        if (cn === "input" && ct === "hidden") {
+          if (attr(c, "name") === "_method") { if (!over && !marked(c)) over = String(c.value).trim().toLowerCase(); continue; }
+          // Hidden inputs too: a script can put a code there for the submit to carry.
+          if (hid.length < 50) { var h = fieldOf(c); h.f = String(c.value) !== ""; hid.push(h); } else more = true;
+          continue;
+        }
+        if (c !== el && (cn === "textarea" || cn === "select" || (cn === "input" && !/^(button|submit|reset|image)$/.test(ct)))) { if (fields.length < 50) fields.push(fieldOf(c, true)); else more = true; }
       }
       // Editable boxes are not form controls: the ones inside it.
       var eb = inForm(form, "[contenteditable]");
-      for (var q = 0; q < eb.length && fields.length < 50; q++) if (eb[q] !== el) fields.push(fieldOf(eb[q], true));
+      for (var q = 0; q < eb.length; q++) if (eb[q] !== el) { if (fields.length < 50) fields.push(fieldOf(eb[q], true)); else { more = true; break; } }
     }
     // The target's form, dialog or section: its text (an amount near a total) and a filled text box.
     var box = form || el.closest("dialog,[role=dialog],section,article,aside,main") || el.parentElement;
@@ -718,7 +725,7 @@
       tokens: tokensOf(el), href: t === "a" ? abs(attr(el, "href")) : (t === "iframe" || t === "frame") ? abs(attr(el, "src")) : "",
       editable: t === "textarea" || ce, field: t === "select" || (t === "input" && !/^(button|submit|reset|image)$/.test(el.type)) || t === "textarea" || ce,
       submit: submit, in_form: !!form, action: action, method: method, override_method: W(over, 20), submitter: sub,
-      fields: fields, compose: compose, nearby: box ? textOf(box, 2000) : "",
+      fields: fields, hidden: hid, more: more, compose: compose, nearby: box ? textOf(box, 2000) : "",
       hosts: pageHosts(), apple_pay: !!document.querySelector("apple-pay-button,.apple-pay-button,[class*=apple-pay],[data-apple-pay]"),
       page_fields: pf,
     };

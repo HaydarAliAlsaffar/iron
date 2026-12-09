@@ -233,7 +233,9 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         &[
             &CheckMenuItem::with_id(app, crate::agent::MENU_ON, "Let Claude Control Iron", true, crate::agent::is_on(), None::<&str>)?,
             // Saved. No shortcut, so only Ali's click reaches it (no command or tool can).
-            &CheckMenuItem::with_id(app, crate::grants::ANYSITE_MENU, "Let Claude Visit Any Site", true, crate::grants::anysite(), None::<&str>)?,
+            &CheckMenuItem::with_id(app, crate::grants::ANYSITE_MENU, "Let Claude Visit Any Site", !crate::grants::full(), crate::grants::anysite(), None::<&str>)?,
+            // Never saved (off at every launch), no shortcut. Turning it on needs Touch ID too (`full_click`).
+            &CheckMenuItem::with_id(app, crate::grants::FULL_MENU, "Let Claude Act Without Asking", true, crate::grants::full(), None::<&str>)?,
             &MenuItem::with_id(app, crate::agent::MENU_STOP, "Stop Claude", true, None::<&str>)?,
         ],
     )?;
@@ -321,11 +323,80 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     )
 }
 
-/// Put the Let Claude Visit Any Site check mark in step with the switch.
+/// Put the Agent switches' check marks in step: Let Claude Visit Any Site (checked and greyed out
+/// while Let Claude Act Without Asking is on, which includes it) and Act Without Asking. Marks only:
+/// it also runs at start-up on the main thread, so it never emits.
 pub fn sync_anysite(app: &AppHandle) {
     if let Some(c) = check_item(app, crate::grants::ANYSITE_MENU) {
         let _ = c.set_checked(crate::grants::anysite());
+        let _ = c.set_enabled(!crate::grants::full());
     }
+    if let Some(c) = check_item(app, crate::grants::FULL_MENU) {
+        let _ = c.set_checked(crate::grants::full());
+    }
+}
+
+/// Clicks on Let Claude Act Without Asking. A Touch ID yes turns it on only if no later click came;
+/// the count and every change of the switch are under this one lock.
+static FULL_CLICKS: Mutex<u64> = Mutex::new(0);
+
+/// A click on Let Claude Act Without Asking, asking for `want` (its mark has already flipped). The
+/// mark goes back to the real state at once. On needs Touch ID first, on a thread of its own (the
+/// sheet can wait 90 s); off needs none. A missing or failed Touch ID leaves it off (fail closed).
+pub fn full_click(app: &AppHandle, want: bool) -> std::thread::JoinHandle<()> {
+    // Off goes here, before anything else (on the main thread for a menu click), so it cannot land
+    // between an action's last look and its send. The count also voids a Touch ID still open.
+    let (n, was) = {
+        let mut g = FULL_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        let was = crate::grants::full();
+        if !want {
+            crate::grants::set_full(false);
+        }
+        (*g, was)
+    };
+    if let Some(c) = check_item(app, crate::grants::FULL_MENU) {
+        let _ = c.set_checked(crate::grants::full());
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Off while already off (Stop with the switch off): nothing to tell or log.
+        if !want && !was {
+            return;
+        }
+        let yes = !want || full_touch_id();
+        let r = {
+            let g = FULL_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
+            match (want, yes, *g == n) {
+                (false, ..) => Ok(()),
+                (true, true, true) => {
+                    crate::grants::set_full(true);
+                    Ok(())
+                }
+                (true, false, _) => Err("Touch ID did not confirm.".into()),
+                (true, true, false) => Err("a later click came first.".into()),
+            }
+        };
+        sync_anysite(&app);
+        // The pill, the sidebar line and the Settings row (this thread is never the main one).
+        emit_chromes(&app, "free-changed", crate::grants::full());
+        changed(&app);
+        let what = match (&r, crate::grants::full()) {
+            (Ok(()), true) => "turned on Let Claude Act Without Asking",
+            (Ok(()), false) => "turned off Let Claude Act Without Asking",
+            (Err(_), _) => "did not turn on Let Claude Act Without Asking",
+        };
+        crate::agent_tools::note(what, "", r.as_ref().err().map_or("", String::as_str));
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn full_touch_id() -> bool {
+    crate::mac::auth::touch_id_full().is_ok()
+}
+#[cfg(not(target_os = "macos"))]
+fn full_touch_id() -> bool {
+    false // shortcut: no Touch ID off the Mac, so the switch cannot turn on there
 }
 
 /// Tabs > Move Tab to New Window (multi-window P2a).
@@ -735,6 +806,12 @@ pub fn on_event(app: &AppHandle, event: MenuEvent) {
 /// Menu items that run right here instead of through the queue, so a busy or stuck queue can never
 /// swallow them. True if `id` was one. (The selftest calls this with the real ids.)
 pub fn direct(app: &AppHandle, id: &str) -> bool {
+    // Let Claude Act Without Asking: Touch ID waits for Ali, so never on the queue's worker.
+    if id == crate::grants::FULL_MENU {
+        let want = check_item(app, id).and_then(|c| c.is_checked().ok()).unwrap_or(false);
+        drop(full_click(app, want));
+        return true;
+    }
     // Import from Brave starts its own thread at once and never blocks the main thread.
     #[cfg(target_os = "macos")]
     if id == crate::brave::MENU_ID {

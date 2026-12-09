@@ -21,7 +21,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { task, chats, ask as send, stop, sync, newChat } from './claudeTask.svelte';
 
-  let { tab, owner, url, doc, title, onswitch }: { tab: number | null; owner: number; url: string; doc: number; title: string; onswitch: () => void } = $props();
+  let { tab, free, owner, url, doc, title, onswitch }: { tab: number | null; free: boolean; owner: number; url: string; doc: number; title: string; onswitch: () => void } = $props();
   const c = $derived(chats[owner]);
   // The run is this chat's, or another tab's.
   const elsewhere = $derived(task.busy && task.owner !== null && task.owner !== owner);
@@ -59,6 +59,7 @@
 </script>
 
 <div class="pane claude">
+  {#if free}<p class="note free" role="status">Claude acts without asking. Purchases and sends Iron can spot still ask.</p>{/if}
   <div class="log" bind:this={log} onscroll={() => log && (pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 24)} aria-live="polite" aria-busy={mine}>
     {#each c.history as t}
       {#if t.q}<div class="me">{t.q}</div>{/if}
