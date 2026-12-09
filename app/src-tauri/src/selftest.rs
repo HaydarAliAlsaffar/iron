@@ -820,6 +820,7 @@ const ATTACK_JS: &str = r#"
   const pwn = location.origin + "/page?n=pwned";
   const calls = [
     ["list_tabs", {}],
+    ["chrome_events", { channel: "__CHANNEL__:1" }],
     ["new_tab", { url: pwn }],
     ["close_tab", { id: victim }],
     ["switch_tab", { id: victim }],
@@ -1214,6 +1215,7 @@ fn wait(mut f: impl FnMut() -> bool) -> bool {
 // or any other error is a FAIL, because it proves nothing.
 const ATTACKED: &[&str] = &[
     "list_tabs",
+    "chrome_events",
     "new_tab",
     "reopen_closed_tab",
     "close_tab",
@@ -1759,7 +1761,7 @@ impl Run {
         tabs::switch(&self.app, b)?;
         seal(b)?;
         tabs::close(&self.app, b)?;
-        let rb = tabs::reopen_recent(&self.app, b)?;
+        let rb = tabs::reopen_recent(&self.app, b, 1)?;
         let pop = tabs::is_sealed(&self.app, rb);
         let _ = tabs::close(&self.app, rb);
         sleep(Duration::from_millis(900));
@@ -1885,7 +1887,7 @@ impl Run {
         }
         tabs::close(&self.app, id)?;
         let listed = tabs::recent(&self.app).into_iter().find(|r| r.url.ends_with("fromhome")).ok_or("closed tab is not in the recent list")?;
-        let reopened = tabs::reopen_recent(&self.app, listed.id)?;
+        let reopened = tabs::reopen_recent(&self.app, listed.id, 1)?;
         let gone = !tabs::recent(&self.app).iter().any(|r| r.id == listed.id);
         let ok = tabs::snapshot(&self.app).active == Some(reopened) && has_webview(reopened);
         let _ = tabs::close(&self.app, reopened);
@@ -2139,7 +2141,7 @@ impl Run {
             let _ = tabs::close(&self.app, id);
             return Err("page did not load".into());
         }
-        downloads::record_gesture(&self.app, 0x5AFA_F000);
+        downloads::record_gesture(&self.app, 0x5AFA_F000, 1);
         let (first, second) = (u("/dl?n=credit1"), u("/dl?n=credit2"));
         tabs::navigate(&self.app, id, Url::parse(&first).unwrap())?;
         let done = wait(|| self.download_rows(&first).iter().any(|r| r.state != "running"));
@@ -5341,7 +5343,7 @@ fn sleep_until(t: Instant) {
 fn report_again(id: u64, b: &Buttons, origin: f64) -> Result<(), String> {
     let buttons: Vec<confirm::Button> = b.iter().map(|(c, x, w)| confirm::Button { choice: (*c).into(), x: *x, y: confirm::BTN_TOP, w: *w, h: confirm::BTN_H }).collect();
     let (seq, n) = confirm::shown_report(id).unwrap_or((0, 0));
-    confirm::set_buttons(id, seq, n + 1, &buttons, origin, None)
+    confirm::set_buttons(1, id, seq, n + 1, &buttons, origin, None)
 }
 
 impl Run {
@@ -6030,7 +6032,7 @@ impl Run {
         let w = self.app.get_webview(&format!("tab-{n}")).ok_or("no webview")?;
         let scale = self.app.get_window("main").and_then(|w| w.scale_factor().ok()).unwrap_or(1.0);
         let x0 = w.position().map_err(|e| e.to_string())?.x;
-        downloads::record_gesture(&self.app, 0x5AFA_F001);
+        downloads::record_gesture(&self.app, 0x5AFA_F001, 1);
         tabs::share(&self.app, n, true)?;
         // An http page asks when it is shared (it starts frozen): Ali's real click lets it in.
         let mut bad_share = None;
@@ -6066,7 +6068,7 @@ impl Run {
         if !wait(|| self.fx.hits("agshare2") == 1) || !loaded(n) {
             bad.push("tab did not reload".into());
         }
-        downloads::record_gesture(&self.app, 0x5AFA_F002);
+        downloads::record_gesture(&self.app, 0x5AFA_F002, 1);
         tabs::share(&self.app, n, true)?;
         self.deny_next(None)?;
         tabs::share(&self.app, n, false)?;
@@ -12998,6 +13000,18 @@ pub fn spawn(app: AppHandle) {
             run.profile_child();
             return;
         }
+        // Multi-window P4 prelude (IRON_SECOND_WINDOW=1): a hidden window 2 with one page tab is open
+        // while the chosen group runs; window 1 stays in front. Its own line says it is there.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_SECOND_WINDOW").is_some() {
+            let r = run.mw_second_window();
+            let ok = r.is_ok();
+            run.report("prelude: a second window is open (hidden) and window 1 is in front", r);
+            if !ok {
+                run.app.exit(1);
+                return;
+            }
+        }
         // Developer shortcut: only the new tab place, bookmark card and downloads comfort lines (IRON_ONLY_SMALL=1).
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_SMALL").is_some() {
@@ -13056,6 +13070,16 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_QOL4").is_some() {
             run.qol4_group();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the multi-window lines (IRON_ONLY_MULTIWIN=1; selftest_multiwin.rs;
+        // IRON_MULTIWIN_CONTROL=nochromeset fails the chrome-2 click line). Hidden windows, never focused.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_MULTIWIN").is_some() {
+            run.multiwin_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -13948,7 +13972,7 @@ impl Run {
             if !loaded {
                 return Err("the tab did not load".to_string());
             }
-            tauri::Emitter::emit_to(&self.app, ipc_guard::CHROME, "show-rulelog", ()).map_err(|e| e.to_string())?;
+            ipc_guard::emit_win(&self.app, 1, "show-rulelog", ());
             if !wait_for(Duration::from_secs(15), || crate::overlay::is_on()).is_some() {
                 return Err("the rule log never came on screen".into());
             }
@@ -14004,7 +14028,6 @@ impl Run {
 /// sees them). A visible window for a few seconds, but never the focus (Accessory app, not focused).
 #[cfg(target_os = "macos")]
 pub fn shots(app: AppHandle) {
-    use tauri::Emitter;
     let (Some(dir), Some(url)) = (arg("--shots"), arg("--url").and_then(|u| Url::parse(&u).ok())) else { return println!("SHOTS needs a folder and --url") };
     shield::wait_ready(&app);
     if let Err(e) = tabs::open(&app, url) {
@@ -14020,7 +14043,7 @@ pub fn shots(app: AppHandle) {
         println!("SHOTS {name} {ok}");
     };
     let chrome = |ev: &str, v: Value| {
-        let _ = app.emit_to(ipc_guard::CHROME, ev, v);
+        ipc_guard::emit_win(&app, 1, ev, v);
     };
     let settle = |on: bool| {
         wait_for(Duration::from_secs(15), || crate::overlay::is_on() == on);
@@ -18776,7 +18799,7 @@ impl Run {
 
     /// Reopen the Home entry of closed tab `id`, wait for it to load and give the new id.
     fn pw_reopen_recent(&self, id: u32, n: &str, opened: &mut Vec<u32>) -> Result<u32, String> {
-        let q = tabs::reopen_recent(&self.app, id)?;
+        let q = tabs::reopen_recent(&self.app, id, 1)?;
         opened.push(q);
         wait_for(Duration::from_secs(10), || tabs::snapshot(&self.app).tabs.iter().any(|t| t.id == q && t.loaded && t.url.contains(&format!("n={n}")))).ok_or(format!("reopened {n} did not load"))?;
         Ok(q)
@@ -23351,7 +23374,7 @@ impl Run {
                 return Err("a click 1.3 s old still bought an entry".to_string());
             }
             let spec = Spec { kind: Kind::Note, left: 100.0, top: 100.0, arrow: 10.0, tab: None, pair: None, pick: None, save: None, note: Some("busy".into()) };
-            crate::overlay::show(&self.app, spec)?;
+            crate::overlay::show(&self.app, spec, 1)?;
             tabs::gestured(&self.app);
             self.fs_eval(id, "go()")?;
             let refused = wait(|| self.fx.count("fs-rej") == r0 + 2);
@@ -23679,7 +23702,7 @@ impl Run {
         self.basics_tab("wcpa", "/page")?;
         crate::mac::window::hold_hide_for_test(700);
         let app = self.app.clone();
-        self.on_main(move || crate::mac::window::close_window(&app))?;
+        self.on_main(move || crate::mac::window::close_window(&app, 1))?;
         let shown = crate::mac::window::show(&self.app);
         sleep(Duration::from_millis(1400));
         let hidden = crate::mac::window::HIDDEN.load(Ordering::SeqCst);
@@ -24532,7 +24555,7 @@ impl Run {
         }
         let g = self.sl_open("slg", "/page")?;
         // A real key or click reached the active tab (the monitor's own path).
-        crate::downloads::record_gesture(&self.app, 4_000_000_001);
+        crate::downloads::record_gesture(&self.app, 4_000_000_001, 1);
         let s = self.sl_open("sls", "/page")?;
         tabs::share(&self.app, s, true)?;
         let x = self.sl_open("slx", "/page")?;
@@ -24931,6 +24954,10 @@ mod settings_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_passkey.rs"]
 mod passkey_group;
+// ---- Multi-window P1 (IRON_ONLY_MULTIWIN), in selftest_multiwin.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_multiwin.rs"]
+mod multiwin_group;
 // ---- CiC round 5: resize_window, browser_batch, gif_creator (IRON_ONLY_CIC_R5), in selftest_r5.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_r5.rs"]

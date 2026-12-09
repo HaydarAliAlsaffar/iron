@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-chrome-events"
+description = "Enables the chrome_events command without any pre-configured scope."
+commands.allow = ["chrome_events"]
+
+[[permission]]
+identifier = "deny-chrome-events"
+description = "Denies the chrome_events command without any pre-configured scope."
+commands.deny = ["chrome_events"]

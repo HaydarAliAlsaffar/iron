@@ -1,7 +1,7 @@
 <script lang="ts">
   // Bookmark list for the sidebar, as a tree of folders. Titles, names and addresses are shown as text only.
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { listen } from './events';
   import { hostOf, folderAsk, folderTree, type FolderInfo } from './util';
 
   type Bookmark = { id: number; url: string; title: string; created_ms: number; folder_id: number | null };

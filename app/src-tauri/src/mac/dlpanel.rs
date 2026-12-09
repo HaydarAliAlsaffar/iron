@@ -6,7 +6,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSSavePanel, NSWindow};
 use objc2_foundation::{NSString, NSURL};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 thread_local! {
     /// The panel on screen (main thread only), so a failed download can close it.
@@ -50,8 +50,8 @@ pub fn ask(app: &AppHandle, id: i64, name: &str, start: &Path, done: impl FnOnce
             d(path);
         }
     });
-    let window = app.get_window("main").filter(|w| w.is_visible().unwrap_or(false)).and_then(|w| w.ns_window().ok());
-    // SAFETY: the pointer is the live NSWindow of the main window, and we are on the main thread.
+    let window = crate::wins::key_window(app).filter(|w| w.is_visible().unwrap_or(false)).and_then(|w| w.ns_window().ok());
+    // SAFETY: the pointer is the live NSWindow of the front window, and we are on the main thread.
     // AppKit copies the block and calls it once, on the main thread.
     match window {
         Some(p) => {

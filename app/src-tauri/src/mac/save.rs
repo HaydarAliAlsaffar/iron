@@ -40,7 +40,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 /// A snapshot counts only this soon after the monitor's mark.
 const MARK_AGE: Duration = Duration::from_secs(1);
@@ -578,7 +578,13 @@ fn show(app: &AppHandle, id: u64, update: bool) {
 
 fn emit(app: &AppHandle, bar: Value) {
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = app.emit_to(crate::ipc_guard::CHROME, "pw-save", json!({"seq": seq, "save": bar}));
+    // The bar shows in the front window only; every other chrome gets null with the same number, so a bar
+    // left in a window that is no longer in front closes.
+    let key = crate::wins::key();
+    for s in crate::ipc_guard::slots() {
+        let save = if s == key { bar.clone() } else { Value::Null };
+        crate::ipc_guard::emit_win(app, s, "pw-save", json!({"seq": seq, "save": save}));
+    }
 }
 
 /// A kept snapshot went (it is dropped, so wiped, by the caller): its bar goes too.
@@ -603,7 +609,7 @@ fn drop_id(app: &AppHandle, id: u64) {
 fn note(app: &AppHandle, text: &str) {
     #[cfg(feature = "selftest")]
     test::NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(text.to_string());
-    let _ = app.emit_to(crate::ipc_guard::CHROME, "pw-note", text);
+    crate::ipc_guard::emit_key(app, "pw-note", text);
 }
 
 // ---- Ali's answer ----
@@ -628,6 +634,15 @@ pub fn answer(app: &AppHandle, id: u64, yes: bool) -> Result<(), String> {
         .spawn(move || save_now(&a, p))
         .map(|_| ())
         .map_err(|_| SAVE_FAILED.to_string())
+}
+
+/// The front window changed (wins.rs): the save bar on screen closes as its Not now would (the login
+/// Iron held is wiped).
+pub fn dismiss_shown(app: &AppHandle) {
+    let id = SHOWN.load(Ordering::SeqCst);
+    if id != 0 {
+        let _ = answer(app, id, false);
+    }
 }
 
 fn save_now(app: &AppHandle, p: Pending) {

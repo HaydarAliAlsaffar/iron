@@ -3592,8 +3592,7 @@ fn upload_file(app: &AppHandle, seen: u64, a: &Upload) -> Result<Reply, &'static
     // Shown once the file was handed to the page with no question, even if no answer came back.
     // Selftest control `nonotice`: no note.
     if let Some(n) = log.2.filter(|_| !act_control("nonotice")) {
-        use tauri::Emitter;
-        let _ = app.emit_to(crate::ipc_guard::CHROME, "note", n);
+        crate::ipc_guard::emit_key(app, "note", n);
     }
     match sent {
         Ok((r, nav)) => {

@@ -3,7 +3,7 @@
   // every site with a saved choice, the connection line and the site's cookies (Delete site data). Words and sites come from Rust and show as text only; the site key
   // sent back is the one Rust gave (Rust checks it again).
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { listen } from './events';
 
   let { tab }: { tab: number | null } = $props();
   type Entry = { site: string; perm: string; decision: string };

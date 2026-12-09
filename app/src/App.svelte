@@ -3,7 +3,7 @@
   // this view only shows the last snapshot and sends commands.
   // Page titles and URLs are untrusted, so they are only ever shown as text.
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { listen } from './events';
   import { onMount, tick, untrack } from 'svelte';
   import { fade, fly, scale, slide } from 'svelte/transition';
   import { quintOut } from 'svelte/easing'; // = cubic-bezier(0.22, 1, 0.36, 1), the smooth-out token

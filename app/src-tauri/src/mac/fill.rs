@@ -34,12 +34,13 @@
 //! That one Touch ID is Ali's consent for this one fill (never both: Iron's only doubled Apple's).
 //! It does not protect the saved passwords: a program running as Ali could ask the paired helper
 //! (DECISIONS, Phase 5 step 4 and the one-prompt row).
+use crate::ipc_guard::Caller;
 use crate::passwords::{self, CHANGED};
 use crate::tabs::{self, FillSpot};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 const FILL_JS: &str = include_str!("fill.js");
 /// How long the picker stays open, and how often it looks at the tab meanwhile.
@@ -315,7 +316,7 @@ pub(super) fn note(app: &AppHandle, text: &str) {
     if !text.is_empty() {
         eprintln!("passwords: fill: {text}");
     }
-    let _ = app.emit_to(crate::ipc_guard::CHROME, "pw-note", text);
+    crate::ipc_guard::emit_key(app, "pw-note", text);
 }
 
 /// The whole fill, blocking. Ok carries the script's answer ("filled:1" or "filled:2"). Never call
@@ -721,6 +722,8 @@ fn fill_wait() -> Duration {
 struct Pick {
     id: u64,
     n: usize,
+    /// The window of the tab being filled, as it was when the picker opened: the only one shown it.
+    owner: Caller,
     /// Some(Some(i)): Ali picked name i. Some(None): Cancel.
     answer: Option<Option<usize>>,
 }
@@ -745,6 +748,17 @@ pub fn shown_name(name: &str) -> String {
     }
 }
 
+/// Selftest control `keyemit` (IRON_MULTIWIN_CONTROL): round 1's picker, sent to whichever window is in
+/// front when it is published, with no look after it is in place.
+#[cfg(feature = "selftest")]
+fn pick_control(name: &str) -> bool {
+    std::env::var("IRON_MULTIWIN_CONTROL").is_ok_and(|v| v.split(',').any(|x| x == name))
+}
+#[cfg(not(feature = "selftest"))]
+fn pick_control(_: &str) -> bool {
+    false
+}
+
 fn pick_limit() -> Duration {
     #[cfg(feature = "selftest")]
     if let ms @ 1.. = test::PICK_MS.load(Ordering::SeqCst) {
@@ -753,30 +767,64 @@ fn pick_limit() -> Duration {
     PICK_LIMIT
 }
 
-/// Tell the chrome to show (or close, with null) the picker. Iron's copies of the names in the
-/// message are overwritten once it is sent (Tauri's own serialized copy is not ours).
-fn emit_pick(app: &AppHandle, pick: serde_json::Value) {
+/// Tell the owner window's chrome to show (or close, with null) the picker. Iron's copies of the names in
+/// the message are overwritten once it is sent (Tauri's own serialized copy is not ours).
+fn emit_pick(app: &AppHandle, owner: Caller, pick: serde_json::Value) {
     let seq = PICK_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let mut m = serde_json::Map::new();
     m.insert("seq".into(), seq.into());
     m.insert("pick".into(), pick);
     let mut m = serde_json::Value::Object(m);
-    let _ = app.emit_to(crate::ipc_guard::CHROME, "pw-pick", &m);
+    // The names go to the owner window's chrome only, and only while that window is still the same build;
+    // never to whichever window is in front by now. The others get a null pick with the same number.
+    for s in crate::ipc_guard::slots() {
+        #[cfg(feature = "selftest")]
+        let names = !m["pick"].is_null();
+        if s == owner.slot && !pick_control("keyemit") {
+            #[cfg(feature = "selftest")]
+            if names {
+                test::PICKED.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+            }
+            crate::ipc_guard::emit_caller(app, owner, "pw-pick", &m);
+        } else if s == crate::wins::key() && pick_control("keyemit") {
+            #[cfg(feature = "selftest")]
+            if names {
+                test::PICKED.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+            }
+            crate::ipc_guard::emit_win(app, s, "pw-pick", &m);
+        } else {
+            crate::ipc_guard::emit_win(app, s, "pw-pick", serde_json::json!({ "seq": seq, "pick": null }));
+        }
+    }
     passwords::wipe_value(&mut m);
 }
 
 /// Show the chrome's picker and wait for Ali's choice (an index into `names`). While it is open the
 /// tab is checked every 200 ms: any change closes it with CHANGED. 120 s or Cancel: NO_PICK.
 fn pick(app: &AppHandle, rec: &Rec, names: &[String]) -> Result<usize, &'static str> {
+    // The picker belongs to the window of the tab it fills (that build of it) and is shown there only.
+    let owner = tabs::win_of(app, rec.spot.id).map(Caller::from).filter(|c| c.gen != 0).ok_or(CHANGED)?;
+    #[cfg(feature = "selftest")]
+    test::hold(6);
     let id = PICK_ID.fetch_add(1, Ordering::SeqCst) + 1;
-    *picks() = Some(Pick { id, n: names.len(), answer: None });
+    *picks() = Some(Pick { id, n: names.len(), answer: None, owner });
+    // A front window move before the picker existed found nothing to cancel (wins::front_moved): look
+    // again now that it is in place, so any later move cancels it. The tab must still be the front
+    // window's active tab, in the owner window.
+    if (crate::wins::key() != owner.slot || !crate::ipc_guard::current(owner) || same(app, rec).is_err()) && !pick_control("keyemit") {
+        let mut g = picks();
+        if g.as_ref().is_some_and(|p| p.id == id) {
+            *g = None;
+        }
+        return Err(CHANGED);
+    }
     let shown: Vec<serde_json::Value> = names.iter().map(|n| serde_json::Value::String(shown_name(n))).collect();
     // Built by moving the names in (json! would copy them, and the copies would not be wiped).
     let mut p = serde_json::Map::new();
     p.insert("id".into(), id.into());
     p.insert("host".into(), rec.shown.clone().into());
     p.insert("names".into(), serde_json::Value::Array(shown));
-    emit_pick(app, serde_json::Value::Object(p));
+    emit_pick(app, owner, serde_json::Value::Object(p));
     let end = Instant::now() + pick_limit();
     let r = loop {
         {
@@ -801,21 +849,39 @@ fn pick(app: &AppHandle, rec: &Rec, names: &[String]) -> Result<usize, &'static 
         *g = None;
     }
     drop(g);
-    emit_pick(app, serde_json::Value::Null);
+    emit_pick(app, owner, serde_json::Value::Null);
     r
 }
 
 /// The picker's answer from the chrome: name `index`, or None for Cancel. Only for the picker that
 /// is open, once.
 pub fn pick_answer(id: u64, index: Option<usize>) -> Result<(), String> {
+    answer(id, index, None)
+}
+
+/// Ali's pick from a chrome or the popover in window `by`: only the window the picker was shown in.
+pub fn pick_answer_from(by: Caller, id: u64, index: usize) -> Result<(), String> {
+    answer(id, Some(index), Some(by))
+}
+
+fn answer(id: u64, index: Option<usize>, by: Option<Caller>) -> Result<(), String> {
     let mut g = picks();
-    let p = g.as_mut().filter(|p| p.id == id && p.answer.is_none()).ok_or("That question is no longer open.")?;
+    let p = g.as_mut().filter(|p| p.id == id && p.answer.is_none() && by.is_none_or(|b| b == p.owner)).ok_or("That question is no longer open.")?;
     if index.is_some_and(|i| i >= p.n) {
         return Err("That login is not in the list.".into());
     }
     p.answer = Some(index);
     PICK_CV.notify_all();
     Ok(())
+}
+
+/// The front window changed (wins.rs): an open picker is cancelled, as its Cancel would.
+pub fn pick_cancel_open() {
+    let mut g = picks();
+    if let Some(p) = g.as_mut().filter(|p| p.answer.is_none()) {
+        p.answer = Some(None);
+        PICK_CV.notify_all();
+    }
 }
 
 /// The open picker's id, if one waits (selftest).
@@ -836,6 +902,14 @@ pub mod test {
         Some(super::code_script(&crate::passwords::origin(origin).ok()?, code, pin))
     }
     pub static HOLD_AT: AtomicU8 = AtomicU8::new(0);
+    /// The windows a picker sent its names to (MULTIWIN).
+    pub static PICKED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+    /// The picker for tab `tab` with two fixture names, as a fill with several logins opens it (MULTIWIN).
+    pub fn pick_probe(app: &tauri::AppHandle, tab: u32) -> Result<usize, &'static str> {
+        let rec = super::record(app, Some(tab))?;
+        super::pick(app, &rec, &["mw-user-a".to_string(), "mw-user-b".to_string()])
+    }
     pub static HELD: AtomicU8 = AtomicU8::new(0);
     pub static GO: AtomicBool = AtomicBool::new(false);
     pub static PICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -901,7 +975,10 @@ mod tests {
 
     #[test]
     fn pick_answer_only_for_the_open_picker() {
-        *picks() = Some(Pick { id: 7, n: 2, answer: None });
+        let owner = Caller { slot: 2, gen: 9 };
+        *picks() = Some(Pick { id: 7, n: 2, answer: None, owner });
+        assert!(pick_answer_from(Caller { slot: 1, gen: 9 }, 7, 0).is_err(), "another window");
+        assert!(pick_answer_from(Caller { slot: 2, gen: 8 }, 7, 0).is_err(), "an older build of the window");
         assert!(pick_answer(6, Some(0)).is_err());
         assert!(pick_answer(7, Some(2)).is_err());
         assert!(pick_answer(7, Some(1)).is_ok());

@@ -17,6 +17,9 @@ pub struct SitePerms {
 #[tauri::command]
 pub async fn site_perms(webview: Webview, tab: Option<u32>) -> Result<SitePerms, String> {
     ipc_guard::guard_ui(&webview)?;
+    if let Some(t) = tab {
+        crate::chrome_tab_cmd(&webview, t)?;
+    }
     let app = webview.app_handle();
     let site = tab.and_then(|id| crate::tabs::url_of(app, id)).and_then(|u| Url::parse(&u).ok()).and_then(|u| crate::permissions::site_of(&u));
     Ok(SitePerms { site, all: crate::permissions::list(app) })
@@ -71,7 +74,7 @@ pub static AFTER_COUNT: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send +
 /// What the panel shows about the tab's connection and its site's cookies. Read when the panel opens and when its tab commits or finishes loading.
 #[tauri::command]
 pub async fn site_info(webview: Webview, tab: u32) -> Result<SiteInfo, String> {
-    ipc_guard::guard_ui(&webview)?;
+    crate::chrome_tab_cmd(&webview, tab)?;
     Ok(info_for(webview.app_handle(), tab))
 }
 
@@ -106,7 +109,7 @@ pub fn info_for(app: &AppHandle, tab: u32) -> SiteInfo {
 /// Returns how many records went.
 #[tauri::command]
 pub async fn site_data_clear(webview: Webview, tab: u32, token: String) -> Result<usize, String> {
-    ipc_guard::guard_ui(&webview)?;
+    crate::chrome_tab_cmd(&webview, tab)?;
     #[cfg(target_os = "macos")]
     return crate::mac::sitedata::clear_tab(webview.app_handle(), tab, &token);
     #[cfg(not(target_os = "macos"))]
@@ -143,13 +146,13 @@ pub fn qr_png(app: &AppHandle, tab: u32) -> Result<Vec<u8>, String> {
 
 #[tauri::command]
 pub async fn qr_code(webview: Webview, tab: u32) -> Result<Vec<u8>, String> {
-    ipc_guard::guard_ui(&webview)?;
+    crate::chrome_tab_cmd(&webview, tab)?;
     qr_png(webview.app_handle(), tab)
 }
 
 #[tauri::command]
 pub async fn qr_copy(webview: Webview, tab: u32) -> Result<(), String> {
-    ipc_guard::guard_ui(&webview)?;
+    crate::chrome_tab_cmd(&webview, tab)?;
     let png = qr_png(webview.app_handle(), tab)?;
     #[cfg(target_os = "macos")]
     return crate::mac::qr::copy(&png);
@@ -161,7 +164,7 @@ pub async fn qr_copy(webview: Webview, tab: u32) -> Result<(), String> {
 /// No save panel: one click, and the panel says where it went. Returns the file name.
 #[tauri::command]
 pub async fn qr_save(webview: Webview, tab: u32) -> Result<String, String> {
-    ipc_guard::guard_ui(&webview)?;
+    crate::chrome_tab_cmd(&webview, tab)?;
     let app = webview.app_handle();
     let png = qr_png(app, tab)?;
     let host = crate::tabs::url_of(app, tab).and_then(|u| Url::parse(&u).ok()).and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();

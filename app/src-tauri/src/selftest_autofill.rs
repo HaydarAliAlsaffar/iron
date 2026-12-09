@@ -239,7 +239,7 @@ impl Run {
 
     fn af_go(&self) -> thread::JoinHandle<Result<String, String>> {
         let app = self.app.clone();
-        thread::spawn(move || af::run(&app))
+        thread::spawn(move || af::run(&app, None))
     }
 
     /// The open preview's title and texts, waiting up to 5 s.

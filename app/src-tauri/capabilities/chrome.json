@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "chrome",
-  "description": "Only the local chrome webview gets IPC. No window is listed on purpose: a window match would also cover every tab webview in it. Tab webviews get no capability at all.",
-  "webviews": ["chrome"],
+  "description": "Only the local chrome webviews get IPC: one per window, listed by exact label (slot 1 is chrome, slots 2 to 8 are chrome-2 to chrome-8; no glob). ipc_guard.rs also refuses a listed label whose window Iron has not built or has closed. No window is listed on purpose: a window match would also cover every tab webview in it. No event listening: Tauri's event bus lets a listener pick any target, so a chrome gets its own window's events on the channel it gives chrome_events. Tab webviews get no capability at all.",
+  "webviews": ["chrome", "chrome-2", "chrome-3", "chrome-4", "chrome-5", "chrome-6", "chrome-7", "chrome-8"],
   "local": true,
   "permissions": [
     "allow-list-tabs",
+    "allow-chrome-events",
     "allow-new-tab",
     "allow-reopen-closed-tab",
     "allow-close-tab",
@@ -122,8 +123,6 @@
     "allow-qr-save",
     "allow-overlay-hide",
     "allow-title-double-click",
-    "core:event:allow-listen",
-    "core:event:allow-unlisten",
     "core:window:allow-start-dragging"
   ]
 }

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, Url};
+use tauri::{AppHandle, Manager, Url};
 
 /// No answer in this long means no.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
@@ -68,6 +68,8 @@ pub const BAD_REQUEST: &str = "Iron could not ask about that address.";
 
 // Iron's sentences for the chrome.
 pub const GONE: &str = "That question is no longer open.";
+pub const WINDOW_CLOSED: &str = "The window closed, so Iron said no.";
+pub const TAB_MOVED: &str = "The tab moved to another window, so Iron said no.";
 pub const NO_CLICK: &str = "Click the button with the mouse or trackpad to allow.";
 pub const TOO_SOON: &str = "Wait until the buttons light up, then click again.";
 pub const MISSED: &str = "Press and release on the same button.";
@@ -322,6 +324,9 @@ struct Entry {
     deadline: Instant,
     shown: Option<Shown>,
     outcome: Option<Outcome>,
+    /// The window (slot) whose chrome shows this question: the bound tab's window when it was asked.
+    /// Only that chrome may report its buttons or say no, and only a click on that chrome's view counts.
+    slot: u8,
 }
 
 /// An Always grant `spend` is writing, and whether a Stop came.
@@ -347,14 +352,17 @@ pub struct Book {
     next_write: u64,
     /// Always grants being written by `spend`. Stop marks them stopped, which revokes them.
     writes: Vec<Write>,
-    /// The latest emit's number and the confirm id it carried.
+    /// The latest emit's number and the confirm id it carried to each window (by slot; index 0 unused).
     seq: u64,
-    seq_id: Option<u64>,
+    seq_id: [Option<u64>; SLOTS],
 }
+
+/// Window slots 1..=8 plus the unused index 0.
+const SLOTS: usize = crate::ipc_guard::MAX_WINDOWS as usize + 1;
 
 impl Book {
     const fn new() -> Book {
-        Book { next: 0, list: Vec::new(), next_write: 0, writes: Vec::new(), seq: 0, seq_id: None }
+        Book { next: 0, list: Vec::new(), next_write: 0, writes: Vec::new(), seq: 0, seq_id: [None; SLOTS] }
     }
 
     fn open(&self, id: u64) -> Option<&Entry> {
@@ -365,7 +373,13 @@ impl Book {
         self.list.iter_mut().find(|e| e.view.id == id && e.outcome.is_none())
     }
 
+    #[cfg(test)]
     fn raise(&mut self, req: &Request, kind: Kind, seen: u64, deadline: Instant) -> Result<u64, &'static str> {
+        self.raise_in(req, kind, seen, deadline, 1)
+    }
+
+    /// A new question, shown in window `slot` (0: no window, so no click can ever answer it).
+    fn raise_in(&mut self, req: &Request, kind: Kind, seen: u64, deadline: Instant, slot: u8) -> Result<u64, &'static str> {
         if self.list.len() >= MAX_PENDING {
             return Err(BUSY);
         }
@@ -407,14 +421,21 @@ impl Book {
             // An outside client or a share (no sidebar task): "Allow this time" lasts until Stop.
             until_stop: crate::agent::job_of(seen) == 0,
         };
-        self.list.push(Entry { bind: req.bind.clone(), view, seen, deadline, shown: None, outcome: None });
+        self.list.push(Entry { bind: req.bind.clone(), view, seen, deadline, shown: None, outcome: None, slot });
         Ok(id)
     }
 
     /// The chrome shows confirm `id` from emit `seq`, with its buttons here, in its report `n`.
     /// `detail`: where an upload's details line (file, size, field) ends; it must be on screen too.
+    #[cfg(test)]
     fn set_shown(&mut self, id: u64, seq: u64, n: u64, buttons: &[Button], origin_bottom: f64, detail: Option<f64>, now: Instant) -> Result<(), &'static str> {
-        let e = self.open_mut(id).ok_or(GONE)?;
+        self.set_shown_in(id, seq, n, buttons, origin_bottom, detail, now, 1)
+    }
+
+    /// The same, from the chrome of window `slot`: only the chrome of the question's own window may report it.
+    #[allow(clippy::too_many_arguments)]
+    fn set_shown_in(&mut self, id: u64, seq: u64, n: u64, buttons: &[Button], origin_bottom: f64, detail: Option<f64>, now: Instant, slot: u8) -> Result<(), &'static str> {
+        let e = self.open_mut(id).filter(|e| e.slot == slot).ok_or(GONE)?;
         let spots = spots(e.view.kind, buttons)?;
         if !origin_bottom.is_finite() || origin_bottom < BAND_TOP {
             return Err(BAD_RECT);
@@ -441,8 +462,14 @@ impl Book {
     }
 
     /// The chrome's Deny (a click or a key: saying no is always safe).
+    #[cfg(test)]
     fn deny(&mut self, id: u64, now: Instant) -> Result<(), &'static str> {
-        let e = self.open_mut(id).ok_or(GONE)?;
+        self.deny_in(id, now, 1)
+    }
+
+    /// Deny from the chrome of window `slot` (only the question's own window).
+    fn deny_in(&mut self, id: u64, now: Instant, slot: u8) -> Result<(), &'static str> {
+        let e = self.open_mut(id).filter(|e| e.slot == slot).ok_or(GONE)?;
         if now >= e.deadline {
             return Err(GONE);
         }
@@ -456,9 +483,17 @@ impl Book {
     /// this confirm: else the chrome may be showing another question there.
     /// `top`: where the tabs start; `win_h`: the window's content height (both Rust's own).
     /// `now_mark`: what an entry's `seen` must still equal (agent::now_mark; a Stop or the end of its sidebar job changes it).
+    #[cfg(test)]
     fn click(&mut self, c: Click, top: f64, win_h: f64, now_mark: impl Fn(u64) -> u64, now: Instant) -> Option<(u64, Result<(), &'static str>)> {
-        let (seq, seq_id) = (self.seq, self.seq_id);
-        let e = self.list.iter_mut().find(|e| e.outcome.is_none())?;
+        self.click_in(c, 1, top, win_h, now_mark, now)
+    }
+
+    /// A real click on the chrome of window `slot` (press and release both on it): only the bar that
+    /// window shows (its oldest open question) can take it. `top` and `win_h` are that window's.
+    fn click_in(&mut self, c: Click, slot: u8, top: f64, win_h: f64, now_mark: impl Fn(u64) -> u64, now: Instant) -> Option<(u64, Result<(), &'static str>)> {
+        let seq = self.seq;
+        let seq_id = self.seq_id.get(slot as usize).copied().flatten();
+        let e = self.list.iter_mut().find(|e| e.outcome.is_none() && e.slot == slot && slot != 0)?;
         let shown = e.shown.as_ref()?;
         let spot = *shown.spots.iter().find(|s| s.choice != Choice::Deny && s.contains(c.up))?;
         let r = if now >= e.deadline || now_mark(e.seen) != e.seen {
@@ -504,17 +539,37 @@ impl Book {
         self.list.retain(|e| e.view.id != id);
     }
 
-    /// The bar shows the oldest open confirm.
+    /// The oldest open confirm in any window (the selftest and `asking`).
     fn head(&self) -> Option<View> {
         self.list.iter().find(|e| e.outcome.is_none()).map(|e| e.view.clone())
     }
 
-    /// The next emit: a new number, and the head it carries, recorded as the latest.
+    /// The bar window `slot` shows: its oldest open confirm.
+    fn head_in(&self, slot: u8) -> Option<View> {
+        self.list.iter().find(|e| e.outcome.is_none() && e.slot == slot).map(|e| e.view.clone())
+    }
+
+    /// The next emit: a new number, and each window's head, recorded as the latest. Returns slot 1's.
     fn emit(&mut self) -> Head {
         self.seq += 1;
-        let confirm = self.head();
-        self.seq_id = confirm.as_ref().map(|v| v.id);
-        Head { seq: self.seq, confirm }
+        for s in 1..SLOTS {
+            self.seq_id[s] = self.head_in(s as u8).map(|v| v.id);
+        }
+        Head { seq: self.seq, confirm: self.head_in(1) }
+    }
+
+    /// A window closed: its open questions are a no (nothing can answer them now).
+    /// Tab `tab` moved to another window: its open questions are answered no (their bar is in the old one).
+    fn close_tab(&mut self, tab: u32) {
+        for e in self.list.iter_mut().filter(|e| e.outcome.is_none() && e.bind.tab == tab) {
+            e.outcome = Some(Outcome::Denied(TAB_MOVED));
+        }
+    }
+
+    fn close_slot(&mut self, slot: u8) {
+        for e in self.list.iter_mut().filter(|e| e.outcome.is_none() && e.slot == slot) {
+            e.outcome = Some(Outcome::Denied(WINDOW_CLOSED));
+        }
     }
 
     fn begin_write(&mut self) -> u64 {
@@ -696,12 +751,12 @@ fn short_path(url: &Url) -> String {
 
 static BOOK: Mutex<Book> = Mutex::new(Book::new());
 static WAKE: Condvar = Condvar::new();
-/// The last press on the chrome (None if the last press was elsewhere).
-static DOWN: Mutex<Option<(Instant, (f64, f64))>> = Mutex::new(None);
-/// Where the tabs start and the window's content height (f64 bits), from tabs::layout. 0 until
-/// known, which refuses every click.
-static TABS_TOP: AtomicU64 = AtomicU64::new(0);
-static WIN_H: AtomicU64 = AtomicU64::new(0);
+/// The last press on a chrome: when, which window's chrome, where (None if the last press was elsewhere).
+static DOWN: Mutex<Option<(Instant, u8, (f64, f64))>> = Mutex::new(None);
+/// Where the tabs start and the window's content height (f64 bits), per window slot, from tabs::layout.
+/// 0 until known, which refuses every click.
+static TABS_TOP: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+static WIN_H: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// For notes to the chrome from the event monitor. Set by the first `show`.
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
@@ -709,39 +764,60 @@ fn book() -> MutexGuard<'static, Book> {
     BOOK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// tabs::layout tells us where the tabs start and how tall the window is (CSS pixels).
-pub fn set_layout(top: f64, win_h: f64) {
-    TABS_TOP.store(top.to_bits(), Ordering::SeqCst);
-    WIN_H.store(win_h.to_bits(), Ordering::SeqCst);
+/// tabs::layout tells us where window `slot`'s tabs start and how tall it is (CSS pixels).
+pub fn set_layout(slot: u8, top: f64, win_h: f64) {
+    if let (Some(t), Some(h)) = (TABS_TOP.get(slot as usize), WIN_H.get(slot as usize)) {
+        t.store(top.to_bits(), Ordering::SeqCst);
+        h.store(win_h.to_bits(), Ordering::SeqCst);
+    }
 }
 
-/// (where the tabs start, window content height). Read by the selftest too.
+/// Window `slot`'s (where the tabs start, content height); (0, 0) when unknown.
+pub fn layout_of(slot: u8) -> (f64, f64) {
+    match (TABS_TOP.get(slot as usize), WIN_H.get(slot as usize)) {
+        (Some(t), Some(h)) => (f64::from_bits(t.load(Ordering::SeqCst)), f64::from_bits(h.load(Ordering::SeqCst))),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Window 1's layout (the selftest reads it).
+#[cfg(feature = "selftest")]
 pub fn layout() -> (f64, f64) {
-    (f64::from_bits(TABS_TOP.load(Ordering::SeqCst)), f64::from_bits(WIN_H.load(Ordering::SeqCst)))
+    layout_of(1)
 }
 
 /// A real left button press (`down`) or release on the window, from mac.rs's event monitor on the
 /// main thread (and from the selftest, which cannot make a real click). `at` is the point in the
 /// chrome's CSS pixels, or None if it was not on the chrome. A release on an allow button of the bar
-/// on screen, pressed on the same button, is the answer. Quick: memory only.
+/// on screen, pressed on the same button, is the answer. Quick: memory only. Window 1 (selftest).
+#[cfg(feature = "selftest")]
 pub fn chrome_mouse(down: bool, at: Option<(f64, f64)>) {
+    mouse(down, at.map(|p| (1, p)));
+}
+
+/// The same with the window: `at` is (the slot of the chrome the point is on, the point). A press and a
+/// release count together only on the same window's chrome, and only for the bar that window shows.
+pub fn mouse(down: bool, at: Option<(u8, (f64, f64))>) {
     let now = Instant::now();
-    let at = at.filter(|(x, y)| x.is_finite() && y.is_finite());
+    let at = at.filter(|(_, (x, y))| x.is_finite() && y.is_finite());
     let mut press = DOWN.lock().unwrap_or_else(|e| e.into_inner());
     if down {
-        *press = at.map(|p| (now, p));
+        *press = at.map(|(s, p)| (now, s, p));
         return;
     }
-    let Some(((down_at, down), up)) = press.take().zip(at) else { return };
+    let Some(((down_at, down_slot, down), (slot, up))) = press.take().zip(at) else { return };
     drop(press);
-    let (top, win_h) = layout();
-    let r = book().click(Click { down_at, down, up_at: now, up }, top, win_h, crate::agent::now_mark, now);
+    if down_slot != slot {
+        return; // pressed on one window's chrome, released on another's: no click
+    }
+    let (top, win_h) = layout_of(slot);
+    let r = book().click_in(Click { down_at, down, up_at: now, up }, slot, top, win_h, crate::agent::now_mark, now);
     match r {
         Some((_, Ok(()))) => WAKE.notify_all(),
         Some((id, Err(why))) => {
             REFUSED.fetch_add(1, Ordering::SeqCst);
             if let Some(app) = APP.get() {
-                let _ = app.emit_to(crate::ipc_guard::CHROME, "agent-confirm-note", serde_json::json!({ "id": id, "text": why }));
+                crate::ipc_guard::emit_win(app, slot, "agent-confirm-note", serde_json::json!({ "id": id, "text": why }));
             }
         }
         None => {}
@@ -752,8 +828,30 @@ pub fn chrome_mouse(down: bool, at: Option<(f64, f64)>) {
 /// emit out of order, so each emit is numbered under BOOK and the chrome drops an older one.
 fn show(app: &AppHandle) {
     let _ = APP.set(app.clone());
-    let head = book().emit();
-    let _ = app.emit_to(crate::ipc_guard::CHROME, "agent-confirm", head);
+    // Every window gets its own head with the same number, taken under one lock (so `seq_id` matches).
+    let slots = crate::ipc_guard::slots();
+    let heads: Vec<(u8, Head)> = {
+        let mut g = book();
+        let seq = g.emit().seq;
+        slots.iter().map(|&s| (s, Head { seq, confirm: g.head_in(s) })).collect()
+    };
+    for (s, head) in heads {
+        crate::ipc_guard::emit_win(app, s, "agent-confirm", head);
+    }
+}
+
+/// Window `slot` closed (wins.rs): its open questions are a no, and the other windows are told.
+/// Tab `tab` moved to another window (tabs.rs, after the move's commit): its open questions are a no.
+pub fn tab_moved(app: &AppHandle, tab: u32) {
+    book().close_tab(tab);
+    WAKE.notify_all();
+    show(app);
+}
+
+pub fn slot_closed(app: &AppHandle, slot: u8) {
+    book().close_slot(slot);
+    WAKE.notify_all();
+    show(app);
 }
 
 /// Ask Ali and wait. `seen` is the tool call's stop mark (`agent::mark`): a Stop since then, or the end of its sidebar job, is a no.
@@ -792,7 +890,15 @@ fn wait_one(app: &AppHandle, req: &Request, kind: Kind, seen: u64, timeout: Dura
         return Err(STOPPED);
     }
     let deadline = Instant::now() + timeout;
-    let id = book().raise(req, kind, seen, deadline)?;
+    // The bar shows in the window of the tab it is about. A tab in no window (gone, or not made yet)
+    // asks in the front window, as the one-window Iron did; spend still checks the binding.
+    let slot = crate::tabs::win_of(app, req.bind.tab).unwrap_or_else(crate::wins::key);
+    let id = book().raise_in(req, kind, seen, deadline, slot)?;
+    // Read again now the question is in the book: a move committed after `slot` was read is seen here,
+    // and one committed after this read finds the question in the book (tab_moved).
+    if crate::tabs::win_of(app, req.bind.tab).is_some_and(|s| s != slot) {
+        book().close_tab(req.bind.tab);
+    }
     show(app);
     let mut g = book();
     // Every wake checks Stop first, then the answer, then the clock. Stop also wakes us (deny_all).
@@ -865,14 +971,30 @@ pub fn deny_all() {
 
 /// The chrome reports which confirm it shows (id and emit number), its own report number, where the
 /// bar's buttons are and where its origin row ends.
-pub fn set_buttons(id: u64, seq: u64, n: u64, buttons: &[Button], origin_bottom: f64, detail: Option<f64>) -> Result<(), String> {
-    book().set_shown(id, seq, n, buttons, origin_bottom, detail, Instant::now()).map_err(String::from)
+/// `slot` is the caller chrome's window (ipc_guard::caller_slot), never an argument from the page.
+/// A window closed and rebuilt in the slot since the caller was read gets "no longer open".
+pub fn set_buttons(c: impl Into<crate::ipc_guard::Caller>, id: u64, seq: u64, n: u64, buttons: &[Button], origin_bottom: f64, detail: Option<f64>) -> Result<(), String> {
+    let c = c.into();
+    let mut b = book();
+    if !crate::ipc_guard::current(c) {
+        return Err(GONE.into());
+    }
+    b.set_shown_in(id, seq, n, buttons, origin_bottom, detail, Instant::now(), c.slot).map_err(String::from)
 }
 
 /// The chrome's answer. Only Deny: an allow is a real mouse click, never a call.
-pub fn answer(id: u64, choice: &str) -> Result<(), String> {
+pub fn answer(c: impl Into<crate::ipc_guard::Caller>, id: u64, choice: &str) -> Result<(), String> {
+    let c = c.into();
     let r = match Choice::parse(choice) {
-        Some(Choice::Deny) => book().deny(id, Instant::now()),
+        // The window is checked to be the build the caller saw while the book is held.
+        Some(Choice::Deny) => {
+            let mut b = book();
+            if crate::ipc_guard::current(c) {
+                b.deny_in(id, Instant::now(), c.slot)
+            } else {
+                Err(GONE)
+            }
+        }
         Some(_) => Err(NO_CLICK),
         None => Err(BAD_CHOICE),
     };
@@ -932,7 +1054,7 @@ pub fn is_open(id: u64) -> bool {
 #[cfg(feature = "selftest")]
 pub fn emitted() -> (u64, Option<u64>) {
     let g = book();
-    (g.seq, g.seq_id)
+    (g.seq, g.seq_id[1])
 }
 
 /// The emit number and report number the chrome sent with an open confirm's buttons.
@@ -945,7 +1067,9 @@ pub fn shown_report(id: u64) -> Option<(u64, u64)> {
 #[cfg(feature = "selftest")]
 pub fn stale_emit(app: &AppHandle, id: u64, seq: u64) -> bool {
     let Some(confirm) = book().open(id).map(|e| e.view.clone()) else { return false };
-    app.emit_to(crate::ipc_guard::CHROME, "agent-confirm", Head { seq, confirm: Some(confirm) }).is_ok()
+    let Some(slot) = book().open(id).map(|e| e.slot) else { return false };
+    crate::ipc_guard::emit_win(app, slot, "agent-confirm", Head { seq, confirm: Some(confirm) });
+    true
 }
 
 // ---- The pairing code bar (Phase 5 step 2) ----
@@ -1021,7 +1145,12 @@ fn pair_show(app: &AppHandle) {
         g.seq += 1;
         PairHead { seq: g.seq, pair: g.open.as_ref().map(|o| o.view.clone()) }
     };
-    let _ = app.emit_to(crate::ipc_guard::CHROME, "pw-pair", head);
+    // The bar shows in the front window only (one popover); the others get "none" with the same number.
+    let key = crate::wins::key();
+    for s in crate::ipc_guard::slots() {
+        let h = if s == key { head.clone() } else { PairHead { seq: head.seq, pair: None } };
+        crate::ipc_guard::emit_win(app, s, "pw-pair", h);
+    }
 }
 
 /// Show a new bar for helper `owner` (any older one closes). Returns its id.
@@ -1130,6 +1259,15 @@ pub fn pair_cancel(id: u64) -> Result<(), String> {
         std::thread::spawn(move || f(owner));
     }
     Ok(())
+}
+
+/// The front window changed (wins.rs): an open pairing bar is cancelled as its Cancel would (the
+/// helper stops; Ali starts again from the new front window).
+pub fn pair_cancel_open() {
+    let id = pair_book().open.as_ref().filter(|o| !o.done && !o.cancelled).map(|o| o.view.id);
+    if let Some(id) = id {
+        let _ = pair_cancel(id);
+    }
 }
 
 /// The pairing succeeded: under PAIR, if bar `id` is open and not cancelled, run `paired` (the
@@ -1333,6 +1471,55 @@ mod tests {
         assert_eq!(b.set_shown(id, q, 4, &once_buttons(), 140.0, None, late), Err(GONE));
         assert_eq!(b.take_done(id), Some(Outcome::Allowed(None)));
         assert_eq!(b.take_done(id), Some(Outcome::Denied(DENIED)), "gone means no");
+    }
+
+    // Multi-window P4: a question belongs to its tab's window. Another window's chrome cannot report its
+    // buttons, say no to it or click it; each window's bar is its own oldest question.
+    #[test]
+    fn a_bar_answers_only_in_its_own_window() {
+        let t0 = Instant::now();
+        let armed = t0 + ARM;
+        let mut b = Book::new();
+        let one = b.raise_in(&req("https://one.test/", Kind::Once), Kind::Once, S, t0 + LONG, 1).unwrap();
+        let two = b.raise_in(&req("https://two.test/", Kind::Once), Kind::Once, S, t0 + LONG, 2).unwrap();
+        let q = b.emit().seq;
+        assert_eq!((b.seq_id[1], b.seq_id[2], b.seq_id[3]), (Some(one), Some(two), None), "each window's head");
+        // Window 1's chrome cannot touch window 2's question, and the other way round.
+        assert_eq!(b.set_shown_in(two, q, 1, &once_buttons(), 140.0, None, t0, 1), Err(GONE));
+        assert_eq!(b.deny_in(two, t0, 1), Err(GONE));
+        assert_eq!(b.deny_in(one, t0, 2), Err(GONE));
+        b.set_shown_in(two, q, 2, &once_buttons(), 140.0, None, t0, 2).unwrap();
+        // An Allow press on window 1's chrome at the same spot as window 2's button: window 1's bar has no
+        // buttons reported, so nothing; window 2's question stays open.
+        assert_eq!(b.click_in(click(armed, 1110.0, Y), 1, TOP, WIN, |_| S, armed), None);
+        assert!(b.open(two).is_some());
+        // No window (slot 0) never takes a click.
+        let none = b.raise_in(&req("https://none.test/", Kind::Once), Kind::Once, S, t0 + LONG, 0).unwrap();
+        assert_eq!(b.click_in(click(armed, 1110.0, Y), 0, TOP, WIN, |_| S, armed), None);
+        // Window 2's own click is the answer.
+        assert_eq!(b.click_in(click(armed, 1110.0, Y), 2, TOP, WIN, |_| S, armed), Some((two, Ok(()))));
+        // Window 1 closes: its question is a no.
+        b.close_slot(1);
+        assert_eq!(b.take_done(one), Some(Outcome::Denied(WINDOW_CLOSED)));
+        assert!(b.open(none).is_some());
+    }
+
+    // P2a fix round 1: a tab that moves to another window has its open questions answered no; another
+    // tab's question in the same window stays open.
+    #[test]
+    fn a_moved_tab_loses_its_questions() {
+        let t0 = Instant::now();
+        let mut b = Book::new();
+        let mut moved = req("https://one.test/", Kind::Once);
+        moved.bind.tab = 7;
+        let mut other = req("https://two.test/", Kind::Once);
+        other.bind.tab = 8;
+        let a = b.raise_in(&moved, Kind::Once, S, t0 + LONG, 1).unwrap();
+        let c = b.raise_in(&other, Kind::Once, S, t0 + LONG, 1).unwrap();
+        b.close_tab(7);
+        assert_eq!(b.take_done(a), Some(Outcome::Denied(TAB_MOVED)));
+        assert!(b.open(c).is_some(), "another tab's question stays");
+        assert_eq!(b.take_done(c), None);
     }
 
     #[test]
@@ -1568,9 +1755,9 @@ mod tests {
 
     #[test]
     fn chrome_answers_only_deny() {
-        assert_eq!(answer(0, "allow"), Err(NO_CLICK.to_string()));
-        assert_eq!(answer(0, "always"), Err(NO_CLICK.to_string()));
-        assert_eq!(answer(0, "yes"), Err(BAD_CHOICE.to_string()));
-        assert_eq!(answer(0, "deny"), Err(GONE.to_string()));
+        assert_eq!(answer(1, 0, "allow"), Err(NO_CLICK.to_string()));
+        assert_eq!(answer(1, 0, "always"), Err(NO_CLICK.to_string()));
+        assert_eq!(answer(1, 0, "yes"), Err(BAD_CHOICE.to_string()));
+        assert_eq!(answer(1, 0, "deny"), Err(GONE.to_string()));
     }
 }

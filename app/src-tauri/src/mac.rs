@@ -380,8 +380,10 @@ pub fn reveal(path: &std::path::Path) {
 pub static GESTURES_COUNTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static TAGGED_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-// The chrome webview's WKWebView, set once it exists. 0 until then: no event counts.
-static CHROME_VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// Each window's chrome WKWebView, by window slot (index 0 unused), set once it exists and cleared on the
+// main thread before its window is destroyed. 0: no chrome there.
+const CHROME_SLOTS: usize = crate::ipc_guard::MAX_WINDOWS as usize + 1;
+static CHROME_VIEW: [std::sync::atomic::AtomicUsize; CHROME_SLOTS] = [const { std::sync::atomic::AtomicUsize::new(0) }; CHROME_SLOTS];
 
 // The popover webview's view (overlay.rs), set once it exists. It is Iron's own UI like the chrome.
 static OVERLAY_VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -391,11 +393,30 @@ pub fn set_overlay_view(ptr: *mut c_void) {
     OVERLAY_VIEW.store(ptr as usize, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Is `v` inside our own UI: the chrome or the popover view?
-fn is_ui(v: &objc2_app_kit::NSView, chrome: &objc2_app_kit::NSView) -> bool {
+/// The chrome view of window `slot`, if set. Main thread only (it is cleared there before the window goes).
+fn chrome_of(slot: usize) -> Option<&'static objc2_app_kit::NSView> {
+    let p = CHROME_VIEW.get(slot)?.load(std::sync::atomic::Ordering::SeqCst) as *const objc2_app_kit::NSView;
+    // SAFETY: a chrome WKWebView lives until its window is destroyed, and its entry is cleared on the main
+    // thread before that; read on the main thread only.
+    unsafe { p.as_ref() }
+}
+
+/// The window slot of the chrome `v` is in (0: none).
+fn chrome_slot_of(v: &objc2_app_kit::NSView) -> usize {
+    (1..CHROME_SLOTS).find(|&s| chrome_of(s).is_some_and(|c| v.isDescendantOf(c))).unwrap_or(0)
+}
+
+/// The window slot of the chrome in the event's window (0: not one of Iron's windows with a chrome).
+fn event_slot(e: &objc2_app_kit::NSEvent) -> u8 {
+    let Some(win) = objc2_foundation::MainThreadMarker::new().and_then(|mtm| e.window(mtm)) else { return 0 };
+    (1..CHROME_SLOTS).find(|&s| chrome_of(s).and_then(|c| c.window()).is_some_and(|w| std::ptr::eq(&*w, &*win))).unwrap_or(0) as u8
+}
+
+/// Is `v` inside our own UI: any window's chrome, or the popover view?
+fn is_ui(v: &objc2_app_kit::NSView) -> bool {
     let o = OVERLAY_VIEW.load(std::sync::atomic::Ordering::SeqCst) as *const objc2_app_kit::NSView;
     // SAFETY: the popover WKWebView lives as long as the app once made; read on the main thread only.
-    v.isDescendantOf(chrome) || unsafe { o.as_ref() }.is_some_and(|o| v.isDescendantOf(o))
+    chrome_slot_of(v) != 0 || unsafe { o.as_ref() }.is_some_and(|o| v.isDescendantOf(o))
 }
 
 /// Does the popover view still hold the keyboard (it is, or contains, the window's first responder)?
@@ -415,16 +436,18 @@ pub fn is_frontmost(ptr: *mut c_void) -> bool {
     parent.subviews().lastObject().is_some_and(|l| std::ptr::eq(&*l as *const _ as *const c_void, ptr as *const c_void))
 }
 
-/// Remember the chrome webview's view (the pointer from its `with_webview`), so events aimed
-/// at our own UI never count as a click in a page.
-pub fn set_chrome_view(ptr: *mut c_void) {
-    CHROME_VIEW.store(ptr as usize, std::sync::atomic::Ordering::SeqCst);
+/// Remember window `slot`'s chrome view (the pointer from its `with_webview`), so events aimed at our
+/// own UI never count as a click in a page. Null forgets it (main thread, before the window goes).
+pub fn set_chrome_view(slot: u8, ptr: *mut c_void) {
+    if let Some(c) = CHROME_VIEW.get(slot as usize) {
+        c.store(ptr as usize, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 // Is this event aimed at a page (a tab), not at our own UI? Mouse: the view under the pointer
 // must not be the chrome view or inside it. Keys: the focused view must not be inside the
 // chrome, and Cmd shortcuts (menu items) never count. Anything unknown does not count.
-fn aimed_at_page(e: &objc2_app_kit::NSEvent, chrome: &objc2_app_kit::NSView, key: bool) -> bool {
+fn aimed_at_page(e: &objc2_app_kit::NSEvent, key: bool) -> bool {
     use objc2_app_kit::{NSEventModifierFlags, NSView};
     let Some(mtm) = objc2_foundation::MainThreadMarker::new() else { return false };
     let Some(win) = e.window(mtm) else { return false };
@@ -433,17 +456,17 @@ fn aimed_at_page(e: &objc2_app_kit::NSEvent, chrome: &objc2_app_kit::NSView, key
             return false;
         }
         let Some(responder) = win.firstResponder() else { return false };
-        return responder.downcast_ref::<NSView>().is_some_and(|v| !is_ui(v, chrome));
+        return responder.downcast_ref::<NSView>().is_some_and(|v| !is_ui(v));
     }
-    page_hit(e, chrome).is_some()
+    page_hit(e).is_some()
 }
 
 // The view under a mouse event if it is a page (not our own UI), as an address to compare with.
-fn page_hit(e: &objc2_app_kit::NSEvent, chrome: &objc2_app_kit::NSView) -> Option<usize> {
+fn page_hit(e: &objc2_app_kit::NSEvent) -> Option<usize> {
     let win = e.window(objc2_foundation::MainThreadMarker::new()?)?;
     // hitTest takes a point in the content view's superview, which uses window coordinates.
     let hit = win.contentView()?.hitTest(e.locationInWindow())?;
-    (!is_ui(&hit, chrome)).then(|| &*hit as *const objc2_app_kit::NSView as usize)
+    (!is_ui(&hit)).then(|| &*hit as *const objc2_app_kit::NSView as usize)
 }
 
 // The page view the left button went down on (0: it went down on our own UI, or nowhere known).
@@ -465,20 +488,20 @@ pub fn hit_is_inside(ptr: *mut c_void, x: f64, y: f64) -> bool {
     content.hitTest(p).is_some_and(|v| v.isDescendantOf(wk))
 }
 
-// Where a left click on our own UI landed, in the chrome's CSS pixels (top left origin), or None if
-// the view under the pointer is not the chrome. The chrome webview fills the window at zoom 1, so
-// a point in its own coordinates is a CSS pixel. Flipped or not, the result is top-down.
-fn chrome_point(e: &objc2_app_kit::NSEvent, chrome: &objc2_app_kit::NSView) -> Option<(f64, f64)> {
+// Where a left click on our own UI landed: the window slot of the chrome under the pointer, and the
+// point in that chrome's CSS pixels (top left origin). None if the view under the pointer is no chrome.
+// A chrome webview fills its window at zoom 1, so a point in its own coordinates is a CSS pixel. Flipped
+// or not, the result is top-down.
+fn chrome_point(e: &objc2_app_kit::NSEvent) -> Option<(u8, (f64, f64))> {
     let mtm = objc2_foundation::MainThreadMarker::new()?;
     let win = e.window(mtm)?;
     let loc = e.locationInWindow();
     let hit = win.contentView()?.hitTest(loc)?;
-    if !hit.isDescendantOf(chrome) {
-        return None;
-    }
+    let slot = chrome_slot_of(&hit);
+    let chrome = chrome_of(slot)?;
     let p = chrome.convertPoint_fromView(loc, None);
     let y = if chrome.isFlipped() { p.y } else { chrome.bounds().size.height - p.y };
-    Some((p.x, y))
+    Some((slot as u8, (p.x, y)))
 }
 
 // The latest real mouse press on a page: when, which tab view (the WKWebView's address) and how it was
@@ -489,9 +512,9 @@ static PAGE_PRESS: std::sync::Mutex<Option<(std::time::Instant, usize, u8)>> = s
 /// How long after the press the link navigation may still use it.
 const PRESS_LIFE: std::time::Duration = std::time::Duration::from_millis(1500);
 
-fn note_press(e: &objc2_app_kit::NSEvent, chrome: &objc2_app_kit::NSView, middle: bool) {
+fn note_press(e: &objc2_app_kit::NSEvent, middle: bool) {
     use objc2_app_kit::NSEventModifierFlags as F;
-    let Some(view) = page_hit(e, chrome).and_then(|h| {
+    let Some(view) = page_hit(e).and_then(|h| {
         // SAFETY: the view the hit test just returned, on the main thread.
         save::web_view_of(unsafe { &*(h as *const objc2_app_kit::NSView) })
     }) else {
@@ -526,24 +549,26 @@ pub fn modified_click(view: usize) -> Option<bool> {
 /// one gesture) and key presses that are not auto-repeats, and only when aimed at a page (not
 /// at our own UI, see `aimed_at_page`). `on_event` gets an event id: the event's timestamp
 /// bits, because AppKit allows `eventNumber` on mouse events only.
-/// Every left button press and release also goes to `on_chrome` (true for a press), with its point
-/// if it was on our own UI, else None (the confirm bar's Allow needs both on its button, see
-/// confirm.rs). A press is never a page gesture, and neither is a release on our own UI.
+/// `on_event` also gets the window slot of the event's window (0: none known): a gesture counts only for
+/// the front window (downloads.rs `record_gesture`).
+/// Every left button press and release also goes to `on_chrome` (true for a press), with the window
+/// slot of the chrome and the point if it was on one of Iron's chromes, else None (the confirm bar's Allow
+/// needs both on its button in the same window, see confirm.rs). A press is never a page gesture, and neither is a release on our own UI.
 /// Claude's own events (mac/input.rs tags their timestamps) are skipped before anything else: they
 /// are never Ali's gesture and never his click on the confirm bar.
 /// `on_page_press` runs when the left button goes down on a page (not on our own UI): the popovers
 /// that close on a click there use it (overlay.rs).
 /// Call once, on the main thread.
-pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool, Option<(f64, f64)>) + 'static, on_page_press: impl Fn() + 'static) {
+pub fn watch_gestures(on_event: impl Fn(u64, u8) + 'static, on_chrome: impl Fn(bool, Option<(u8, (f64, f64))>) + 'static, on_page_press: impl Fn() + 'static) {
     use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView};
     use std::ptr::NonNull;
     let block = block2::RcBlock::new(move |ev: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes a live event for the length of this call.
         let e = unsafe { ev.as_ref() };
-        let chrome = CHROME_VIEW.load(std::sync::atomic::Ordering::SeqCst) as *const NSView;
-        // SAFETY: the chrome WKWebView (an NSView) lives as long as the app and is only read
-        // here, on the main thread. Null until it is set.
-        let Some(chrome) = (unsafe { chrome.as_ref() }) else { return ev.as_ptr() };
+        // No chrome view known yet in any window (start up): nothing counts.
+        if (1..CHROME_SLOTS).all(|s| chrome_of(s).is_none()) {
+            return ev.as_ptr();
+        }
         // Swallowed: a key WebKit hands back would reach the key window's first responder (the
         // address bar or another tab). Claude's events only ever go to its own tab's view.
         if input::is_ours(e.timestamp().to_bits()) {
@@ -559,17 +584,17 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
             // Fix N1: any key Ali aims at a page (Command ones too: Cmd+V pastes) goes to the
             // scripted-page check, before the page gets it. Nothing runs when no tab is scripted.
             let view = objc2_foundation::MainThreadMarker::new().and_then(|mtm| e.window(mtm)).and_then(|w| w.firstResponder()).and_then(|r| r.downcast::<NSView>().ok());
-            if let Some(v) = view.filter(|v| !is_ui(v, chrome)).and_then(|v| save::web_view_of(&v)) {
+            if let Some(v) = view.filter(|v| !is_ui(v)).and_then(|v| save::web_view_of(&v)) {
                 channel::key(v);
             }
         }
         let real = match e.r#type() {
             // Presses only feed the confirm bar's click (press and release must both be on its button).
             NSEventType::LeftMouseDown => {
-                on_chrome(true, chrome_point(e, chrome));
-                let on = page_hit(e, chrome);
+                on_chrome(true, chrome_point(e));
+                let on = page_hit(e);
                 PRESS_ON.store(on.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
-                note_press(e, chrome, false);
+                note_press(e, false);
                 if on.is_some() {
                     names::pressed(e);
                     save::pressed(e);
@@ -580,10 +605,10 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
                 false
             }
             NSEventType::LeftMouseUp => {
-                let p = chrome_point(e, chrome);
+                let p = chrome_point(e);
                 on_chrome(false, p);
                 let press = PRESS_ON.swap(0, std::sync::atomic::Ordering::SeqCst);
-                let click = p.is_none() && same_page_click(press, page_hit(e, chrome));
+                let click = p.is_none() && same_page_click(press, page_hit(e));
                 if click {
                     // Stores two numbers; the field lookup runs after the monitor returns.
                     names::released(e);
@@ -591,10 +616,10 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
                 click
             }
             NSEventType::OtherMouseDown => {
-                note_press(e, chrome, true);
+                note_press(e, true);
                 false
             }
-            NSEventType::OtherMouseUp => aimed_at_page(e, chrome, false),
+            NSEventType::OtherMouseUp => aimed_at_page(e, false),
             // isARepeat is valid for key events only, which this arm is.
             NSEventType::KeyDown => {
                 // Esc always leaves page full screen (fullscreen.rs).
@@ -602,16 +627,16 @@ pub fn watch_gestures(on_event: impl Fn(u64) + 'static, on_chrome: impl Fn(bool,
                     return std::ptr::null_mut(); // swallowed: not delivered, not a click credit
                 }
                 // Esc in a reader view (keyboard in the page, not the address bar) goes back to the page (tabs.rs reader_leave).
-                if e.keyCode() == 53 && !e.isARepeat() && aimed_at_page(e, chrome, true) && crate::reader::esc() {
+                if e.keyCode() == 53 && !e.isARepeat() && aimed_at_page(e, true) && crate::reader::esc() {
                     return std::ptr::null_mut();
                 }
-                !e.isARepeat() && aimed_at_page(e, chrome, true)
+                !e.isARepeat() && aimed_at_page(e, true)
             }
             _ => false,
         };
         if real {
             GESTURES_COUNTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            on_event(e.timestamp().to_bits());
+            on_event(e.timestamp().to_bits(), event_slot(e));
         }
         ev.as_ptr() // pass the event on unchanged
     });

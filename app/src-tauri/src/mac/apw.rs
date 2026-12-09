@@ -699,8 +699,7 @@ fn tell_paired() {
     let paired = is_paired();
     crate::mac::names::paired(paired);
     if let Some(app) = APP.get() {
-        use tauri::Emitter;
-        let _ = app.emit_to(crate::ipc_guard::CHROME, "pw-paired", paired);
+        crate::ipc_guard::emit_ui(app, "pw-paired", paired);
     }
 }
 

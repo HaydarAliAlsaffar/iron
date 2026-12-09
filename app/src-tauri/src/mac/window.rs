@@ -52,10 +52,10 @@ pub fn read_action() -> Action {
     decide(text.as_deref(), mini)
 }
 
-/// Run the action on the main window. Main thread only. The system's own zoom and minimize, so the
+/// Run the action on window `slot` (the one whose title bar was double-clicked). Main thread only. The system's own zoom and minimize, so the
 /// window animates and the green button state is right.
-pub fn apply(app: &AppHandle, a: Action) {
-    let Some(win) = app.get_window("main") else { return };
+pub fn apply(app: &AppHandle, slot: u8, a: Action) {
+    let Some(win) = crate::wins::window(app, slot) else { return };
     let Ok(p) = win.ns_window() else { return };
     // SAFETY: the pointer is the live NSWindow of the main window, and we are on the main thread.
     let w = unsafe { &*(p as *const NSWindow) };
@@ -177,15 +177,16 @@ pub fn kill_tabs(app: &AppHandle) {
     }
 }
 
-/// The close request (red button, Cmd+Shift+W), on the main thread. Safari's way: the window only hides.
+/// The close request (red button, Cmd+Shift+W) of the LAST open window `slot`, on the main thread (with
+/// more windows open, wins::close closes it for good). Safari's way: the window only hides.
 /// Tabs and pages stay, so the normal session saves keep the real tabs. Playing media is paused first
 /// (all frames, WebKit's own call). A full-screen window hides only after macOS finished leaving full
 /// screen; if that never happens the window is left as it is. A show that comes meanwhile cancels the hide.
-pub fn close_window(app: &AppHandle) {
+pub fn close_window(app: &AppHandle, slot: u8) {
     if control("killtabs") {
         kill_tabs(app);
     }
-    let Some(win) = app.get_window("main") else { return };
+    let Some(win) = crate::wins::window(app, slot) else { return };
     let full = win.is_fullscreen().unwrap_or(false);
     let tabs: Vec<_> = app.webviews().into_iter().filter(|(k, _)| k.starts_with("tab-")).map(|(_, w)| w).collect();
     let c = Arc::new(Closing {
@@ -272,7 +273,8 @@ fn hide_if_current(app: &AppHandle, gen: u64) {
         return;
     }
     HIDDEN.store(true, Ordering::SeqCst);
-    if let Some(w) = app.get_window("main") {
+    // The last window is the front one (wins::close moves KEY to an open window).
+    if let Some(w) = crate::wins::key_window(app) {
         let _ = w.hide();
     }
 }
@@ -288,7 +290,7 @@ fn show_on_main(app: &AppHandle) -> Result<(), String> {
     if FAIL_SHOW.swap(false, Ordering::SeqCst) {
         return Err("the window could not be shown".into());
     }
-    let w = app.get_window("main").ok_or("there is no window")?;
+    let w = crate::wins::key_window(app).ok_or("there is no window")?;
     HIDDEN.store(false, Ordering::SeqCst);
     if REAL.load(Ordering::SeqCst) {
         w.unminimize().map_err(|e| e.to_string())?;
@@ -375,8 +377,9 @@ pub fn write(dir: &Path, f: Frame) -> std::io::Result<()> {
 
 /// Remember the frame (cheap: two reads, no disk). Not while full screen or zoomed: the next start
 /// should come back at the size Ali chose, not at the full-screen size.
+/// Only the front window's frame is kept (a restart folds windows into one).
 pub fn note(app: &AppHandle) {
-    let Some(win) = app.get_window("main") else { return };
+    let Some(win) = crate::wins::key_window(app) else { return };
     if win.is_fullscreen().unwrap_or(true) || win.is_maximized().unwrap_or(true) || win.is_minimized().unwrap_or(true) {
         return;
     }

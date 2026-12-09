@@ -77,6 +77,11 @@ pub fn start(app: &AppHandle) {
     if !trigger_ok(current) {
         return fill::note(app, if current.is_some() { CLAUDE_EVENT } else { NO_EVENT });
     }
+    // The front window's tab only, and not while that window is minimized or hidden (wins.rs).
+    let tab = match crate::wins::front_ok(app) {
+        Ok(tab) => tab,
+        Err(e) => return fill::note(app, e),
+    };
     if FILLING.swap(true, Ordering::SeqCst) {
         return fill::note(app, fill::UNDER_WAY);
     }
@@ -84,7 +89,7 @@ pub fn start(app: &AppHandle) {
     let a = app.clone();
     let spawned = std::thread::Builder::new().name("af-fill".into()).spawn(move || {
         let _busy = Busy;
-        match run(&a) {
+        match run(&a, Some(tab)) {
             Ok(m) | Err(m) => fill::note(&a, &m),
         }
     });
@@ -95,12 +100,13 @@ pub fn start(app: &AppHandle) {
 }
 
 /// The whole fill, blocking: Ok with the result sentence, Err with why nothing (more) was filled.
-/// Never on the main thread. The selftest calls it directly (with FILLING its own business).
-pub fn run(app: &AppHandle) -> Result<String, String> {
+/// Never on the main thread. The selftest calls it directly (with FILLING its own business). `tab`: the
+/// tab `start` checked (wins::front_ok); None (selftest): the front window's active tab now.
+pub fn run(app: &AppHandle, tab: Option<u32>) -> Result<String, String> {
     if objc2::MainThreadMarker::new().is_some() {
         return Err(FAILED.into());
     }
-    let rec = fill::record(app, None).map_err(|e| match e {
+    let rec = fill::record(app, tab).map_err(|e| match e {
         tabs::FILL_NOT_HERE => NOT_HERE,
         tabs::FILL_CLAUDE => CLAUDE_TAB,
         crate::passwords::NOT_HTTPS => NOT_HTTPS,

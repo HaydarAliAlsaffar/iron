@@ -3,7 +3,7 @@
   // draws it, tells Rust its height so the view fits, and asks to close. Chrome and popover are both
   // Iron's own files; page text never gets here. Names and words come from Rust and show as text only.
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { listen } from './events';
   import { onMount, tick } from 'svelte';
   import Popover from './Popover.svelte';
   import PairBar, { type Pair } from './PairBar.svelte';

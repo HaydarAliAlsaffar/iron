@@ -150,7 +150,7 @@ pub fn save_bookmarks(app: &tauri::AppHandle, html: String) {
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
                     note(&format!("bookmarks not exported: {e}"));
-                    let _ = tauri::Emitter::emit_to(&tell, crate::ipc_guard::CHROME, "note", "The bookmarks could not be saved.");
+                    crate::ipc_guard::emit_key(&tell, "note", "The bookmarks could not be saved.");
                 }
             }
         });

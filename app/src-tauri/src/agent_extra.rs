@@ -104,7 +104,6 @@ pub fn fit_frame(pos: (i32, i32), want: (f64, f64), deco: (u32, u32), scale: f64
 /// the change and the read-back in one step. The real inner size after, in points.
 #[cfg(target_os = "macos")]
 fn set_window_size(app: &AppHandle, seen: u64, tab: u32, w: f64, h: f64) -> Result<(f64, f64), &'static str> {
-    use tauri::Manager;
     let (tx, rx) = std::sync::mpsc::channel();
     let app2 = app.clone();
     // Taken here: the main thread serves no connection.
@@ -114,7 +113,8 @@ fn set_window_size(app: &AppHandle, seen: u64, tab: u32, w: f64, h: f64) -> Resu
             if pick(&group_as(&app2, seen, conn), tab)?.hidden {
                 return Err(HIDDEN_NO_WINDOW);
             }
-            let win = app2.get_window("main").ok_or(NOT_READY)?;
+            // The window the tab is in (multi-window), never another one.
+            let win = crate::tabs::win_of(&app2, tab).and_then(|s| crate::wins::window(&app2, s)).ok_or(NOT_READY)?;
             if win.is_fullscreen().unwrap_or(true) {
                 return Err(FULL_SCREEN);
             }

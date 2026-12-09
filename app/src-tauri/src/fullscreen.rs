@@ -92,6 +92,19 @@ pub fn active() -> bool {
     ON.load(Ordering::SeqCst)
 }
 
+/// The window slot the full-screen page is in (multi-window), set before ON.
+static SLOT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Is a page full screen in window `slot` (its tabs then cover the whole window, tabs.rs `top`/`left`)?
+pub fn active_in(slot: u8) -> bool {
+    active() && SLOT.load(Ordering::SeqCst) == slot
+}
+
+/// The window the full-screen page is in.
+fn fs_window(app: &AppHandle) -> Option<tauri::Window> {
+    crate::wins::window(app, SLOT.load(Ordering::SeqCst))
+}
+
 /// Is a request waiting for the page's confirm? (selftest)
 #[cfg(feature = "selftest")]
 pub fn pending() -> bool {
@@ -202,7 +215,7 @@ fn apply(app: &AppHandle, ev: Ev, which: impl Fn(u32) -> bool, gen: Option<u64>,
     match step {
         Step::ExitNow => exit_window(app, gen_now),
         Step::ForceExit => {
-            if let Some(w) = app.get_window("main") {
+            if let Some(w) = fs_window(app) {
                 if w.is_fullscreen().unwrap_or(false) {
                     let _ = w.set_fullscreen(false);
                 }
@@ -358,10 +371,13 @@ fn abort(id: u32, nonce: u64) {
 
 /// The page confirmed: the notice first (no notice, no full screen), then the window and the layout.
 fn commit(app: &AppHandle, id: u32) {
-    let Some(win) = app.get_window("main") else { return };
+    // The tab's own window goes full screen.
+    let Some(slot) = crate::tabs::win_of(app, id) else { return };
+    let Some(win) = crate::wins::window(app, slot) else { return };
     if g().cur.is_some() {
         return;
     }
+    SLOT.store(slot, Ordering::SeqCst);
     let shown = notice(app, id);
     if shown.is_none() && !control("optnotice") {
         crate::tabs::clear_activation(app, id);
@@ -397,7 +413,7 @@ fn commit(app: &AppHandle, id: u32) {
 
 /// Ask the window to leave full screen, and note when it has.
 fn exit_window(app: &AppHandle, gen: u64) {
-    let Some(win) = app.get_window("main") else { return };
+    let Some(win) = fs_window(app) else { return };
     #[cfg(target_os = "macos")]
     {
         let a = app.clone();
@@ -436,9 +452,10 @@ fn notice(app: &AppHandle, id: u32) -> Option<u64> {
     if crate::overlay::state().is_some() {
         return None; // another Iron popover is open (it asks its own question); never replace it
     }
-    let width = app.get_window("main").and_then(|w| Some(w.inner_size().ok()?.to_logical::<f64>(w.scale_factor().ok()?).width)).unwrap_or(600.0);
+    let slot = crate::tabs::win_of(app, id)?;
+    let width = crate::wins::window(app, slot).and_then(|w| Some(w.inner_size().ok()?.to_logical::<f64>(w.scale_factor().ok()?).width)).unwrap_or(600.0);
     let spec = Spec { kind: Kind::Note, left: (width / 2.0 - crate::overlay::W / 2.0).max(0.0), top: 16.0, arrow: crate::overlay::W / 2.0, tab: None, pair: None, pick: None, save: None, note: Some(format!("{host} is full screen. Press Esc to exit.")) };
-    let n = crate::overlay::show(app, spec).ok()?;
+    let n = crate::overlay::show(app, spec, slot).ok()?;
     crate::overlay::pin(n);
     let app2 = app.clone();
     std::thread::spawn(move || {
@@ -483,13 +500,13 @@ pub fn esc() -> bool {
     true
 }
 
-/// The window resized (main.rs): if Iron put it in full screen and it has left that since (green
-/// button, Ctrl+Cmd+F, a close), the page leaves too.
-pub fn resized(app: &AppHandle) {
-    if !active() {
+/// Window `slot` resized (main.rs): if Iron put it in full screen and it has left that since (green
+/// button, Ctrl+Cmd+F, a close), the page leaves too. Other windows' resizes change nothing here.
+pub fn resized(app: &AppHandle, slot: u8) {
+    if !active_in(slot) {
         return;
     }
-    let full = app.get_window("main").and_then(|w| w.is_fullscreen().ok()).unwrap_or(true);
+    let full = fs_window(app).and_then(|w| w.is_fullscreen().ok()).unwrap_or(true);
     if !full && g().cur.is_some_and(|c| c.entered && c.phase == Phase::On) {
         leave(app, |_| true, true);
     }
@@ -502,10 +519,12 @@ pub fn tab_gone(app: &AppHandle, id: u32) {
     }
 }
 
-/// Another tab was shown: the one in full screen leaves (and is told, it is only hidden).
+/// Another tab was shown in the same window: the one in full screen leaves (and is told, it is only
+/// hidden). A switch in another window leaves it alone.
 pub fn shown(app: &AppHandle, id: u32) {
     if active() || g().pend.is_some() {
-        leave(app, |t| t != id, true);
+        let win = crate::tabs::win_of(app, id);
+        leave(app, |t| t != id && crate::tabs::win_of(app, t) == win, true);
     }
 }
 

@@ -87,7 +87,7 @@ impl Run {
 
     fn clr_find(&self) -> Result<String, String> {
         let id = self.basics_tab("clrfind", "/findcount")?;
-        let (a, b, miss) = (tabs::find_counted(&self.app, "beta", false, true)?, tabs::find_counted(&self.app, "beta", false, true)?, tabs::find_counted(&self.app, "zebra", false, true)?);
+        let (a, b, miss) = (tabs::find_counted(&self.app, 1u8.into(), "beta", false, true)?, tabs::find_counted(&self.app, 1u8.into(), "beta", false, true)?, tabs::find_counted(&self.app, 1u8.into(), "zebra", false, true)?);
         let _ = tabs::find(&self.app, "", false);
         let _ = tabs::close(&self.app, id);
         let got = ((a.found, a.index, a.total), (b.found, b.index, b.total), miss.found);
@@ -108,7 +108,7 @@ impl Run {
         }
         self.chrome_eval("{ const i = document.querySelector('.find input'); i.value = 'beta'; i.dispatchEvent(new Event('input', { bubbles: true })); }")?;
         let counted = wait(|| self.chrome_read("document.querySelector('.find .st')?.textContent").is_ok_and(|s| s == "1 of 2"));
-        let _ = tabs::find_close(&self.app);
+        let _ = tabs::find_close(&self.app, 1u8.into());
         // Cmd+E: select "gamma" in the page, then ask for the selection.
         self.private_eval(&format!("tab-{id}"), "(function(){var w=document.createTreeWalker(document.body,4),n;while((n=w.nextNode())){var i=n.data.indexOf('gamma');if(i>=0){var r=document.createRange();r.setStart(n,i);r.setEnd(n,i+5);var s=getSelection();s.removeAllRanges();s.addRange(r);return 'ok'}}return 'none'})()")?;
         let picked = tabs::selection_text(&self.app)?;

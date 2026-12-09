@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime, Url};
 
-use crate::ipc_guard::{self, CHROME};
+use crate::ipc_guard;
 
 /// Longest cleaned name in bytes (before a " (2)" number is added).
 const MAX_NAME: usize = 200;
@@ -528,7 +528,12 @@ fn tab_id(label: &str) -> Option<u32> {
 
 /// A real click or key press (from mac.rs's event monitor, on the main thread). It counts for
 /// the tab that is active at this moment.
-pub fn record_gesture(app: &AppHandle, event: u64) {
+pub fn record_gesture(app: &AppHandle, event: u64, slot: u8) {
+    // Only the front window's page earns a gesture (multi-window: a click in another window is not
+    // credited to the front window's tab, and a background window never earns one).
+    if slot != crate::wins::key() {
+        return;
+    }
     // Also: the page may hold typing now, so it does not sleep (tabs.rs `gestured`).
     crate::tabs::gestured(app);
     if let Some(tab) = crate::tabs::active_id(app) {
@@ -568,24 +573,13 @@ pub fn recover(app: &AppHandle) {
     {
         let handle = app.clone();
         let press = app.clone();
-        crate::mac::watch_gestures(move |event| record_gesture(&handle, event), crate::confirm::chrome_mouse, move || {
+        crate::mac::watch_gestures(move |event, slot| record_gesture(&handle, event, slot), crate::confirm::mouse, move || {
             // Off the event monitor: closing a popover sends messages to the UI thread. The opening it
             // saw goes along, so a late press cannot close a popover opened since.
             let (app, gen) = (press.clone(), crate::overlay::generation());
             std::thread::spawn(move || crate::overlay::page_pressed(&app, gen));
         });
-        // The chrome webview is built after this in setup: take its view once it exists.
-        let handle = app.clone();
-        std::thread::spawn(move || {
-            for _ in 0..600 {
-                if let Some(c) = handle.get_webview(CHROME) {
-                    let _ = c.with_webview(|pw| crate::mac::set_chrome_view(pw.inner()));
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            eprintln!("downloads: no chrome webview, clicks never count");
-        });
+        // Each chrome's view is recorded by wins.rs `build` once it exists (mac.rs set_chrome_view).
     }
     let Some((dir, staging)) = &app.state::<Downloads>().dirs else { return };
     // No staging wipe any more: only a Cancel in a row deletes a file (see `recover_files`).

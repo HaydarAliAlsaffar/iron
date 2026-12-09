@@ -7,9 +7,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Url, Wry};
+use tauri::{AppHandle, LogicalPosition, Manager, Url, Wry};
 
-use crate::ipc_guard::CHROME;
+use crate::ipc_guard::{emit_chromes, Caller};
 
 /// (id, menu text, accelerator, enabled)
 pub type Shortcut = (&'static str, &'static str, &'static str, bool);
@@ -302,14 +302,19 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &edit,
             &view,
             &history,
-            &submenu(
-                app,
-                "Tabs",
-                &[
-                    "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "next_tab_tab", "prev_tab_tab", "move_tab_left", "move_tab_right", "tab_search", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
-                    "tab_6", "tab_7", "tab_8", "tab_last",
-                ],
-            )?,
+            &{
+                let tabs_menu = submenu(
+                    app,
+                    "Tabs",
+                    &[
+                        "next_tab", "prev_tab", "next_tab_alt", "prev_tab_alt", "next_tab_ctrl", "prev_tab_ctrl", "next_tab_tab", "prev_tab_tab", "move_tab_left", "move_tab_right", "tab_search", "tab_1", "tab_2", "tab_3", "tab_4", "tab_5",
+                        "tab_6", "tab_7", "tab_8", "tab_last",
+                    ],
+                )?;
+                // Multi-window P2a: no shortcut (Chrome has none), so it is not in SHORTCUTS.
+                tabs_menu.insert(&MenuItem::with_id(app, MOVE_TAB_WINDOW, "Move Tab to New Window", true, None::<&str>)?, 10)?;
+                tabs_menu
+            },
             &agent,
             &window,
         ],
@@ -323,6 +328,8 @@ pub fn sync_anysite(app: &AppHandle) {
     }
 }
 
+/// Tabs > Move Tab to New Window (multi-window P2a).
+pub const MOVE_TAB_WINDOW: &str = "move_tab_window";
 const HIST_CLOSED: &str = "hist_closed_menu";
 const HIST_OPEN: &str = "hist_open:";
 const HIST_REOPEN: &str = "hist_reopen:";
@@ -367,7 +374,7 @@ fn hist_click(app: &AppHandle, id: &str) -> Result<(), String> {
         return crate::tabs::open(app, Url::parse(&url).map_err(|e| e.to_string())?).map(|_| ());
     }
     if let Some(n) = id.strip_prefix(HIST_REOPEN).and_then(|r| hist_choice(r, latest)) {
-        return crate::tabs::reopen_recent(app, n).map(|_| ());
+        return crate::tabs::reopen_recent(app, n, crate::wins::key()).map(|_| ());
     }
     Ok(())
 }
@@ -464,7 +471,7 @@ pub fn sync_site_perms(app: &AppHandle) {
 
 /// Tell the Settings pane (if open) to re-read.
 pub fn changed(app: &AppHandle) {
-    let _ = app.emit_to(CHROME, "settings-changed", ());
+    emit_chromes(app, "settings-changed", ());
 }
 
 /// Put the bookmarks bar check mark in step with the saved choice, tell the Settings pane, and tell the
@@ -473,7 +480,7 @@ pub fn sync_bmbar(app: &AppHandle) {
     if let Some(c) = check_item(app, BMBAR) {
         let _ = c.set_checked(crate::bmbar::is_on());
     }
-    let _ = app.emit_to(CHROME, "bmbar-changed", crate::bmbar::is_on());
+    emit_chromes(app, "bmbar-changed", crate::bmbar::is_on());
     changed(app);
 }
 
@@ -815,7 +822,7 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
 /// The latest shield popup: (sequence number, tab id, host). Taken from the tab list in Rust
 /// when the menu opens, never sent by the chrome. Item ids carry the sequence number, so a
 /// click queued from an older popup never applies to a newer one.
-static SHIELD_POPUP: Mutex<Option<(u64, u32, String)>> = Mutex::new(None);
+static SHIELD_POPUP: Mutex<Option<(u64, u32, String, Caller)>> = Mutex::new(None);
 static SHIELD_SEQ: AtomicU64 = AtomicU64::new(0);
 const SHIELD_MODES: [(&str, &str); 3] = [
     ("off", "Off (no blocking)"),
@@ -879,7 +886,7 @@ fn share_choice(id: &str, latest: u64) -> Option<(u32, bool)> {
 fn tabact_choice(id: &str, latest: u64) -> Option<(u32, &str)> {
     let mut p = id.strip_prefix("tabact:")?.split(':');
     let (seq, tab, action) = (p.next()?, p.next()?, p.next()?);
-    if p.next().is_some() || seq.parse::<u64>().ok()? != latest || !matches!(action, "pin" | "unpin" | "mute" | "unmute" | "dup" | "reload_all" | "close_others" | "close_right") {
+    if p.next().is_some() || seq.parse::<u64>().ok()? != latest || !matches!(action, "pin" | "unpin" | "mute" | "unmute" | "dup" | "reload_all" | "close_others" | "close_right" | "new_window") {
         return None;
     }
     Some((tab.parse().ok()?, action))
@@ -888,11 +895,11 @@ fn tabact_choice(id: &str, latest: u64) -> Option<(u32, &str)> {
 /// Pop up the menu of tab `id` at (x, y) logical px in the main window: pin, duplicate, share with Claude,
 /// reload all, close others, close to the right. The ids say what each does, made in Rust from the tab
 /// list, never taken from the chrome.
-pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String> {
+pub fn tab_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, id: u32, x: f64, y: f64) -> Result<(), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("bad position".into());
     }
-    let win = app.get_window("main").ok_or("no window")?;
+    let (win, _) = popup_win(app, slot)?;
     let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
     let tab = crate::tabs::snapshot(app).tabs.into_iter().find(|t| t.id == id).ok_or("no such tab")?;
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
@@ -902,6 +909,8 @@ pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String>
     let act = |action: &str, text: &str, on: bool| MenuItem::with_id(app, format!("tabact:{seq}:{id}:{action}"), text, on, None::<&str>).map_err(|e| e.to_string());
     let pin = act(if tab.pinned { "unpin" } else { "pin" }, if tab.pinned { "Unpin Tab" } else { "Pin Tab" }, true)?;
     let dup = act("dup", "Duplicate", !tab.hidden)?;
+    // Multi-window P2a: greyed out for a tab Claude uses or one that cannot move (tabs::movable).
+    let to_win = act("new_window", "Move Tab to New Window", crate::tabs::can_move(app, id))?;
     // Mute Tab (02/12/26): only if WebKit has the private call (mac/audio.rs), else no item at all.
     #[cfg(target_os = "macos")]
     let mute = if crate::mac::audio::supported() { Some(act(if tab.muted { "unmute" } else { "mute" }, if tab.muted { "Unmute Tab" } else { "Mute Tab" }, !tab.home)?) } else { None };
@@ -914,17 +923,18 @@ pub fn tab_popup(app: &AppHandle, id: u32, x: f64, y: f64) -> Result<(), String>
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&pin];
     items.extend(mute.as_ref().map(|m| m as &dyn IsMenuItem<Wry>));
-    items.extend([&dup as &dyn IsMenuItem<Wry>, &sep, &item, &sep2, &reload, &others, &right]);
+    items.extend([&dup as &dyn IsMenuItem<Wry>, &to_win, &sep, &item, &sep2, &reload, &others, &right]);
     let menu = Menu::with_items(app, &items).map_err(|e| e.to_string())?;
     *TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id));
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
 }
 
-static BM_POPUP: Mutex<Option<(u64, i64, String)>> = Mutex::new(None);
+static BM_POPUP: Mutex<Option<(u64, i64, String, Caller)>> = Mutex::new(None);
 
 /// The bookmark and action in a `bmact:<seq>:<bookmark>:<action>` id, if it names the current popup
 /// exactly. The popup's state is taken only then (compared under the lock); anything else leaves it.
-fn bm_take(id: &str) -> Option<(i64, String, &str)> {
+/// Also the window (that build of it) the popup opened in: its actions go there.
+fn bm_take(id: &str) -> Option<(i64, String, &str, Caller)> {
     let mut p = id.strip_prefix("bmact:")?.split(':');
     let (seq, bm, action) = (p.next()?.parse::<u64>().ok()?, p.next()?.parse::<i64>().ok()?, p.next()?);
     if p.next().is_some() || !matches!(action, "open" | "edit" | "remove") {
@@ -934,23 +944,23 @@ fn bm_take(id: &str) -> Option<(i64, String, &str)> {
     if !slot.as_ref().is_some_and(|s| (s.0, s.1) == (seq, bm)) {
         return None;
     }
-    slot.take().map(|s| (bm, s.2, action))
+    slot.take().map(|s| (bm, s.2, action, s.3))
 }
 
 /// Pop up the menu of bar bookmark `id` at (x, y) logical px: Open in New Tab, Edit, Remove. The ids say
 /// what each does (`bmact:<seq>:<bookmark>:<action>`), made here, never taken from the chrome.
-pub fn bookmark_popup(app: &AppHandle, id: i64, url: &str, x: f64, y: f64) -> Result<(), String> {
+pub fn bookmark_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, id: i64, url: &str, x: f64, y: f64) -> Result<(), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("bad position".into());
     }
     crate::bookmark_row(app, id, url)?; // no menu for a bookmark that is not there, or not the one the bar showed
-    let win = app.get_window("main").ok_or("no window")?;
+    let (win, c) = popup_win(app, slot)?;
     let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let act = |action: &str, text: &str| MenuItem::with_id(app, format!("bmact:{seq}:{id}:{action}"), text, true, None::<&str>).map_err(|e| e.to_string());
     let (open, edit, remove) = (act("open", "Open in New Tab")?, act("edit", "Edit")?, act("remove", "Remove")?);
     let menu = Menu::with_items(app, &[&open, &edit, &remove]).map_err(|e| e.to_string())?;
-    *BM_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, url.to_string()));
+    *BM_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, url.to_string(), c));
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
 }
 
@@ -958,7 +968,7 @@ pub fn bookmark_popup(app: &AppHandle, id: i64, url: &str, x: f64, y: f64) -> Re
 #[cfg(feature = "selftest")]
 pub fn arm_bookmark_popup(id: i64, url: &str) -> u64 {
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    *BM_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, url.to_string()));
+    *BM_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, url.to_string(), Caller::from(1)));
     seq
 }
 
@@ -1031,9 +1041,9 @@ fn fold_ids(nodes: &[FoldNode], out: &mut std::collections::BTreeMap<i64, String
 }
 
 /// The latest folder dropdown: its number and, for each bookmark in it, the address the bar showed.
-static FOLD_POPUP: Mutex<Option<(u64, std::collections::BTreeMap<i64, String>)>> = Mutex::new(None);
+static FOLD_POPUP: Mutex<Option<(u64, std::collections::BTreeMap<i64, String>, Caller)>> = Mutex::new(None);
 /// The latest folder right-click menu: its number, folder id and name.
-static FCTX_POPUP: Mutex<Option<(u64, i64, String)>> = Mutex::new(None);
+static FCTX_POPUP: Mutex<Option<(u64, i64, String, Caller)>> = Mutex::new(None);
 
 /// What a `bmfold:<seq>:<bookmark id | more | empty>` id asks for, if it names the current dropdown and
 /// one of its own items. The state is taken only then (compared under the lock).
@@ -1043,7 +1053,7 @@ enum FoldPick {
     More,
 }
 
-fn fold_take(id: &str) -> Option<FoldPick> {
+fn fold_take(id: &str) -> Option<(FoldPick, Caller)> {
     let mut p = id.strip_prefix("bmfold:")?.split(':');
     let (seq, what) = (p.next()?.parse::<u64>().ok()?, p.next()?);
     if p.next().is_some() {
@@ -1054,7 +1064,8 @@ fn fold_take(id: &str) -> Option<FoldPick> {
     let any_seq = crate::bookmarks::control("popup");
     #[cfg(not(feature = "selftest"))]
     let any_seq = false;
-    let (s, map) = slot.as_ref()?;
+    let (s, map, c) = slot.as_ref()?;
+    let c = *c;
     if *s != seq && !any_seq {
         return None;
     }
@@ -1065,11 +1076,11 @@ fn fold_take(id: &str) -> Option<FoldPick> {
         FoldPick::Open(bm, map.get(&bm)?.clone())
     };
     *slot = None;
-    Some(pick)
+    Some((pick, c))
 }
 
 /// Check folder `id` is still called `name`, make the items and remember them as the current dropdown.
-fn fold_prepare(app: &AppHandle, id: i64, name: &str) -> Result<(u64, Vec<FoldNode>), String> {
+fn fold_prepare(app: &AppHandle, id: i64, name: &str, c: Caller) -> Result<(u64, Vec<FoldNode>), String> {
     let found = app.state::<crate::db::Db>().run(crate::bookmarks::list_folders)?.into_iter().any(|f| f.id == id && f.name == name);
     if !found {
         return Err(crate::bookmarks::CHANGED.into());
@@ -1078,7 +1089,7 @@ fn fold_prepare(app: &AppHandle, id: i64, name: &str) -> Result<(u64, Vec<FoldNo
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let mut map = std::collections::BTreeMap::new();
     fold_ids(&nodes, &mut map);
-    *FOLD_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, map));
+    *FOLD_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, map, c));
     Ok((seq, nodes))
 }
 
@@ -1109,20 +1120,41 @@ fn fold_items(app: &AppHandle, seq: u64, nodes: &[FoldNode]) -> Result<Vec<Box<d
     Ok(out)
 }
 
-fn popup_pos(app: &AppHandle, x: f64, y: f64) -> Result<(tauri::Window, LogicalPosition<f64>), String> {
+/// The window a popup opens in: the calling chrome's own, still the build that chrome belongs to. Each popup
+/// keeps it with its own state, so a pick goes to the window that popup opened in even after another
+/// window opened a popup of another kind.
+fn popup_win(app: &AppHandle, slot: impl Into<Caller>) -> Result<(tauri::Window, Caller), String> {
+    let c = slot.into();
+    let win = crate::ipc_guard::current(c).then(|| crate::wins::window(app, c.slot)).flatten().ok_or("no window")?;
+    Ok((win, c))
+}
+
+/// Send a popup pick to the chrome of the window the popup opened in.
+fn to_popup<S: serde::Serialize + Clone>(app: &AppHandle, c: Caller, event: &str, payload: S) -> Result<(), String> {
+    crate::ipc_guard::emit_caller(app, c, event, payload);
+    Ok(())
+}
+
+/// Send a menu-bar item to the front window's chrome.
+fn to_key<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S) -> Result<(), String> {
+    crate::ipc_guard::emit_key(app, event, payload);
+    Ok(())
+}
+
+fn popup_pos(app: &AppHandle, slot: impl Into<Caller>, x: f64, y: f64) -> Result<(tauri::Window, LogicalPosition<f64>, Caller), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("bad position".into());
     }
-    let win = app.get_window("main").ok_or("no window")?;
+    let (win, c) = popup_win(app, slot)?;
     let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
-    Ok((win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))))
+    Ok((win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height)), c))
 }
 
 /// Pop up the dropdown of bar folder `id` (called `name`) at (x, y): its bookmarks and folders as nested
 /// submenus. Item ids are made here (`bmfold:<seq>:<bookmark id>`), never taken from the chrome.
-pub fn folder_popup(app: &AppHandle, id: i64, name: &str, x: f64, y: f64) -> Result<(), String> {
-    let (win, at) = popup_pos(app, x, y)?;
-    let (seq, nodes) = fold_prepare(app, id, name)?;
+pub fn folder_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, id: i64, name: &str, x: f64, y: f64) -> Result<(), String> {
+    let (win, at, c) = popup_pos(app, slot, x, y)?;
+    let (seq, nodes) = fold_prepare(app, id, name, c)?;
     let items = fold_items(app, seq, &nodes)?;
     let refs: Vec<&dyn IsMenuItem<Wry>> = items.iter().map(|k| k.as_ref()).collect();
     let menu = Menu::with_items(app, &refs).map_err(|e| e.to_string())?;
@@ -1132,25 +1164,25 @@ pub fn folder_popup(app: &AppHandle, id: i64, name: &str, x: f64, y: f64) -> Res
 /// Selftest: act as if the dropdown of folder `id` was just opened. Returns its number.
 #[cfg(feature = "selftest")]
 pub fn arm_folder_popup(app: &AppHandle, id: i64, name: &str) -> Result<u64, String> {
-    fold_prepare(app, id, name).map(|(seq, _)| seq)
+    fold_prepare(app, id, name, Caller::from(1)).map(|(seq, _)| seq)
 }
 
 /// A click in the dropdown: the bookmark is read again (id and address must still match what the
 /// dropdown showed), then the chrome opens it in the current tab as a bar click does.
 fn fold_click(app: &AppHandle, id: &str) -> Result<(), String> {
-    let Some(pick) = fold_take(id) else { return Ok(()) };
+    let Some((pick, c)) = fold_take(id) else { return Ok(()) };
     match pick {
-        FoldPick::More => app.emit_to(CHROME, "bookmarks-pane", ()).map_err(|e| e.to_string()),
+        FoldPick::More => to_popup(app, c, "bookmarks-pane", ()),
         FoldPick::Open(bm, url) => {
             let row = crate::bookmark_row(app, bm, &url)?;
             crate::applinks::real_input();
-            app.emit_to(CHROME, "bookmark-open", row.url).map_err(|e| e.to_string())
+            to_popup(app, c, "bookmark-open", row.url)
         }
     }
 }
 
 /// The folder and action in a `bmfctx:<seq>:<folder>:<action>` id, if it names the current menu.
-fn fctx_take(id: &str) -> Option<(i64, String, &str)> {
+fn fctx_take(id: &str) -> Option<(i64, String, &str, Caller)> {
     let mut p = id.strip_prefix("bmfctx:")?.split(':');
     let (seq, f, action) = (p.next()?.parse::<u64>().ok()?, p.next()?.parse::<i64>().ok()?, p.next()?);
     if p.next().is_some() || !matches!(action, "rename" | "delete") {
@@ -1160,18 +1192,18 @@ fn fctx_take(id: &str) -> Option<(i64, String, &str)> {
     if !slot.as_ref().is_some_and(|s| (s.0, s.1) == (seq, f)) {
         return None;
     }
-    slot.take().map(|s| (f, s.2, action))
+    slot.take().map(|s| (f, s.2, action, s.3))
 }
 
 /// Right-click on a bar folder: Rename and Delete. Each asks the chrome (its inline box and its strip).
-pub fn folder_ctx_popup(app: &AppHandle, id: i64, name: &str, x: f64, y: f64) -> Result<(), String> {
-    let (win, at) = popup_pos(app, x, y)?;
+pub fn folder_ctx_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, id: i64, name: &str, x: f64, y: f64) -> Result<(), String> {
+    let (win, at, c) = popup_pos(app, slot, x, y)?;
     fctx_found(app, id, name)?;
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let act = |action: &str, text: &str| MenuItem::with_id(app, format!("bmfctx:{seq}:{id}:{action}"), text, true, None::<&str>).map_err(|e| e.to_string());
     let (rename, delete) = (act("rename", "Rename")?, act("delete", "Delete")?);
     let menu = Menu::with_items(app, &[&rename, &delete]).map_err(|e| e.to_string())?;
-    *FCTX_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, name.to_string()));
+    *FCTX_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, name.to_string(), c));
     menu.popup_at(win, at).map_err(|e| e.to_string())
 }
 
@@ -1188,14 +1220,14 @@ fn fctx_found(app: &AppHandle, id: i64, name: &str) -> Result<(), String> {
 #[cfg(feature = "selftest")]
 pub fn arm_folder_ctx(id: i64, name: &str) -> u64 {
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    *FCTX_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, name.to_string()));
+    *FCTX_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id, name.to_string(), Caller::from(1)));
     seq
 }
 
 fn fctx_click(app: &AppHandle, id: &str) -> Result<(), String> {
-    let Some((folder, name, action)) = fctx_take(id) else { return Ok(()) };
+    let Some((folder, name, action, c)) = fctx_take(id) else { return Ok(()) };
     fctx_found(app, folder, &name)?; // the folder may be gone or renamed since the menu opened
-    app.emit_to(CHROME, "bookmark-folder-act", serde_json::json!({ "id": folder, "action": action })).map_err(|e| e.to_string())
+    to_popup(app, c, "bookmark-folder-act", serde_json::json!({ "id": folder, "action": action }))
 }
 
 /// Selftest: act as if the tab menu of tab `id` was just opened (the real one is a native popup that
@@ -1212,16 +1244,18 @@ fn log_choice(id: &str, latest: u64) -> bool {
     id.strip_prefix("rulelog:").and_then(|n| n.parse::<u64>().ok()) == Some(latest)
 }
 
-/// The active tab and the http(s) host it shows right now.
-pub fn active_site(app: &AppHandle) -> Option<(u32, String)> {
-    site_in(&crate::tabs::snapshot(app))
-}
-
 /// The shown web tab, its host and how many pages it has committed (a changed count means it navigated).
 pub fn active_site_stamp(app: &AppHandle) -> Option<(u32, String, u32)> {
     let snap = crate::tabs::snapshot(app);
     let (id, host) = site_in(&snap)?;
     Some((id, host, snap.tabs.iter().find(|t| t.id == id)?.commits))
+}
+
+/// Window `c`'s shown web tab and its host (the shield menu acts on the window it opened in), while `c`
+/// is still the window open in its slot.
+fn active_site_in(app: &AppHandle, c: Caller) -> Option<(u32, String)> {
+    let s = crate::tabs::snapshot_win(app, c.slot);
+    crate::ipc_guard::current(c).then(|| site_in(&s)).flatten()
 }
 
 fn site_in(snap: &crate::tabs::Snapshot) -> Option<(u32, String)> {
@@ -1232,13 +1266,13 @@ fn site_in(snap: &crate::tabs::Snapshot) -> Option<(u32, String)> {
 
 /// Pop up the shield menu at (x, y) logical px in the main window. It is a native menu, so it
 /// floats over the page. The choice comes back through `on_event` as "shield:<seq>:<mode>".
-pub fn shield_popup(app: &AppHandle, x: f64, y: f64) -> Result<(), String> {
+pub fn shield_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, x: f64, y: f64) -> Result<(), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("bad position".into());
     }
-    let win = app.get_window("main").ok_or("no window")?;
+    let (win, c) = popup_win(app, slot)?;
     let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
-    let (tab, host) = active_site(app).ok_or("no site to protect")?;
+    let (tab, host) = active_site_in(app, c).ok_or("no site to protect")?;
     let seq = SHIELD_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let current = crate::shield::get_site_mode(app, &host)?;
     let title = MenuItem::with_id(app, "shield:title", format!("Blocking on {host}"), false, None::<&str>).map_err(|e| e.to_string())?;
@@ -1261,7 +1295,7 @@ pub fn shield_popup(app: &AppHandle, x: f64, y: f64) -> Result<(), String> {
     let log = MenuItem::with_id(app, format!("rulelog:{seq}"), "What Iron did on this page\u{2026}", true, None::<&str>).map_err(|e| e.to_string())?;
     refs.extend([&sep3 as &dyn IsMenuItem<Wry>, &log]);
     let menu = Menu::with_items(app, &refs).map_err(|e| e.to_string())?;
-    *SHIELD_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, tab, host));
+    *SHIELD_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, tab, host, c));
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
 }
 
@@ -1296,11 +1330,11 @@ pub fn pw_target(app: &AppHandle) -> Result<(u64, u32, String), String> {
 /// form before anything is fetched, Fill Password, the product limit in plain words, and Lock
 /// Passwords. Native, so it floats over the page and only Ali can click it.
 #[cfg(target_os = "macos")]
-pub fn pw_popup(app: &AppHandle, x: f64, y: f64) -> Result<(), String> {
+pub fn pw_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, x: f64, y: f64) -> Result<(), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("bad position".into());
     }
-    let win = app.get_window("main").ok_or("no window")?;
+    let (win, _) = popup_win(app, slot)?;
     let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
     let (seq, _, origin) = pw_target(app)?;
     let host = origin.split_once("://").map_or("", |(_, h)| h);
@@ -1350,7 +1384,11 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             return Ok(());
         }
         if id == PW_FILL {
-            crate::mac::fill::start(app, None, None);
+            // The menu bar fills the front window's tab: not while that window is minimized or hidden.
+            match crate::wins::front_ok(app) {
+                Ok(tab) => crate::mac::fill::start(app, Some(tab), None),
+                Err(e) => crate::ipc_guard::emit_key(app, "pw-note", e),
+            }
             return Ok(());
         }
         if id == PW_LOCK {
@@ -1374,6 +1412,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
                 "dup" => tabs::duplicate(app, tab).map(|_| ()),
                 "reload_all" => tabs::reload_all(app),
                 "close_others" => tabs::close_many(app, tab, false).map(|_| ()),
+                "new_window" => tabs::move_to_new_window(app, tab).map(|_| ()),
                 _ => tabs::close_many(app, tab, true).map(|_| ()),
             },
             _ => Ok(()),
@@ -1397,14 +1436,14 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
     if id.starts_with("shield:") || id.starts_with("dark:") || id.starts_with("rulelog:") {
         // Apply only if this is the latest popup and the user still views the same tab and site.
         let mut slot = SHIELD_POPUP.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((seq, tab, host)) = slot.clone() else { return Ok(()) };
+        let Some((seq, tab, host, c)) = slot.clone() else { return Ok(()) };
         let (mode, dark) = (shield_choice(id, seq), dark_choice(id, seq));
-        if log_choice(id, seq) && active_site(app) == Some((tab, host.clone())) {
+        if log_choice(id, seq) && active_site_in(app, c) == Some((tab, host.clone())) {
             *slot = None;
             drop(slot);
-            return app.emit_to(CHROME, "show-rulelog", ()).map_err(|e| e.to_string());
+            return to_popup(app, c, "show-rulelog", ());
         }
-        if (mode.is_none() && dark.is_none()) || active_site(app) != Some((tab, host.clone())) {
+        if (mode.is_none() && dark.is_none()) || active_site_in(app, c) != Some((tab, host.clone())) {
             return Ok(());
         }
         *slot = None;
@@ -1439,12 +1478,12 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
     if id.starts_with("bmact:") {
         // Only the latest popup and only its own bookmark: the state is taken only when the id matches it,
         // so a late event of an older popup does not use up the current one.
-        let Some((popup_bm, popup_url, action)) = bm_take(id) else { return Ok(()) };
+        let Some((popup_bm, popup_url, action, c)) = bm_take(id) else { return Ok(()) };
         // The row is read again for every action: the bookmark may be gone since the menu opened.
         let row = crate::bookmark_row(app, popup_bm, &popup_url)?;
         return match action {
-            "edit" => app.emit_to(CHROME, "bookmark-edit", row.id).map_err(|e| e.to_string()),
-            "open" => crate::open_bookmark(app, row.id, &row.url).map(|_| ()),
+            "edit" => to_popup(app, c, "bookmark-edit", row.id),
+            "open" => crate::open_bookmark(app, c, row.id, &row.url).map(|_| ()),
             "remove" => {
                 app.state::<crate::db::Db>().run(|c| crate::bookmarks::remove(c, row.id))?;
                 crate::card_changed(app);
@@ -1485,12 +1524,13 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             sync_ask(app);
             r
         }
-        // One window in Iron: show it (it may have been closed, which only hides it), or bring it forward.
-        "new_window" => {
-            #[cfg(target_os = "macos")]
-            crate::mac::window::show(app)?;
-            Ok(())
-        }
+        // A new window with a Home tab (or the hidden last window comes back). Up to 8 (wins.rs).
+        "new_window" => crate::wins::open_new(app).map(|_| ()),
+        // The front window's tab; tabs::move_to_new_window refuses a tab Claude uses or a sealed one.
+        MOVE_TAB_WINDOW => match tabs::active_id(app) {
+            Some(t) => tabs::move_to_new_window(app, t).map(|_| ()),
+            None => Ok(()),
+        },
         "new_tab" => {
             #[cfg(target_os = "macos")]
             show_or_skip(app)?;
@@ -1504,7 +1544,7 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
         }
         "close_tab" => tabs::close_active(app),
         // The same as the red button: the window closes, Iron keeps running (mac/window.rs).
-        "close_window" => app.get_window("main").map_or(Ok(()), |w| w.close().map_err(|e| e.to_string())),
+        "close_window" => crate::wins::key_window(app).map_or(Ok(()), |w| w.close().map_err(|e| e.to_string())),
         "focus_address" | "focus_address_k" => focus_address(app),
         "open_file" => open_file_panel(app),
         "view_source" => tabs::view_source(app),
@@ -1526,8 +1566,8 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        "downloads" | "downloads_alt" => app.emit_to(CHROME, "show-downloads", ()).map_err(|e| e.to_string()),
-        QR_PAGE => app.emit_to(CHROME, "show-qr", ()).map_err(|e| e.to_string()),
+        "downloads" | "downloads_alt" => to_key(app, "show-downloads", ()),
+        QR_PAGE => to_key(app, "show-qr", ()),
         // The chrome opens the sidebar and asks through the usual claude_ask, so the page text goes in `<page>`.
         #[cfg(target_os = "macos")]
         TRANSLATE_PAGE => {
@@ -1535,31 +1575,31 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             if site_in(&tabs::snapshot(app)).is_none() {
                 return Ok(());
             }
-            app.emit_to(CHROME, "translate-page", crate::claude::translate_question(&preferred_language())).map_err(|e| e.to_string())
+            to_key(app, "translate-page", crate::claude::translate_question(&preferred_language()))
         }
         // These four are only asks to the chrome, which owns the sidebar, the bookmark star and the find bar.
-        "bookmark" => app.emit_to(CHROME, "toggle-bookmark", ()).map_err(|e| e.to_string()),
-        "history" => app.emit_to(CHROME, "show-history", ()).map_err(|e| e.to_string()),
-        "sidebar" => app.emit_to(CHROME, "toggle-sidebar", ()).map_err(|e| e.to_string()),
+        "bookmark" => to_key(app, "toggle-bookmark", ()),
+        "history" => to_key(app, "show-history", ()),
+        "sidebar" => to_key(app, "toggle-sidebar", ()),
         "find" => show_find(app),
         "find_next" | "find_prev" => {
             let last = tabs::last_find();
             if last.is_empty() {
                 return show_find(app);
             }
-            let out = tabs::find_counted(app, &last, id == "find_prev", true).unwrap_or_default();
-            app.emit_to(CHROME, "find-result", out).map_err(|e| e.to_string())
+            let out = tabs::find_counted(app, crate::wins::key().into(), &last, id == "find_prev", true).unwrap_or_default();
+            to_key(app, "find-result", out)
         }
         // Cmd+E: the page's selected text becomes the find text (the bar searches it as it opens).
         "use_selection" => {
             let text = tabs::selection_text(app).unwrap_or_default();
-            if let Some(c) = app.get_webview(CHROME) {
+            if let Some(c) = crate::wins::key_chrome(app) {
                 c.set_focus().map_err(|e| e.to_string())?;
             }
-            app.emit_to(CHROME, "show-find", text).map_err(|e| e.to_string())
+            to_key(app, "show-find", text)
         }
-        "clear_data" => app.emit_to(CHROME, "show-clear", ()).map_err(|e| e.to_string()),
-        "settings" => app.emit_to(CHROME, "show-settings", ()).map_err(|e| e.to_string()),
+        "clear_data" => to_key(app, "show-clear", ()),
+        "settings" => to_key(app, "show-settings", ()),
         "print" => tabs::print(app),
         "save_page" => tabs::save_page(app),
         #[cfg(target_os = "macos")]
@@ -1599,18 +1639,18 @@ fn show_or_skip(app: &AppHandle) -> Result<(), String> {
 
 // Give keyboard focus to the chrome, then tell its UI to show the find bar.
 fn show_find(app: &AppHandle) -> Result<(), String> {
-    if let Some(c) = app.get_webview(CHROME) {
+    if let Some(c) = crate::wins::key_chrome(app) {
         c.set_focus().map_err(|e| e.to_string())?;
     }
-    app.emit_to(CHROME, "show-find", String::new()).map_err(|e| e.to_string())
+    to_key(app, "show-find", String::new())
 }
 
 // Give keyboard focus to the chrome, then tell its UI to open the tab search.
 fn show_tab_search(app: &AppHandle) -> Result<(), String> {
-    if let Some(c) = app.get_webview(CHROME) {
+    if let Some(c) = crate::wins::key_chrome(app) {
         c.set_focus().map_err(|e| e.to_string())?;
     }
-    app.emit_to(CHROME, "show-tab-search", ()).map_err(|e| e.to_string())
+    to_key(app, "show-tab-search", ())
 }
 
 /// File > Open File (Cmd+O): the Open panel for a local web page, then a new tab through `tabs::open_file`,
@@ -1639,10 +1679,10 @@ fn open_file_panel(app: &AppHandle) -> Result<(), String> {
 
 // Give keyboard focus to the chrome, then tell its UI to select the address bar.
 fn focus_address(app: &AppHandle) -> Result<(), String> {
-    if let Some(c) = app.get_webview(CHROME) {
+    if let Some(c) = crate::wins::key_chrome(app) {
         c.set_focus().map_err(|e| e.to_string())?;
     }
-    app.emit_to(CHROME, "focus-address", ()).map_err(|e| e.to_string())
+    to_key(app, "focus-address", ())
 }
 
 /// The Mac's first preferred language as an English name ("French (France)"). NSLocale is called by
@@ -1666,7 +1706,7 @@ pub fn preferred_language() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_choice, bm_take, BM_POPUP, fctx_take, fold_take, FoldPick, FCTX_POPUP, FOLD_POPUP, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, tabact_choice, SHORTCUTS};
+    use super::{agent_choice, bm_take, Caller, BM_POPUP, fctx_take, fold_take, FoldPick, FCTX_POPUP, FOLD_POPUP, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, tabact_choice, SHORTCUTS};
 
     #[test]
     fn history_labels_and_ids() {
@@ -1689,6 +1729,7 @@ mod tests {
         assert_eq!(tabact_choice("tabact:7:3:mute", 7), Some((3, "mute")));
         assert_eq!(tabact_choice("tabact:7:3:unmute", 7), Some((3, "unmute")));
         assert_eq!(tabact_choice("tabact:7:3:close_right", 7), Some((3, "close_right")));
+        assert_eq!(tabact_choice("tabact:7:3:new_window", 7), Some((3, "new_window")));
         assert_eq!(tabact_choice("tabact:6:3:dup", 7), None); // stale popup
         for bad in ["tabact:7:3", "tabact:7:3:", "tabact:7:3:delete", "tabact:7:x:dup", "tabact:7:3:dup:1", "tabact:x:3:dup", "share:7:3:on", "tab_search", ""] {
             assert_eq!(tabact_choice(bad, 7), None, "{bad}");
@@ -1752,39 +1793,59 @@ mod tests {
         }
     }
 
+    /// The popup states are globals: the tests that set them take turns.
+    static POPUP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn bookmark_menu_events_use_only_their_own_popup() {
-        *BM_POPUP.lock().unwrap() = Some((8, 3, "https://a.test/".to_string()));
+        let _t = POPUP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let a = Caller { slot: 1, gen: 4 };
+        *BM_POPUP.lock().unwrap() = Some((8, 3, "https://a.test/".to_string(), a));
         // An older popup's event, another bookmark, a bad action and bad shapes leave the state alone.
         for bad in ["bmact:7:3:open", "bmact:8:4:open", "bmact:8:3:nope", "bmact:8:3", "bmact:8:3:open:x", "bmact:x:3:open", "tabact:8:3:open"] {
             assert_eq!(bm_take(bad), None, "{bad}");
             assert!(BM_POPUP.lock().unwrap().is_some(), "{bad} used up the popup");
         }
-        assert_eq!(bm_take("bmact:8:3:edit"), Some((3, "https://a.test/".to_string(), "edit")));
+        assert_eq!(bm_take("bmact:8:3:edit"), Some((3, "https://a.test/".to_string(), "edit", a)));
         assert!(BM_POPUP.lock().unwrap().is_none());
         assert_eq!(bm_take("bmact:8:3:edit"), None, "one choice per popup");
     }
 
     #[test]
     fn folder_menu_events_use_only_their_own_popup() {
+        let _t = POPUP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let map: std::collections::BTreeMap<i64, String> = [(3, "https://a.test/".to_string())].into_iter().collect();
-        *FOLD_POPUP.lock().unwrap() = Some((8, map));
+        let a = Caller { slot: 1, gen: 4 };
+        *FOLD_POPUP.lock().unwrap() = Some((8, map, a));
         // An older dropdown, a bookmark that is not in it, and bad shapes leave the state alone.
         for bad in ["bmfold:7:3", "bmfold:8:4", "bmfold:8:x", "bmfold:8", "bmfold:8:3:x", "bmfold:x:3", "bmact:8:3"] {
             assert_eq!(fold_take(bad), None, "{bad}");
             assert!(FOLD_POPUP.lock().unwrap().is_some(), "{bad} used up the dropdown");
         }
-        assert_eq!(fold_take("bmfold:8:3"), Some(FoldPick::Open(3, "https://a.test/".to_string())));
+        assert_eq!(fold_take("bmfold:8:3"), Some((FoldPick::Open(3, "https://a.test/".to_string()), a)));
         assert_eq!(fold_take("bmfold:8:3"), None, "one choice per dropdown");
-        *FOLD_POPUP.lock().unwrap() = Some((9, Default::default()));
-        assert_eq!(fold_take("bmfold:9:more"), Some(FoldPick::More));
-        *FCTX_POPUP.lock().unwrap() = Some((5, 2, "Work".to_string()));
+        *FOLD_POPUP.lock().unwrap() = Some((9, Default::default(), a));
+        assert_eq!(fold_take("bmfold:9:more"), Some((FoldPick::More, a)));
+        *FCTX_POPUP.lock().unwrap() = Some((5, 2, "Work".to_string(), a));
         for bad in ["bmfctx:4:2:delete", "bmfctx:5:3:delete", "bmfctx:5:2:nope", "bmfctx:5:2", "bmfctx:5:2:delete:x"] {
             assert_eq!(fctx_take(bad), None, "{bad}");
             assert!(FCTX_POPUP.lock().unwrap().is_some());
         }
-        assert_eq!(fctx_take("bmfctx:5:2:rename"), Some((2, "Work".to_string(), "rename")));
+        assert_eq!(fctx_take("bmfctx:5:2:rename"), Some((2, "Work".to_string(), "rename", a)));
         assert_eq!(fctx_take("bmfctx:5:2:rename"), None);
+    }
+
+    /// Round 3: a bookmark popup in window A, then window B opens a popup of another kind (a folder menu)
+    /// before A's pick is handled. A's Open and Edit still go to A: each popup keeps its own window.
+    /// Control: B's folder menu pick goes to B, so the two are really told apart.
+    #[test]
+    fn popup_picks_go_to_their_own_window() {
+        let _t = POPUP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (Caller { slot: 1, gen: 11 }, Caller { slot: 2, gen: 12 });
+        *BM_POPUP.lock().unwrap() = Some((20, 3, "https://a.test/".to_string(), a));
+        *FCTX_POPUP.lock().unwrap() = Some((21, 2, "Work".to_string(), b));
+        assert_eq!(bm_take("bmact:20:3:open").map(|t| t.3), Some(a));
+        assert_eq!(fctx_take("bmfctx:21:2:delete").map(|t| t.3), Some(b));
     }
 
     #[test]

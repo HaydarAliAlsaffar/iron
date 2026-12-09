@@ -830,10 +830,9 @@ pub fn switch(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
 
 /// After the session restore: show why a wanted profile did not open, and finish old deletes.
 pub fn after_start(app: &tauri::AppHandle) {
-    use tauri::Emitter;
     let late = LATE_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take();
     for n in running().and_then(|r| r.note.clone()).into_iter().chain(late) {
-        let _ = app.emit_to(crate::ipc_guard::CHROME, "note", n);
+        crate::ipc_guard::emit_key(app, "note", n);
     }
     #[cfg(target_os = "macos")]
     if running().is_some_and(|r| !unfinished(&r.root).is_empty()) {

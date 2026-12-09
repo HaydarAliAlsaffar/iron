@@ -9,7 +9,7 @@
 // - Any commit in the tab drops the pending stall (the page it was about is gone).
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 /// Video ids remembered per tab (one bar each). A page cannot grow this without bound.
 const SEEN_CAP: usize = 64;
@@ -83,7 +83,10 @@ pub fn stall(label: &str, video: &str) {
     }
     #[cfg(feature = "selftest")]
     BARS.lock().unwrap_or_else(|e| e.into_inner()).push((tab, video.to_string()));
-    let _ = app.emit_to(crate::ipc_guard::CHROME, "watchdog-stall", serde_json::json!({ "tab": tab, "video": video }));
+    // The bar shows in the chrome of the window the tab is in.
+    if let Some(slot) = crate::tabs::win_of(app, tab) {
+        crate::ipc_guard::emit_win(app, slot, "watchdog-stall", serde_json::json!({ "tab": tab, "video": video }));
+    }
     crate::tabs::changed(app);
 }
 

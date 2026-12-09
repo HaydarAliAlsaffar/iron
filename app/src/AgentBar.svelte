@@ -21,7 +21,7 @@
   // Deny always works, by mouse or key (saying no is safe).
   // The bar is always first in the slim stack, so its buttons sit on the row Rust pins (y 92 to 116).
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { listen } from './events';
   import { onMount, untrack } from 'svelte';
 
   let { confirm, rows = $bindable(3) }: { confirm: Confirm; rows?: number } = $props();

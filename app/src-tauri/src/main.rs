@@ -72,12 +72,10 @@ mod upload;
 #[cfg(target_os = "macos")]
 mod userscripts;
 mod watchdog;
+mod wins;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionResponse, WebviewBuilder};
-use tauri::window::WindowBuilder;
-use tauri::TitleBarStyle;
-use tauri::{LogicalPosition, LogicalSize, Manager, Webview, WebviewUrl, WindowEvent};
+use tauri::{Manager, Webview, WindowEvent};
 
 /// Held by every process spawn in Iron (claude.rs, brave.rs, mac/cookies.rs, mac/apw.rs, and the
 /// selftest's sweep decoys). mac/apw.rs holds it from making its pipe until Chrome has started:
@@ -100,18 +98,34 @@ pub static CHROME_LOADED: AtomicUsize = AtomicUsize::new(0);
 #[tauri::command]
 async fn list_tabs(webview: Webview) -> Result<tabs::Snapshot, String> {
     ipc_guard::guard(&webview)?;
-    Ok(tabs::snapshot(webview.app_handle()))
+    // The caller's own window's tabs (each window's chrome lists its own).
+    let c = ipc_guard::caller_slot(&webview)?;
+    let s = tabs::snapshot_win(webview.app_handle(), c.slot);
+    // A window closed and rebuilt in the slot while the list was read: not this caller's list.
+    if !ipc_guard::current(c) {
+        return Err("no window".into());
+    }
+    Ok(s)
+}
+
+/// The chrome's channel for its own window's events (tab list, bars, picker). Iron sends a chrome's events
+/// only there, never on Tauri's event bus, which any webview can listen to under any target. Chrome only.
+#[tauri::command]
+async fn chrome_events(webview: Webview, channel: tauri::ipc::Channel) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    ipc_guard::set_channel(&webview, channel)
 }
 
 #[tauri::command]
 async fn new_tab(webview: Webview, url: Option<String>) -> Result<u32, String> {
     ipc_guard::guard(&webview)?;
+    let slot = ipc_guard::caller_slot(&webview)?;
     match url {
         Some(s) => {
             applinks::real_input(); // Ali opened it (a tile, a bookmark): it may ask once with no click
-            tabs::open(webview.app_handle(), keywords::parse(webview.app_handle(), &s)?)
+            tabs::open_in(webview.app_handle(), keywords::parse(webview.app_handle(), &s)?, slot)
         }
-        None => tabs::open_home(webview.app_handle()),
+        None => tabs::open_home_in(webview.app_handle(), slot),
     }
 }
 
@@ -120,33 +134,69 @@ async fn new_tab(webview: Webview, url: Option<String>) -> Result<u32, String> {
 #[tauri::command]
 async fn title_double_click(webview: Webview) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
+    let c = ipc_guard::caller_slot(&webview)?;
     #[cfg(target_os = "macos")]
     {
         mac::window::CLICKS.fetch_add(1, Ordering::SeqCst);
         let app = webview.app_handle().clone();
         let a = app.clone();
-        app.run_on_main_thread(move || mac::window::apply(&a, mac::window::read_action())).map_err(|e| e.to_string())?;
+        // Checked again when it runs: a window closed and rebuilt in the slot meanwhile is not zoomed.
+        app.run_on_main_thread(move || {
+            if ipc_guard::current(c) {
+                mac::window::apply(&a, c.slot, mac::window::read_action());
+            }
+        })
+        .map_err(|e| e.to_string())?;
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = c;
     Ok(())
 }
 
 #[tauri::command]
 async fn reopen_closed_tab(webview: Webview) -> Result<u32, String> {
     ipc_guard::guard(&webview)?;
-    tabs::reopen(webview.app_handle())
+    tabs::reopen_in(webview.app_handle(), ipc_guard::caller_slot(&webview)?)
 }
 
-/// Every chrome command that names a tab: the caller must be the chrome (ipc_guard), and the id must
-/// not be a hidden page, open or closed (tabs::chrome_tab).
+/// Every chrome command that names a tab: the caller must be a chrome (ipc_guard), the id must not be
+/// a hidden page, open or closed (tabs::chrome_tab), and the tab must be in the caller's own window
+/// (multi-window: a chrome acts on its own window's tabs only).
 fn tab_guard(webview: &Webview, id: u32) -> Result<(), String> {
     ipc_guard::guard(webview)?;
-    tabs::chrome_tab(webview.app_handle(), id)
+    tabs::chrome_tab(webview.app_handle(), id)?;
+    own_tab(webview, id)
 }
 
-/// The same for the two commands the popover webview also uses (the rule log's list and Allow).
-fn tab_guard_ui(webview: &Webview, id: u32) -> Result<(), String> {
+/// A gate for answers about the front window's tab (key menu, picker pick, save bar Save, pairing code,
+/// typed text out): only a chrome (or popover) in the front window may send them. Returns its slot. The
+/// cancels (picker Cancel, save bar Not now, pairing Cancel) are not gated: a refused cancel would keep
+/// a held login alive, the wrong way to fail.
+fn front_caller(webview: &Webview) -> Result<ipc_guard::Caller, String> {
+    let c = ipc_guard::caller_slot(webview)?;
+    if c.slot != wins::key() {
+        return Err("not the front window".into());
+    }
+    Ok(c)
+}
+
+/// Is tab `id` in the caller's window? "no such tab" otherwise (the same answer as an unknown id).
+fn own_tab(webview: &Webview, id: u32) -> Result<(), String> {
+    let c = ipc_guard::caller_slot(webview)?;
+    if tabs::in_win(webview.app_handle(), id, c.slot) && ipc_guard::current(c) {
+        Ok(())
+    } else {
+        Err("no such tab".into())
+    }
+}
+
+/// The same for commands the popover webview also uses (rule log, site info, QR, the bookmark card): a
+/// chrome or the popover, an open tab id, in the caller's own window. Every command that takes a tab id
+/// calls this or `tab_guard` (the test `tab_commands_check_their_tab` greps for it).
+pub(crate) fn chrome_tab_cmd(webview: &Webview, id: u32) -> Result<(), String> {
     ipc_guard::guard_ui(webview)?;
-    tabs::chrome_tab(webview.app_handle(), id)
+    tabs::chrome_tab(webview.app_handle(), id)?;
+    own_tab(webview, id)
 }
 
 #[tauri::command]
@@ -283,6 +333,11 @@ async fn copy_calc(webview: Webview, query: String) -> Result<String, String> {
 #[tauri::command]
 async fn web_suggest(webview: Webview, query: String, tab: Option<u32>) -> Result<websuggest::Answer, String> {
     ipc_guard::guard(&webview)?;
+    if let Some(t) = tab {
+        tab_guard(&webview, t)?;
+    }
+    // A gate: only the front window's chrome may send typed text out (its tab is the one Ali looks at).
+    front_caller(&webview)?;
     let app = webview.app_handle().clone();
     // The query is never checked for length here: `answer` refuses what is too long (nothing is sent).
     tauri::async_runtime::spawn_blocking(move || websuggest::answer(&app, tab, &query)).await.map_err(|e| e.to_string())
@@ -434,19 +489,19 @@ fn card_remove(app: &tauri::AppHandle, tab: u32, id: i64) -> Result<(), String> 
 
 #[tauri::command]
 async fn bookmark_card(webview: Webview, tab: u32) -> Result<bookmarks::Bookmark, String> {
-    ipc_guard::guard_ui(&webview)?;
+    chrome_tab_cmd(&webview, tab)?;
     card_row(webview.app_handle(), tab)
 }
 
 #[tauri::command]
 async fn bookmark_card_rename(webview: Webview, tab: u32, id: i64, title: String) -> Result<(), String> {
-    ipc_guard::guard_ui(&webview)?;
+    chrome_tab_cmd(&webview, tab)?;
     card_rename(webview.app_handle(), tab, id, &title)
 }
 
 #[tauri::command]
 async fn bookmark_card_remove(webview: Webview, tab: u32, id: i64) -> Result<(), String> {
-    ipc_guard::guard_ui(&webview)?;
+    chrome_tab_cmd(&webview, tab)?;
     card_remove(webview.app_handle(), tab, id)
 }
 
@@ -465,24 +520,25 @@ pub(crate) fn bookmark_row(app: &tauri::AppHandle, id: i64, url: &str) -> Result
 }
 
 /// A new tab right after the current one, on bookmark `id`'s stored address (it must be `url`, what the bar showed).
-pub(crate) fn open_bookmark(app: &tauri::AppHandle, id: i64, url: &str) -> Result<u32, String> {
+/// `slot`: the window it opens in (the bar's chrome, or the front window for the native menu).
+pub(crate) fn open_bookmark(app: &tauri::AppHandle, slot: impl Into<ipc_guard::Caller>, id: i64, url: &str) -> Result<u32, String> {
     let row = bookmark_row(app, id, url)?;
     applinks::real_input();
-    tabs::open_after_active(app, tauri::Url::parse(&row.url).map_err(|_| "not a web address".to_string())?)
+    tabs::open_after_active(app, tauri::Url::parse(&row.url).map_err(|_| "not a web address".to_string())?, slot)
 }
 
 /// Cmd+click or middle click on a bar bookmark: a new tab right after the current one.
 #[tauri::command]
 async fn open_bookmark_tab(webview: Webview, id: i64, url: String) -> Result<u32, String> {
     ipc_guard::guard(&webview)?;
-    open_bookmark(webview.app_handle(), id, &url)
+    open_bookmark(webview.app_handle(), ipc_guard::caller_slot(&webview)?, id, &url)
 }
 
 /// Right-click on a bar bookmark: the native menu (Open in New Tab, Edit, Remove).
 #[tauri::command]
 async fn bookmark_menu(webview: Webview, id: i64, url: String, x: f64, y: f64) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
-    menu::bookmark_popup(webview.app_handle(), id, &url, x, y)
+    menu::bookmark_popup(webview.app_handle(), ipc_guard::caller_slot(&webview)?, id, &url, x, y)
 }
 
 /// The folders with what is under each and the digest a delete carries back. The popover's bookmark card
@@ -554,7 +610,7 @@ async fn bookmark_folder_menu(webview: Webview, id: i64, name: String, x: f64, y
     ipc_guard::guard(&webview)?;
     check_id(id)?;
     check_folder_text(&name)?;
-    menu::folder_popup(webview.app_handle(), id, &name, x, y)
+    menu::folder_popup(webview.app_handle(), ipc_guard::caller_slot(&webview)?, id, &name, x, y)
 }
 
 /// Right-click on a bar folder: the native menu with Rename and Delete.
@@ -563,13 +619,13 @@ async fn bookmark_folder_ctx(webview: Webview, id: i64, name: String, x: f64, y:
     ipc_guard::guard(&webview)?;
     check_id(id)?;
     check_folder_text(&name)?;
-    menu::folder_ctx_popup(webview.app_handle(), id, &name, x, y)
+    menu::folder_ctx_popup(webview.app_handle(), ipc_guard::caller_slot(&webview)?, id, &name, x, y)
 }
 
 /// The bookmark card's Folder box.
 #[tauri::command]
 async fn bookmark_card_move(webview: Webview, tab: u32, id: i64, folder: Option<i64>) -> Result<(), String> {
-    ipc_guard::guard_ui(&webview)?;
+    chrome_tab_cmd(&webview, tab)?;
     folder.map_or(Ok(()), check_id)?;
     let app = webview.app_handle();
     let b = card_same(app, tab, id)?;
@@ -612,7 +668,7 @@ async fn list_recently_closed(webview: Webview) -> Result<Vec<tabs::Recent>, Str
 #[tauri::command]
 async fn reopen_recent(webview: Webview, id: u32) -> Result<u32, String> {
     ipc_guard::guard(&webview)?;
-    tabs::reopen_recent(webview.app_handle(), id)
+    tabs::reopen_recent(webview.app_handle(), id, ipc_guard::caller_slot(&webview)?)
 }
 
 /// First name of the signed-in macOS user, for the greeting. None if it cannot be read.
@@ -842,7 +898,7 @@ async fn set_site_mode(webview: Webview, host: String, mode: String) -> Result<(
 /// What Iron did on a tab's page, as logged by Rust (see rulelog.rs).
 #[tauri::command]
 async fn rule_log(webview: Webview, tab: u32) -> Result<Vec<rulelog::Entry>, String> {
-    tab_guard_ui(&webview, tab)?;
+    chrome_tab_cmd(&webview, tab)?;
     Ok(rulelog::list(tab))
 }
 
@@ -851,7 +907,7 @@ async fn rule_log(webview: Webview, tab: u32) -> Result<Vec<rulelog::Entry>, Str
 /// tab's committed page, never anything the caller sends.
 #[tauri::command]
 async fn allow_rule(webview: Webview, tab: u32, entry: u64) -> Result<(), String> {
-    tab_guard_ui(&webview, tab)?;
+    chrome_tab_cmd(&webview, tab)?;
     if !rulelog::can_allow(tab, entry) {
         return Err("that entry is gone".into());
     }
@@ -956,7 +1012,7 @@ async fn agent_stop(webview: Webview) -> Result<(), String> {
 #[tauri::command]
 async fn agent_answer(webview: Webview, id: u64, choice: String) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
-    confirm::answer(id, &choice)
+    confirm::answer(ipc_guard::caller_slot(&webview)?, id, &choice)
 }
 
 /// Where the confirm bar's buttons are and where its origin row ends, in CSS pixels, each time it
@@ -969,7 +1025,7 @@ async fn agent_bar(webview: Webview, id: u64, seq: u64, n: u64, buttons: Vec<con
     if buttons.len() > 4 {
         return Err("Bad bar size.".into());
     }
-    confirm::set_buttons(id, seq, n, &buttons, origin, detail)
+    confirm::set_buttons(ipc_guard::caller_slot(&webview)?, id, seq, n, &buttons, origin, detail)
 }
 
 /// The agent activity log (memory only), oldest first.
@@ -998,21 +1054,21 @@ async fn agent_revoke(webview: Webview, id: u64) -> Result<(), String> {
 #[tauri::command]
 async fn tab_menu(webview: Webview, id: u32, x: f64, y: f64) -> Result<(), String> {
     tab_guard(&webview, id)?;
-    menu::tab_popup(webview.app_handle(), id, x, y)
+    menu::tab_popup(webview.app_handle(), ipc_guard::caller_slot(&webview)?, id, x, y)
 }
 
 /// Open the native shield menu for the active tab's site at (x, y) in the window.
 #[tauri::command]
 async fn shield_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
-    menu::shield_popup(webview.app_handle(), x, y)
+    menu::shield_popup(webview.app_handle(), ipc_guard::caller_slot(&webview)?, x, y)
 }
 
 /// Room the chrome needs under the address bar, in pixels (see tabs::set_overlay).
 #[tauri::command]
 async fn set_overlay(webview: Webview, px: u32, left: u32, top: u32) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
-    tabs::set_overlay(webview.app_handle(), px, left, top)
+    tabs::set_overlay(webview.app_handle(), ipc_guard::caller_slot(&webview)?, px, left, top)
 }
 
 /// Open the popover (overlay.rs) over the page. Chrome only: it says what to show and where, and gets
@@ -1020,14 +1076,14 @@ async fn set_overlay(webview: Webview, px: u32, left: u32, top: u32) -> Result<(
 #[tauri::command]
 async fn overlay_show(webview: Webview, spec: overlay::Spec) -> Result<u64, String> {
     ipc_guard::guard(&webview)?;
-    overlay::show(webview.app_handle(), spec)
+    overlay::show(webview.app_handle(), spec, ipc_guard::caller_slot(&webview)?)
 }
 
 /// Put the popover away. Chrome only.
 #[tauri::command]
 async fn overlay_hide(webview: Webview) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
-    overlay::hide(webview.app_handle());
+    overlay::hide_for(webview.app_handle(), ipc_guard::caller_slot(&webview)?);
     Ok(())
 }
 
@@ -1058,7 +1114,7 @@ async fn overlay_close(webview: Webview, refocus: bool, gen: u64) -> Result<(), 
 /// digits, for the bar that is open and waiting) and overwrites its copy. Chrome or popover. Never logged.
 #[tauri::command]
 async fn pw_pair_code(webview: Webview, id: u64, mut code: String) -> Result<(), String> {
-    let r = ipc_guard::guard_ui(&webview).and_then(|()| confirm::pair_code(id, &code));
+    let r = ipc_guard::guard_ui(&webview).and_then(|()| front_caller(&webview)).and_then(|_| confirm::pair_code(id, &code));
     passwords::wipe_string(&mut code);
     r
 }
@@ -1075,7 +1131,7 @@ async fn pw_pair_cancel(webview: Webview, id: u64) -> Result<(), String> {
 async fn addr_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
     #[cfg(target_os = "macos")]
-    return addrmenu::popup(webview.app_handle(), x, y);
+    return addrmenu::popup(webview.app_handle(), ipc_guard::caller_slot(&webview)?, x, y);
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (x, y);
@@ -1088,11 +1144,13 @@ async fn addr_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
 #[tauri::command]
 async fn pw_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
+    // A gate: the key menu fills the front window's tab only, so only the front window's chrome opens it.
+    let c = front_caller(&webview)?;
     #[cfg(target_os = "macos")]
-    return menu::pw_popup(webview.app_handle(), x, y);
+    return menu::pw_popup(webview.app_handle(), c, x, y);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (x, y);
+        let _ = (x, y, c);
         Err("Not available on Windows yet.".into())
     }
 }
@@ -1102,11 +1160,12 @@ async fn pw_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
 #[tauri::command]
 async fn pw_pick(webview: Webview, id: u64, index: u32) -> Result<(), String> {
     ipc_guard::guard_ui(&webview)?;
+    let by = front_caller(&webview)?;
     #[cfg(target_os = "macos")]
-    return mac::fill::pick_answer(id, Some(index as usize));
+    return mac::fill::pick_answer_from(by, id, index as usize);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (id, index);
+        let _ = (id, index, by);
         Err("Not available on Windows yet.".into())
     }
 }
@@ -1129,6 +1188,7 @@ async fn pw_pick_cancel(webview: Webview, id: u64) -> Result<(), String> {
 #[tauri::command]
 async fn pw_save(webview: Webview, id: u64) -> Result<(), String> {
     ipc_guard::guard_ui(&webview)?;
+    front_caller(&webview)?;
     #[cfg(target_os = "macos")]
     return mac::save::answer(webview.app_handle(), id, true);
     #[cfg(not(target_os = "macos"))]
@@ -1169,7 +1229,8 @@ async fn set_setting(webview: Webview, name: String, on: bool) -> Result<(), Str
 #[tauri::command]
 async fn find(webview: Webview, text: String, backwards: bool) -> Result<tabs::FindOut, String> {
     ipc_guard::guard(&webview)?;
-    tabs::find_counted(webview.app_handle(), &text, backwards, true)
+    // The caller's own window's page.
+    tabs::find_counted(webview.app_handle(), ipc_guard::caller_slot(&webview)?, &text, backwards, true)
 }
 
 /// Clear Browsing Data: `range` is hour, day, week or all (anything else is refused). Chrome only.
@@ -1183,7 +1244,7 @@ async fn clear_browsing_data(webview: Webview, range: String, history: bool, coo
 #[tauri::command]
 async fn find_close(webview: Webview) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
-    tabs::find_close(webview.app_handle())
+    tabs::find_close(webview.app_handle(), ipc_guard::caller_slot(&webview)?)
 }
 
 /// Is a paired helper running (the key button's dot)? Chrome only.
@@ -1337,7 +1398,7 @@ fn main() {
     let mut app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
-            list_tabs, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
+            list_tabs, chrome_events, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
             copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, address_list, address_save, address_delete, address_import_me, address_reset, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, claude_projects, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,
@@ -1349,23 +1410,35 @@ fn main() {
         .on_web_content_process_terminate(|w| tabs::crashed(w.app_handle(), w.label()))
         .on_menu_event(menu::on_event)
         .on_window_event(|w, e| {
+            // Every window event names its slot (wins.rs); a window Iron did not build is ignored.
+            let Some(slot) = wins::slot_of_window(w.label()) else { return };
             if matches!(e, WindowEvent::Resized(_)) {
-                let _ = tabs::layout(w.app_handle());
-                fullscreen::resized(w.app_handle());
+                let _ = tabs::layout_slot(w.app_handle(), slot);
+                fullscreen::resized(w.app_handle(), slot);
             }
-            // The red button and Cmd+Shift+W: the window closes, Iron keeps running (mac/window.rs).
-            #[cfg(target_os = "macos")]
+            // The red button and Cmd+Shift+W. With other windows open this one closes for good with its
+            // tabs (wins::close). The last one only hides and Iron keeps running (mac/window.rs).
             if let WindowEvent::CloseRequested { api, .. } = e {
-                api.prevent_close();
-                mac::window::close_window(w.app_handle());
+                if ipc_guard::slots().len() > 1 {
+                    api.prevent_close();
+                    wins::close(w.app_handle(), slot);
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        api.prevent_close();
+                        mac::window::close_window(w.app_handle(), slot);
+                    }
+                }
             }
             // Remember where the window is (memory only; written at a clean quit). Not in test runs.
             #[cfg(target_os = "macos")]
-            if matches!(e, WindowEvent::Resized(_) | WindowEvent::Moved(_)) && mac::window::REAL.load(Ordering::SeqCst) {
+            if matches!(e, WindowEvent::Resized(_) | WindowEvent::Moved(_)) && mac::window::REAL.load(Ordering::SeqCst) && slot == wins::key() {
                 mac::window::note(w.app_handle());
             }
+            // A window came to the front: it is the key window now (Focused(false) never moves it).
             // Iron became active: a sync run, if sync is on (one flag check if it is off).
             if matches!(e, WindowEvent::Focused(true)) {
+                wins::focused(w.app_handle(), w.label());
                 sync_app::active(w.app_handle());
             }
         })
@@ -1467,43 +1540,11 @@ fn main() {
             let restored: Option<((f64, f64), (f64, f64))> = None;
             #[cfg(target_os = "macos")]
             mac::window::REAL.store(!hidden, Ordering::SeqCst);
-            let mut wb = WindowBuilder::new(app, "main")
-                .title("Iron")
-                .inner_size(1280.0, 800.0)
-                .min_inner_size(640.0, 400.0)
-                .title_bar_style(TitleBarStyle::Overlay)
-                .hidden_title(true)
-                .visible(!hidden || shots)
-                .focused(!hidden);
-            if let Some(((x, y), (w, h))) = restored {
-                wb = wb.position(x, y).inner_size(w, h);
-            }
-            let win = wb.build()?;
+            // Window 1 ("main", chrome "chrome"): built and registered like every other window (wins.rs).
+            wins::set_test_run(hidden);
+            let win = wins::build(app.handle(), 1, !hidden || shots, !hidden, restored)?;
             #[cfg(target_os = "macos")]
             mac::dlctl::guard_redirects(app.handle());
-            let origins = ipc_guard::app_origins(app.handle());
-            // The chrome may only ever show our own files. A remote page here would get IPC.
-            let chrome = WebviewBuilder::new(ipc_guard::CHROME, WebviewUrl::App("index.html".into()))
-                .on_navigation(move |url| {
-                    let ok = ipc_guard::is_app_origin(url, &origins);
-                    if !ok {
-                        CHROME_NAV_REFUSED.fetch_add(1, Ordering::SeqCst);
-                    }
-                    ok
-                })
-                .on_new_window(|_, _| NewWindowResponse::Deny)
-                .on_permission_request(|_, _| PermissionResponse::Deny)
-                .on_page_load(|_, p| {
-                    if matches!(p.event(), PageLoadEvent::Finished) {
-                        CHROME_LOADED.fetch_add(1, Ordering::SeqCst);
-                    }
-                });
-            let chrome_view = win.add_child(chrome, LogicalPosition::new(0.0, 0.0), LogicalSize::new(1280.0, 800.0))?;
-            // wry turns the Web Inspector on in a debug build; Iron's own UI is never inspectable (mac/devtools.rs).
-            #[cfg(target_os = "macos")]
-            let _ = chrome_view.with_webview(|pw| mac::devtools::set_inspectable(pw.inner(), false));
-            #[cfg(not(target_os = "macos"))]
-            let _ = chrome_view;
             tabs::layout(app.handle())?;
             #[cfg(target_os = "macos")]
             menu::sync_profiles(app.handle());
@@ -1640,5 +1681,72 @@ mod root_tests {
         assert!(selftest_root_ok(std::path::Path::new("/Users"), &temp).is_err(), "outside temp");
         assert!(selftest_root_ok(&base.join("../.."), &temp).is_err(), "dot-dot out of temp");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+// Multi-window fix round 1: every Tauri command that takes a tab id checks it (open, not a hidden page,
+// in the caller's own window) through `tab_guard` or `chrome_tab_cmd`. This reads the sources, so a new
+// command that skips the helper fails the build's tests.
+#[cfg(test)]
+mod tab_command_tests {
+    /// Commands that take a tab-like id but must not use the helper, each with its reason.
+    const ALLOW: &[(&str, &str, &str)] = &[("main.rs", "reopen_recent", "the id is a Recently Closed entry, not an open tab; it opens in the caller's own window")];
+
+    /// (command name, takes a tab id, calls the helper) for every #[tauri::command] in `src`.
+    fn commands(src: &str) -> Vec<(String, bool, bool)> {
+        let mut out = vec![];
+        for part in src.split("#[tauri::command]").skip(1) {
+            let Some(f) = part.find("fn ") else { continue };
+            let rest = &part[f + 3..];
+            let Some(open) = rest.find('(') else { continue };
+            let Some(close) = rest[open..].find(')').map(|c| c + open) else { continue };
+            let name = rest[..open].trim().to_string();
+            let params = &rest[open + 1..close];
+            let tab = params.split(',').any(|p| {
+                let mut kv = p.splitn(2, ':');
+                let (k, v) = (kv.next().unwrap_or("").trim(), kv.next().unwrap_or("").trim());
+                matches!(k, "tab" | "id" | "tab_id") && matches!(v, "u32" | "Option<u32>")
+            });
+            let body_end = rest.find("\n}\n").unwrap_or(rest.len());
+            let body = &rest[close..body_end];
+            out.push((name, tab, body.contains("tab_guard(") || body.contains("chrome_tab_cmd(")));
+        }
+        out
+    }
+
+    fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let rel = p.strip_prefix(concat!(env!("CARGO_MANIFEST_DIR"), "/src/")).unwrap().display().to_string();
+                out.push((rel, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn tab_commands_check_their_tab() {
+        let mut files = vec![];
+        sources(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut files);
+        let (mut seen, mut bad) = (0, vec![]);
+        for (file, src) in &files {
+            for (name, tab, ok) in commands(src) {
+                if !tab {
+                    continue;
+                }
+                seen += 1;
+                if !ok && !ALLOW.iter().any(|a| a.0 == file && a.1 == name) {
+                    bad.push(format!("{file}: {name}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "tab-id commands without tab_guard/chrome_tab_cmd: {bad:?}");
+        assert!(seen >= 25, "only {seen} tab-id commands found: the scan broke");
+        // The checker itself catches a command that skips the helper.
+        // (Built with format! so this file's own scan does not see a command in the string.)
+        let fake = format!("#[tauri::{}]\nasync fn f(webview: Webview, tab: u32) -> Result<(), String> {{\n    ipc_guard::guard_ui(&webview)?;\n    Ok(())\n}}\n", "command");
+        assert_eq!(commands(&fake), vec![("f".to_string(), true, false)]);
     }
 }

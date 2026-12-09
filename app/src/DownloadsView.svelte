@@ -1,7 +1,7 @@
 <script lang="ts">
   // Download list for the sidebar. Names and addresses are shown as text only.
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { listen } from './events';
   import { hostOf } from './util';
 
   type Download = { id: number; url: string; name: string; state: string; bytes: number; started_ms: number; finished_ms: number | null; risky: boolean; autoable: boolean };

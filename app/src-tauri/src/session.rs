@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, Url};
+use tauri::{AppHandle, Manager, Url};
 
 use crate::ipc_guard;
 
@@ -250,7 +250,7 @@ pub fn start(app: &AppHandle, first: Option<Url>) {
             writes = false;
         }
         store.state().offer = Some(o.clone());
-        let _ = app.emit_to(ipc_guard::CHROME, "session-offer", o.tabs.len());
+        ipc_guard::emit_key(app, "session-offer", o.tabs.len());
     }
     let restored = restore_now.is_some_and(|s| crate::tabs::restore(app, &s, None).is_ok());
     if !restored {

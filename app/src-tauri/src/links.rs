@@ -15,9 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Url};
+use tauri::{AppHandle, Url};
 
-use crate::ipc_guard::CHROME;
 use crate::nav::MAX_INPUT;
 
 /// Addresses waiting for the restore to finish. Extra ones are dropped and counted.
@@ -187,7 +186,7 @@ fn start_worker(app: &AppHandle) {
                 Err(e) if e == crate::tabs::TOO_MANY => {
                     DROPPED.fetch_add(total - n, Ordering::SeqCst);
                     NOTES.fetch_add(1, Ordering::SeqCst);
-                    let _ = app.emit_to(CHROME, "note", CAP_NOTE);
+                    crate::ipc_guard::emit_key(&app, "note", CAP_NOTE);
                     break;
                 }
                 Err(e) => log(&format!("a link did not open: {e}")),
@@ -333,8 +332,7 @@ mod unix {
     fn raise(app: &AppHandle) {
         #[cfg(not(feature = "selftest"))]
         {
-            use tauri::Manager;
-            if let Some(w) = app.get_window("main") {
+            if let Some(w) = crate::wins::key_window(app) {
                 let _ = w.set_focus();
             }
         }

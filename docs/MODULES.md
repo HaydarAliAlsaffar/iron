@@ -1129,6 +1129,114 @@ Fix round 2 (03/12/26), in plain words:
 
 Hidden selftest group: IRON_ONLY_AUTOFILL (17 lines: IPC on the fake, no script at load, Cancel, the visible fill, six hidden kinds, refusals, long values in the preview, a target repurposed during the preview, mid-fill move, prefilled field, Claude key and a start with no event, Claude events with the preview open, scripted pages, read_page and screenshot after a fill). Controls: noafcheck, noaftag, noafpanel, noafmark, fillscripted, afclip, noafbind, noafstyle, noaftouch. Round 2 lines: Reset and an untrusted item, Touch ID no and unavailable, a form= field outside the form; the hidden line gained filter, parent blur, mask and white-on-white fields plus a harmless drop-shadow form.
 
+## Multi-window (03/12/26, plan 2026-12-03-multi-window, P1 and P4)
+
+Tabs now live in up to 8 windows. Each window is a "slot", a number 1 to 8. Slot 1 is the window called `main`
+with its chrome called `chrome` (the names Iron always had, so old code and tests keep working). Slots 2 to 8
+are `win-N` with chrome `chrome-N`. Tab ids stay global: the agent, Claude, downloads and history still name a
+tab by its id, and every tab carries the slot of its window.
+
+### wins.rs (new)
+The windows themselves. In plain words:
+- `KEY` is the front window's slot. It moves when a window says it got focus (`focused`, from main.rs's
+  `WindowEvent::Focused(true)`). Losing focus never moves it, so a sheet or an Open panel on a window leaves
+  the front window where it was (spike 24 measured that sheets send no Focused event of their own).
+- `build(slot, ...)` makes a window and its chrome. It gives the slot its tab state (`tabs::add_win`), puts the
+  chrome's label in ipc_guard's list of open chromes BEFORE the page loads (its first calls come at once),
+  and tells mac.rs which view is that window's chrome (so clicks on it never count as page clicks).
+- `open_new` is File > New Window (Cmd+N): a new window with one Home tab, a little down and right of the
+  front one. If the last window was only hidden by a close, it comes back instead. At 8 windows it says no.
+- `close(slot)` closes a window for good while another stays. The order matters: (1) its chrome label leaves
+  the list, so the chrome is refused at once; (2) KEY moves to an open window; (3) on a worker, under the tab
+  lock, its tabs close the normal way (Recently Closed, Claude jobs end) and its confirm bar is answered no;
+  (4) on the main thread its chrome view is forgotten, the popover moves out, and the window is destroyed.
+  Closing the LAST window still only hides it (mac/window.rs), like Safari.
+- In a test run new windows are hidden and never focused (`TEST_RUN`), so KEY only moves through `focused`.
+- Fix round 1: `KEY` is a Mutex, so `set_key` and `close` cannot interleave. When KEY moves, `front_moved` cancels
+  the password picker, the save bar and the pairing bar (DECISIONS fix round 1, item 7). `front_ok` is the
+  menu Fill gate: the front window must exist, be shown, not be minimized, and be AppKit's own front window.
+
+### ipc_guard.rs: the chrome list
+`BUILT` holds a generation number per slot (slot 0 unused, 0 means closed). Each build gets a new number, so a
+window rebuilt in the same slot is a different window. `Caller { slot, gen }` is "the window that made this
+call"; `current(c)` says it is still open. Code that runs later (op-lock paths, `overlay::show`) checks it. A webview counts as a chrome only if its label is exactly
+one of the 8 chrome labels AND its slot is marked open (`admitted`). No parsing: `chrome-02`, `chrome-2 `,
+`Chrome-2`, `chrome-22`, `chrome-9` and a closed `chrome-3` all fail (unit test `chrome_labels_need_the_registry`).
+The capability file lists the 8 labels by name (no glob), so Tauri's own ACL is the first lock and this list
+is the second. `caller_slot` says which window a call came from: a chrome's own slot, or the popover's window.
+Emit helpers: `emit_win` (one window's chrome), `emit_key` (the front window's chrome), `emit_chromes` (every
+chrome), `emit_ui` (every chrome and the popover). Iron no longer calls `emit_to("chrome", ...)` anywhere.
+
+### app/src/events.ts (new, frontend)
+Every listener in the UI goes through this `listen`. A chrome does not use Tauri's event bus at all: on its first
+`listen` it makes one `Channel` and hands it to Rust with `chrome_events`, and Rust sends that chrome's events
+only there (`ipc_guard::emit_caller`, which every `emit_win`, `emit_key` and `emit_chromes` goes through). Why:
+on the bus a listener names its own target (`plugin:event|listen`), so any chrome could ask for target Any, or
+another chrome's label, and hear window 1's tab list, bars and password picker. Channel data can only be fetched
+by the webview it belongs to. capabilities/chrome.json therefore grants no `core:event:*` permission (cargo test
+`chromes_cannot_listen_on_the_bus`). The popover still listens on the bus for the events sent to it. A channel is
+kept per slot with the window's generation, so a closed and rebuilt window never gets the old one's events.
+MULTIWIN line 2.1 shows chrome-2's raw listens refused and nothing of window 1 heard (control rawlisten: a
+runtime capability plus round 1's bus emits, and it hears five of window 1's messages).
+
+### tabs.rs: one state per window
+`Win { slot, active, overlay, left, top }` holds what used to be single values: the active tab, the popover
+inset and the layout insets. Two readings of "active":
+- `key_active()` / `tabs::active()`: the front window's active tab. Every security gate reads this one.
+- `shown(id)` / `active_in(slot)`: the active tab of a tab's own window. Layout, show and hide, sleep,
+  and Claude's "is this tab still shown" read this one.
+
+Classification (counted with grep at HEAD; one row per function):
+
+| Reading | Where | Count |
+| --- | --- | --- |
+| Front window (gates and front UI) | tabs.rs: active, snapshot, session_snapshot, active_ok, claude_active, spot_of, may_popup, app_link_attempt, gestured, may_fullscreen, reader_toggle, reader_leave, reader_esc | 13 functions |
+| Own window (layout and visibility) | tabs.rs: snapshot_win, push, top, left, set_overlay, sync_visibility, show_only, build_behind, popup_try, leave_home, open_after_active, open_agent, group, close_locked, sleep_step, sleep_round | 16 functions |
+| Front window, other files | menu.rs (16), downloads.rs (4: gesture credit only for the front window), mac/save.rs (4), claude.rs (3), mac/fill.rs (3), mac/pagemenu.rs (3), mac/window.rs (3), and 1 or 2 each in agent_tools, bmtools, confirm, fullscreen, ipc_guard, links, mac/dlpanel, mac/names, mac/pagetools, mac/pinch, main, profiles, session, sync_app, websuggest | 55 sites |
+| Own window, other files | main.rs (19: each chrome command uses its caller's window), fullscreen.rs (7), confirm.rs (6), overlay.rs (4), and 1 or 2 each in addrmenu, agent_extra (resize_window), mac/fill, mac/save, mac/window, menu, watchdog | 47 sites |
+
+Other per-window rules in tabs.rs: a closed tab's neighbour and the Home tab that replaces the last tab are
+picked in its own window; tab places (`move_tab`, Cmd+1..9) count in its own window; `tab_guard` in main.rs
+refuses a tab id from another window ("no such tab", the same answer as an unknown id).
+main.rs's `chrome_tab_cmd` is the same check for chrome commands that take a tab id (it is a chrome, and the
+tab is in its own window). The cargo test `tab_command_tests` reads every command in src and fails if one
+with a tab id skips both helpers. A window whose close could not take the tab lock drops its leftover tabs.
+
+### confirm.rs: one bar per window
+Each question carries the slot of its tab's window (a tab in no window asks in the front window, as one-window Iron did). Each window
+has its own layout numbers and its own "shown" record. A press and a release count only when both are on the
+same window's chrome and that window shows the bar; `agent_answer` and `agent_bar` act only for the caller's
+own window. The pairing bar shows in the front window only.
+
+### overlay.rs: the popover follows its window
+The popover remembers the window it is for (`St.slot`). It is made in, and moved into, that window. When a
+window closes, a popover for it closes, and a parked popover view sitting in it moves to another open window
+(`window_closing`), so it is not destroyed with the window.
+
+### Move Tab to New Window (P2a, 09/12/26)
+`tabs::move_to_new_window(id)` (tab menu `tabact:..:new_window`, Tabs menu `move_tab_window` on the front
+window's tab). `movable` is the one rule (also greys the tab menu item): not agent, job or sidebar tab, not
+sealed, hidden store or file. `wins::new_window` builds the window with no tab; `move_win_locked` (op lock)
+hides and `reparent`s the view, sets `tab.win`, shows it, lets the old window show its neighbour, lays out
+both. An old window left empty closes after the lock. A real run brings the new window to the front.
+
+### fullscreen.rs, mac.rs, mac/window.rs
+- fullscreen.rs remembers which window holds the full-screen page (`SLOT`); a resize of another window
+  leaves it alone.
+- mac.rs keeps one chrome view per slot (`CHROME_VIEW`). The click watch asks which window an event is in
+  (`event_slot`) and whether it hit any chrome (`is_ui`).
+- mac/window.rs: the close-to-hide path works on the last open window; the frame saved at quit is the front
+  window's.
+
+Hidden selftest group: IRON_ONLY_MULTIWIN (22 lines, selftest_multiwin.rs). Controls in
+IRON_MULTIWIN_CONTROL: nochromeset (windows 2 to 8 never record their chrome view) fails the click line;
+rawlisten, keyemit and movenocheck fail their own lines.
+
+P4 prelude (09/12/26): IRON_SECOND_WINDOW=1 with any IRON_ONLY_ group opens a hidden window 2 with one
+page tab before the group (window 1 gets its first tab first, so tab id 1 stays in window 1; window 1
+stays in front) and reports it as its own line. Run with SIDETAB, APPROVALS (the confirm bar), FS,
+SITEINFO (popover), AUTOFILL and PW (fill and picker).
+
 ## Inner scrollers and the confirm bar (03/12/26, agent_tools.rs and mac/agent.js)
 Ali saw click, type with Enter and form_input fail with "The element moved or changed" on help.twilio.com, whose page scrolls inside a div with `scroll-behavior: smooth`. Measured cause: not the smooth scroll. Iron's own `scrollIntoView` with behavior "instant" jumps at once (a hidden page measured 1132 then 347 in one evaluation; without the argument the same call animated for about 450 ms). The real cause is the confirm bar. The first look scrolls the target into view, then the action asks. Right after the bar closes, the page still has the bar's shorter size for a moment (innerHeight 628, not 712), and a target that was scrolled sits higher by the bar's height (347 then 263). `dispatch_once` compared the box first and gave up, before its "resizing" retry could run, and typing and keys had no size check at all. Inner scroller or document did not matter: both failed the same way.
 - agent_tools.rs `dispatch_once`: the last look now checks the page size first (the same innerWidth and innerHeight as the first look, and for clicks the same gap above the page) for every action, and answers "resizing", which `dispatch` retries every 100 ms for up to 2 s. Only then come hidden, covered, the fingerprint and the box. Nothing about the box check was loosened: a node replaced or moved during the question still gets MOVED.

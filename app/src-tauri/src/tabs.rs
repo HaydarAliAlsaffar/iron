@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
 
-use crate::ipc_guard::{self, CHROME};
+use crate::ipc_guard;
 
 /// Page text is untrusted and can be huge. Snapshots keep at most this much.
 const MAX_TITLE: usize = 300;
@@ -291,11 +291,17 @@ pub struct Tab {
     /// The last top-frame web address let through and not yet committed (a server redirect's start).
     #[serde(skip)]
     app_pending: Option<String>,
+    /// The window (slot 1..=8, wins.rs) the tab lives in. Never 0 for a tab in the list.
+    #[serde(skip)]
+    pub win: u8,
+    /// Bumped by every Move Tab to New Window, in the move's own locked step: a fill spot taken before a
+    /// move never matches after it, even once the new window is in front.
+    moves: u32,
 }
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, reader: 0, reader_of: 0, slept: None, seen: Instant::now(), touched: false, woke: false, hint: None, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, reader: 0, reader_of: 0, slept: None, seen: Instant::now(), touched: false, woke: false, hint: None, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None, win: 1, moves: 0 }
     }
 
     fn home(id: u32) -> Tab {
@@ -321,12 +327,29 @@ fn push_recent(list: &mut Vec<Recent>, r: Recent) {
     list.truncate(RECENT_MAX);
 }
 
+/// One window's tab state (multi-window P1). Slot 1 is window "main".
+#[derive(Default, Clone)]
+struct Win {
+    slot: u8,
+    /// The window's active tab (one of its own tabs, or None).
+    active: Option<u32>,
+    /// Pixels of the content area the chrome UI is using (suggestion list): tabs sit below
+    /// them. OVERLAY_FULL means a full-page view (history, bookmarks): tabs are hidden.
+    overlay: u32,
+    /// Insets the chrome sends: sidebar width (0 when closed) and the height of toolbar, tab bar
+    /// and any slim bar. Tabs fill the rest of the window.
+    left: u32,
+    top: u32,
+}
+
 #[derive(Default)]
 struct Inner {
     /// Closed tabs for the home screen, newest first. Memory only.
     recent: Vec<Recent>,
     tabs: Vec<Tab>,
-    active: Option<u32>,
+    /// The open windows' tab state, one per slot. There is no global "active": `key_active` is the
+    /// front window's (wins.rs KEY), and each window has its own.
+    wins: Vec<Win>,
     next: u32,
     /// Closed tabs, newest last: the closed tab's id, its address, and the tabs that opened it
     /// (`Tab::from`), so a reopened popup is still sealed by a fill in its opener. The session file
@@ -335,13 +358,6 @@ struct Inner {
     /// Every tab id Iron ever sealed, for the life of the app (never cleared; ids are never reused).
     /// A new tab whose opener chain holds one is sealed, even if that tab has closed.
     sealed_ever: HashSet<u32>,
-    /// Pixels of the content area the chrome UI is using (suggestion list): tabs sit below
-    /// them. OVERLAY_FULL means a full-page view (history, bookmarks): tabs are hidden.
-    overlay: u32,
-    /// Insets the chrome sends: sidebar width (0 when closed) and the height of toolbar, tab bar
-    /// and any slim bar. Tabs fill the rest of the window.
-    left: u32,
-    top: u32,
     /// Set by `freeze_shared` (the agent is starting or on), under the same lock `share` reads it with,
     /// so a share can never fall between the snapshot and the start. Cleared by Stop or a failed start.
     agent_on: bool,
@@ -351,6 +367,36 @@ struct Inner {
     /// The store numbers of hidden pages taken out of the list whose views are not closed yet (one
     /// per page): a torn-down store is kept, for its last wipe, until none is left here.
     closing: Vec<u64>,
+}
+
+impl Inner {
+    fn win(&self, slot: u8) -> Option<&Win> {
+        self.wins.iter().find(|w| w.slot == slot)
+    }
+
+    fn win_mut(&mut self, slot: u8) -> Option<&mut Win> {
+        self.wins.iter_mut().find(|w| w.slot == slot)
+    }
+
+    /// The active tab of window `slot`.
+    fn active_in(&self, slot: u8) -> Option<u32> {
+        self.win(slot).and_then(|w| w.active)
+    }
+
+    /// The front window's active tab: "the tab Ali is using". Every security gate reads this.
+    fn key_active(&self) -> Option<u32> {
+        self.active_in(crate::wins::key())
+    }
+
+    /// Is tab `id` the active tab of its own window (shown, in some window)?
+    fn shown(&self, id: u32) -> bool {
+        self.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.active_in(t.win) == Some(id))
+    }
+
+    /// The window of tab `id`.
+    fn win_of(&self, id: u32) -> Option<u8> {
+        self.tabs.iter().find(|t| t.id == id).map(|t| t.win)
+    }
 }
 
 /// How many closed hidden pages `Inner::gone` remembers.
@@ -512,8 +558,20 @@ fn label(id: u32) -> String {
     format!("tab-{id}")
 }
 
+/// Every window's visible tabs (lookups by id, and lists over all tabs), with the FRONT window's active
+/// tab as `active`. The chrome gets `snapshot_win` (its own window only).
 pub fn snapshot(app: &AppHandle) -> Snapshot {
-    let mut s = with(app, |i| Snapshot { tabs: i.tabs.iter().filter(|t| !t.hidden).cloned().collect(), active: i.active, hidden: i.tabs.iter().filter(|t| t.hidden).count() });
+    let s = with(app, |i| Snapshot { tabs: i.tabs.iter().filter(|t| !t.hidden).cloned().collect(), active: i.key_active(), hidden: i.tabs.iter().filter(|t| t.hidden).count() });
+    fill(app, s)
+}
+
+/// Window `slot`'s visible tabs and its own active tab (the chrome's list_tabs and tabs-changed).
+pub fn snapshot_win(app: &AppHandle, slot: u8) -> Snapshot {
+    let s = with(app, |i| Snapshot { tabs: i.tabs.iter().filter(|t| !t.hidden && t.win == slot).cloned().collect(), active: i.active_in(slot), hidden: i.tabs.iter().filter(|t| t.hidden).count() });
+    fill(app, s)
+}
+
+fn fill(app: &AppHandle, mut s: Snapshot) -> Snapshot {
     for t in &mut s.tabs {
         t.mode = crate::shield::mode_of_url(app, &t.url);
         t.fav = crate::favicon::has(app, &t.url).unwrap_or_default();
@@ -539,8 +597,8 @@ fn all(app: &AppHandle) -> Vec<Tab> {
 
 static PUSH_PENDING: AtomicBool = AtomicBool::new(false);
 
-// Tell the chrome webview (and only it) that the tab list changed. Changes within
-// 50 ms are sent as one event, so a page spamming title changes cannot flood the UI.
+// Tell each window's chrome (and only the chromes) that the tab list changed: each gets its own window's
+// tabs. Changes within 50 ms are sent as one event, so a page spamming title changes cannot flood the UI.
 fn push(app: &AppHandle) {
     crate::session::changed(app);
     if PUSH_PENDING.swap(true, Ordering::SeqCst) {
@@ -557,9 +615,11 @@ fn push(app: &AppHandle) {
             crate::mac::names::prune(&app);
             crate::menu::sync_clear_site(&app, &snap);
         }
-        // A Claude answer belongs to the tab you are looking at: any other active tab stops it.
-        crate::claude::active_is(snap.active);
-        let _ = app.emit_to(CHROME, "tabs-changed", snap);
+        // A Claude answer belongs to a tab you are looking at: it stops once its tab is shown in no window.
+        crate::claude::active_is(&shown_tabs(&app));
+        for slot in crate::ipc_guard::slots() {
+            crate::ipc_guard::emit_win(&app, slot, "tabs-changed", snapshot_win(&app, slot));
+        }
         // The open site info panel re-reads its connection line, only when ITS tab commits or finishes loading
         // (no timer; nothing is sent when it is closed).
         static SENT: Mutex<Option<(u32, u32, bool)>> = Mutex::new(None);
@@ -614,48 +674,61 @@ fn webview(app: &AppHandle, id: u32) -> Result<Webview, String> {
     app.get_webview(&label(id)).ok_or_else(|| "no such tab".into())
 }
 
-/// Top edge of the tabs: under the address bar, and under any list the chrome has open.
-fn top(app: &AppHandle) -> f64 {
-    if crate::fullscreen::active() {
+/// The tabs shown in some window (each window's active tab).
+fn shown_tabs(app: &AppHandle) -> Vec<u32> {
+    with(app, |i| i.wins.iter().filter_map(|w| w.active).collect())
+}
+
+/// Top edge of window `slot`'s tabs: under the address bar, and under any list its chrome has open.
+fn top(app: &AppHandle, slot: u8) -> f64 {
+    if crate::fullscreen::active_in(slot) {
         return 0.0; // page full screen: the tab covers the toolbar (fullscreen.rs)
     }
-    with(app, |i| i.top.max(DEFAULT_TOP) + if i.overlay >= OVERLAY_FULL { 0 } else { i.overlay }) as f64
+    with(app, |i| i.win(slot).map_or(DEFAULT_TOP, |w| w.top.max(DEFAULT_TOP) + if w.overlay >= OVERLAY_FULL { 0 } else { w.overlay })) as f64
 }
 
-/// Where the tabs start under the chrome's bars, without any open list (confirm.rs: the confirm
-/// bar must sit wholly above this).
-pub fn inset_top(app: &AppHandle) -> f64 {
-    with(app, |i| i.top.max(DEFAULT_TOP)) as f64
+/// Where window `slot`'s tabs start under the chrome's bars, without any open list (confirm.rs: the
+/// confirm bar must sit wholly above this).
+pub fn inset_top(app: &AppHandle, slot: u8) -> f64 {
+    with(app, |i| i.win(slot).map_or(DEFAULT_TOP, |w| w.top.max(DEFAULT_TOP))) as f64
 }
 
-/// Left edge of the tabs: the sidebar width when it is open.
-fn left(app: &AppHandle) -> f64 {
-    if crate::fullscreen::active() {
+/// Left edge of window `slot`'s tabs: the sidebar width when it is open.
+fn left(app: &AppHandle, slot: u8) -> f64 {
+    if crate::fullscreen::active_in(slot) {
         return 0.0;
     }
-    with(app, |i| i.left) as f64
+    with(app, |i| i.win(slot).map_or(0, |w| w.left)) as f64
 }
 
-fn content_size(app: &AppHandle) -> Result<LogicalSize<f64>, String> {
-    let win = app.get_window("main").ok_or("no main window")?;
+fn content_size(app: &AppHandle, slot: u8) -> Result<LogicalSize<f64>, String> {
+    let win = crate::wins::window(app, slot).ok_or("no window")?;
     let size = win.inner_size().map_err(|e| e.to_string())?;
     let size = size.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
-    Ok(LogicalSize::new((size.width - left(app)).max(1.0), (size.height - top(app)).max(1.0)))
+    Ok(LogicalSize::new((size.width - left(app, slot)).max(1.0), (size.height - top(app, slot)).max(1.0)))
 }
 
-/// Chrome over the whole window, each tab in the content area. Runs on resize.
+/// Every window's layout (see `layout_slot`).
 pub fn layout(app: &AppHandle) -> tauri::Result<()> {
-    let Some(win) = app.get_window("main") else { return Ok(()) };
+    for slot in crate::ipc_guard::slots() {
+        layout_slot(app, slot)?;
+    }
+    Ok(())
+}
+
+/// Window `slot`'s chrome over the whole window, each of its tabs in the content area. Runs on resize.
+pub fn layout_slot(app: &AppHandle, slot: u8) -> tauri::Result<()> {
+    let Some(win) = crate::wins::window(app, slot) else { return Ok(()) };
     let size = win.inner_size()?.to_logical::<f64>(win.scale_factor()?);
-    if let Some(c) = app.get_webview(CHROME) {
+    if let Some(c) = crate::wins::chrome(app, slot) {
         c.set_position(LogicalPosition::new(0.0, 0.0))?;
         c.set_size(size)?;
     }
     // The confirm bar's checks read where the tabs start and how tall the window is.
-    crate::confirm::set_layout(inset_top(app), size.height);
-    let (top, left) = (top(app), left(app));
+    crate::confirm::set_layout(slot, inset_top(app, slot), size.height);
+    let (top, left) = (top(app, slot), left(app, slot));
     let (cw, ch) = ((size.width - left).max(1.0), (size.height - top).max(1.0));
-    for t in all(app) {
+    for t in all(app).into_iter().filter(|t| t.win == slot) {
         if let Some(w) = app.get_webview(&label(t.id)) {
             let (pos, size) = placed(framed(left, top, cw, ch, t.agent), t.hidden);
             w.set_position(pos)?;
@@ -802,13 +875,14 @@ pub struct GroupTab {
     pub sleeping: bool,
 }
 
-fn group_tab(t: &Tab, active: Option<u32>) -> GroupTab {
-    GroupTab { id: t.id, title: t.title.clone(), url: t.url.clone(), active: active == Some(t.id), loading: !t.loaded && !t.lazy && !t.failed, failed: t.failed, frozen: t.frozen, nav: t.commits, job: t.job, hidden: t.hidden, settled: t.commits > 0 && t.settled == t.commits, store: t.store, sleeping: t.lazy || t.asleep }
+/// `active`: the tab is shown in its window (multi-window: the agent sees every window's tabs).
+fn group_tab(t: &Tab, active: bool) -> GroupTab {
+    GroupTab { id: t.id, title: t.title.clone(), url: t.url.clone(), active, loading: !t.loaded && !t.lazy && !t.failed, failed: t.failed, frozen: t.frozen, nav: t.commits, job: t.job, hidden: t.hidden, settled: t.commits > 0 && t.settled == t.commits, store: t.store, sleeping: t.lazy || t.asleep }
 }
 
 /// The agent group, in tab order. Tabs outside it never show up here.
 pub fn group(app: &AppHandle) -> Vec<GroupTab> {
-    with(app, |i| i.tabs.iter().filter(|t| t.agent).map(|t| group_tab(t, i.active)).collect())
+    with(app, |i| i.tabs.iter().filter(|t| t.agent).map(|t| group_tab(t, i.shown(t.id))).collect())
 }
 
 /// Is this tab in the agent group?
@@ -820,12 +894,21 @@ pub fn is_agent(app: &AppHandle, id: u32) -> bool {
 /// hidden page, a page with a filled password or a hidden store)? Typing in the address bar then sends
 /// nothing to a search engine.
 pub fn claude_active(app: &AppHandle) -> bool {
-    with(app, |i| i.tabs.iter().any(|t| Some(t.id) == i.active && (t.agent || t.opened || t.side != 0 || t.job != 0 || t.hidden || t.sealed || t.store != 0)))
+    with(app, |i| claude_touched(i, i.key_active()))
 }
 
-/// `tab` is the tab you look at and Claude has not touched it (one read of the tab list).
+/// Has Claude used or touched tab `id` (see `claude_active`)? One read of the front tab, taken by the caller:
+/// KEY can move while the tab list is walked, so it is never read again per tab.
+fn claude_touched(i: &Inner, id: Option<u32>) -> bool {
+    i.tabs.iter().any(|t| Some(t.id) == id && (t.agent || t.opened || t.side != 0 || t.job != 0 || t.hidden || t.sealed || t.store != 0))
+}
+
+/// `tab` is the tab you look at and Claude has not touched it (one read of the tab list and of KEY).
 pub fn active_ok(app: &AppHandle, tab: Option<u32>) -> bool {
-    with(app, |i| i.active == tab && !i.tabs.iter().any(|t| Some(t.id) == i.active && (t.agent || t.opened || t.side != 0 || t.job != 0 || t.hidden || t.sealed || t.store != 0)))
+    with(app, |i| {
+        let front = i.key_active();
+        front == tab && !claude_touched(i, front)
+    })
 }
 
 // ---- passwords (Phase 5 step 4) ----
@@ -838,6 +921,8 @@ pub struct FillSpot {
     pub url: String,
     /// Page commits so far: any navigation since the click changes it.
     pub commits: u32,
+    /// The tab's move count (`Tab::moves`): a move to another window since the click changes it.
+    pub moves: u32,
 }
 
 /// Why a tab gets no fill. The helper is never asked for these tabs.
@@ -856,10 +941,10 @@ fn spot_of(i: &Inner, id: u32, busy: Option<u32>) -> Result<FillSpot, &'static s
     if t.hidden || t.agent || t.job != 0 || busy == Some(id) {
         return Err(FILL_CLAUDE);
     }
-    if i.active != Some(id) || t.home || t.lazy || t.asleep || t.failed || t.url.is_empty() {
+    if i.key_active() != Some(id) || t.home || t.lazy || t.asleep || t.failed || t.url.is_empty() {
         return Err(FILL_NOT_HERE);
     }
-    Ok(FillSpot { id, url: t.url.clone(), commits: t.commits })
+    Ok(FillSpot { id, url: t.url.clone(), commits: t.commits, moves: t.moves })
 }
 
 /// Is the tab still exactly as `spot` recorded it, and still allowed a fill?
@@ -1487,8 +1572,13 @@ pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) 
         i.next += 1;
         // The owner may have closed since `job_owner` (its close clears `side` under this lock).
         let side = if i.tabs.iter().any(|t| t.id == side) { side } else { 0 };
+        // Multi-window: it opens in the window of the tab whose sidebar asked, else the front window.
+        let win = i.win_of(side).unwrap_or_else(crate::wins::key);
+        if i.win(win).is_none() {
+            return Err("no window".to_string());
+        }
         // A tab the sidebar job opens is that job's own, from its first moment.
-        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, allowed: Some(origin), once, job, side, added: job != 0, opened: true, hidden, store, ..Tab::blank(i.next) });
+        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, allowed: Some(origin), once, job, side, added: job != 0, opened: true, hidden, store, win, ..Tab::blank(i.next) });
         Ok(i.next)
     })?;
     // The store goes to `build` as it was taken here, never read back from the list, so a page torn
@@ -1505,9 +1595,9 @@ pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) 
             return Err(e);
         }
     };
-    // Put the view back as it was: only the tab the user is looking at shows. A hidden page was
-    // hidden by `build` and stays so.
-    match active(app) {
+    // Put the view back as it was: only the tab the user is looking at shows in that window. A hidden
+    // page was hidden by `build` and stays so.
+    match with(app, |i| i.win_of(id).and_then(|w| i.active_in(w))) {
         Some(a) if !hidden => show_only(app, a)?,
         _ => push(app),
     }
@@ -1572,7 +1662,7 @@ pub fn is_lazy(app: &AppHandle, id: u32) -> bool {
 /// the one that shows.
 fn build_behind(app: &AppHandle, id: u32) -> Result<(), String> {
     materialize(app, id)?;
-    match active(app) {
+    match with(app, |i| i.win_of(id).and_then(|w| i.active_in(w))) {
         Some(a) if a != id => show_only(app, a),
         _ => {
             push(app);
@@ -1801,16 +1891,35 @@ pub fn stop_loading(app: &AppHandle, id: u32) {
 }
 
 /// Open a new tab on a web URL and make it active. Gets no capability, so no IPC.
-pub fn open(app: &AppHandle, url: Url) -> Result<u32, String> {
-    let _op = op_lock(app);
-    open_locked(app, url, None, vec![], None)
+/// Under the op lock: the window a command named is still the build it saw (a slot reused by a new
+/// window has a new generation, ipc_guard.rs). Its slot, or "no window".
+fn live(w: impl Into<crate::ipc_guard::Caller>) -> Result<u8, String> {
+    let c = w.into();
+    if crate::ipc_guard::current(c) {
+        Ok(c.slot)
+    } else {
+        Err("no window".into())
+    }
 }
 
-/// Open a new active tab on a web URL right after the current tab (the bookmarks bar's Cmd+click):
-/// no opener, no opener chain, no inherited seal. With no current tab it goes last, like `open`.
-pub fn open_after_active(app: &AppHandle, url: Url) -> Result<u32, String> {
+pub fn open(app: &AppHandle, url: Url) -> Result<u32, String> {
+    open_in(app, url, crate::wins::key())
+}
+
+/// The same, in window `slot` (a chrome's own window).
+pub fn open_in(app: &AppHandle, url: Url, slot: impl Into<crate::ipc_guard::Caller>) -> Result<u32, String> {
     let _op = op_lock(app);
-    open_locked(app, url, None, vec![], active(app))
+    let slot = live(slot)?;
+    open_locked(app, url, None, vec![], None, slot)
+}
+
+/// Open a new active tab on a web URL right after window `slot`'s current tab (the bookmarks bar's
+/// Cmd+click): no opener, no opener chain, no inherited seal. With no current tab it goes last, like `open`.
+pub fn open_after_active(app: &AppHandle, url: Url, slot: impl Into<crate::ipc_guard::Caller>) -> Result<u32, String> {
+    let _op = op_lock(app);
+    let slot = live(slot)?;
+    let after = active_in(app, slot);
+    open_locked(app, url, None, vec![], after, slot)
 }
 
 /// Selftest: the length of tab `id`'s opener chain (0: no opener).
@@ -1884,20 +1993,29 @@ fn load_file(_: &AppHandle, _: u32, _: &std::path::Path) -> Result<(), String> {
 
 /// Open the home screen in a new active tab. No page, no webview: the chrome draws it.
 pub fn open_home(app: &AppHandle) -> Result<u32, String> {
+    open_home_in(app, crate::wins::key())
+}
+
+/// The same, in window `slot` (a chrome's own window, or a new window).
+pub fn open_home_in(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>) -> Result<u32, String> {
     let _op = op_lock(app);
-    open_home_locked(app)
+    let slot = live(slot)?;
+    open_home_locked(app, slot)
 }
 
 // Needs the operation lock held.
-fn open_home_locked(app: &AppHandle) -> Result<u32, String> {
+fn open_home_locked(app: &AppHandle, slot: u8) -> Result<u32, String> {
     if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
         return Err(TOO_MANY.into());
     }
     let id = with(app, |i| {
+        if i.win(slot).is_none() {
+            return Err("no window".to_string());
+        }
         i.next += 1;
-        i.tabs.push(Tab::home(i.next));
-        i.next
-    });
+        i.tabs.push(Tab { win: slot, ..Tab::home(i.next) });
+        Ok(i.next)
+    })?;
     show_only(app, id)?;
     Ok(id)
 }
@@ -1906,8 +2024,12 @@ fn open_home_locked(app: &AppHandle) -> Result<u32, String> {
 // still be the active tab at this moment, so a switch or close in between cancels the popup.
 // `chain` is the opener chain of a reopened tab (used when there is no `opener`). `after` is the tab the
 // new one goes right behind (the bookmarks bar), or None for the end.
-fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>, after: Option<u32>) -> Result<u32, String> {
+// `slot`: the window it opens in (a tab with an opener goes in the opener's).
+fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>, after: Option<u32>, slot: u8) -> Result<u32, String> {
     check_target(app, &url)?;
+    if !with(app, |i| i.win(slot).is_some()) {
+        return Err("no window".into());
+    }
     if url.as_str().len() > MAX_URL {
         return Err("address too long".into());
     }
@@ -1920,6 +2042,11 @@ fn open_locked(app: &AppHandle, url: Url, opener: Option<u32>, chain: Vec<u32>, 
     }
     let id = with(app, |i| {
         let id = reserve(i, &url, opener, chain, false);
+        if opener.is_none() {
+            if let Some(t) = i.tabs.last_mut() {
+                t.win = slot;
+            }
+        }
         if after.is_some() {
             // Only the bookmarks bar opens a tab this way: its visit is a bookmark visit.
             i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.hint = Some(("bookmark", Instant::now())));
@@ -1964,7 +2091,9 @@ fn reserve(i: &mut Inner, url: &Url, opener: Option<u32>, chain: Vec<u32>, popup
     if sealed {
         i.sealed_ever.insert(i.next);
     }
-    i.tabs.push(Tab { target, sealed, from, popup, ..Tab::blank(i.next) });
+    // Multi-window: a tab a page opened goes in its opener's window; any other in the front window.
+    let win = opener.and_then(|o| i.win_of(o)).unwrap_or_else(crate::wins::key);
+    i.tabs.push(Tab { target, sealed, from, popup, win, ..Tab::blank(i.next) });
     i.next
 }
 
@@ -1972,7 +2101,7 @@ fn reserve(i: &mut Inner, url: &Url, opener: Option<u32>, chain: Vec<u32>, popup
 /// already opened (so several stack in order, and the tabs they open too: 2, 10, 12, 11, 13). A pinned opener's tabs start after the pinned group.
 fn after_opener(tabs: &[Tab], opener: u32) -> usize {
     let Some(at) = tabs.iter().position(|t| t.id == opener) else { return tabs.len() };
-    let mut to = if tabs[at].pinned { tabs.iter().position(|t| !t.hidden && !t.pinned).unwrap_or(tabs.len()) } else { at + 1 };
+    let mut to = if tabs[at].pinned { first_unpinned(tabs, tabs[at].win) } else { at + 1 };
     while tabs.get(to).is_some_and(|t| t.from.contains(&opener)) {
         to += 1;
     }
@@ -1983,7 +2112,12 @@ fn after_opener(tabs: &[Tab], opener: u32) -> usize {
 /// group if `target` is pinned (as `duplicate` does), so pins stay together. `tabs` is the list without the new tab.
 fn after_target(tabs: &[Tab], target: u32) -> Option<usize> {
     let at = tabs.iter().position(|t| t.id == target)?;
-    Some(if tabs[at].pinned { tabs.iter().position(|t| !t.hidden && !t.pinned).unwrap_or(tabs.len()) } else { at + 1 })
+    Some(if tabs[at].pinned { first_unpinned(tabs, tabs[at].win) } else { at + 1 })
+}
+
+/// Where window `win`'s pinned group ends in the list: its first visible unpinned tab (the end if none).
+fn first_unpinned(tabs: &[Tab], win: u8) -> usize {
+    tabs.iter().position(|t| !t.hidden && !t.pinned && t.win == win).unwrap_or(tabs.len())
 }
 
 /// `reserve`, then move the new tab to `after_opener` (links, target=_blank and window.open; a typed
@@ -2303,10 +2437,12 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
         });
     #[cfg(feature = "selftest")]
     let b = crate::selftest::probe_init(b);
-    let content = content_size(app)?;
+    // The tab's own window (multi-window).
+    let slot = with(app, |i| i.win_of(id)).ok_or("no such tab")?;
+    let content = content_size(app, slot)?;
     let agent = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent));
-    let (pos, size) = placed(framed(left(app), top(app), content.width, content.height, agent), hidden.is_some());
-    let win = app.get_window("main").ok_or("no main window")?;
+    let (pos, size) = placed(framed(left(app, slot), top(app, slot), content.width, content.height, agent), hidden.is_some());
+    let win = crate::wins::window(app, slot).ok_or("no window")?;
     // Mac: a configuration with the rule lists already attached, so the first load is covered.
     #[cfg(target_os = "macos")]
     let config = match pre {
@@ -2641,7 +2777,8 @@ fn activation_fresh(act: Option<(Instant, u32)>, commits: u32, seen: Instant, no
 /// May tab `opener` open a popup now? It must be the active tab, a plain visible one (never an agent,
 /// hidden, frozen, home or unbuilt tab), with a fresh activation, which this spends. Under the tab lock.
 fn may_popup(i: &mut Inner, opener: u32, now: Instant, pretend: bool) -> bool {
-    let active = i.active;
+    // Gate: only the front window's active tab may open a popup.
+    let active = i.key_active();
     let Some(t) = i.tabs.iter_mut().find(|t| t.id == opener) else { return false };
     if Some(t.id) != active || t.agent || t.hidden || t.frozen || t.home || t.lazy {
         return false;
@@ -2672,7 +2809,8 @@ pub fn app_link_attempt(app: &AppHandle, id: u32, nav: &crate::applinks::Nav) ->
     let key = |s: &str| Url::parse(s).ok().and_then(|u| crate::grants::origin_key(&u));
     let now = Instant::now();
     with(app, |i| {
-        let active = i.active;
+        // Gate (app link, gesture credit, full screen): the front window's active tab only.
+        let active = i.key_active();
         let t = i.tabs.iter_mut().find(|t| t.id == id).ok_or("the tab is gone")?;
         if (t.agent || t.hidden) && !control("agent") {
             t.app_refused = true;
@@ -2942,8 +3080,8 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
     };
     // about:blank, so the runtime starts no load of its own (WebKit loads the request).
     let Ok(watch) = build(app, id, Url::parse("about:blank").expect("about:blank parses"), None, Some(config)) else { return undo() };
-    // Claude's new tab stays in the background, like open_url's: the tab Ali looks at stays.
-    let shown = match active(app) {
+    // Claude's new tab stays in the background, like open_url's: the tab Ali looks at in that window stays.
+    let shown = match with(app, |i| i.win_of(id).and_then(|w| i.active_in(w))) {
         Some(a) if claude => show_only(app, a),
         _ => show_only(app, id),
     };
@@ -3145,7 +3283,7 @@ fn gesture_for_tests() -> bool {
 /// Hide the tab if its load failed (the chrome shows the error page there), else show it.
 fn sync_visibility(app: &AppHandle) {
     let _op = op_lock(app);
-    if let Some(id) = with(app, |i| i.active) {
+    for id in with(app, |i| i.wins.iter().filter_map(|w| w.active).collect::<Vec<u32>>()) {
         let _ = show_only(app, id);
     }
 }
@@ -3248,8 +3386,10 @@ fn show_only(app: &AppHandle, id: u32) -> Result<(), String> {
     if !with(app, |i| i.tabs.iter().find(|t| t.id == id).map(|t| t.home)).ok_or("no such tab")? {
         webview(app, id)?;
     }
-    let covered = with(app, |i| i.overlay >= OVERLAY_FULL);
-    for t in all(app) {
+    // Only the tab's own window changes; a closing window (no state left) shows nothing new.
+    let slot = with(app, |i| i.win_of(id)).ok_or("no such tab")?;
+    let covered = with(app, |i| i.win(slot).map(|w| w.overlay >= OVERLAY_FULL)).ok_or("no window")?;
+    for t in all(app).into_iter().filter(|t| t.win == slot) {
         if let Some(w) = app.get_webview(&label(t.id)) {
             let r = if t.id == id && !t.failed && !covered { w.show() } else { w.hide() };
             r.map_err(|e| e.to_string())?;
@@ -3257,11 +3397,14 @@ fn show_only(app: &AppHandle, id: u32) -> Result<(), String> {
     }
     with(app, |i| {
         let now = Instant::now();
+        let before = i.active_in(slot);
         // Idle time counts from the moment a tab stops being the active one, and from now for the new one.
-        for t in i.tabs.iter_mut().filter(|t| Some(t.id) == i.active || t.id == id) {
+        for t in i.tabs.iter_mut().filter(|t| Some(t.id) == before || t.id == id) {
             t.seen = now;
         }
-        i.active = Some(id);
+        if let Some(w) = i.win_mut(slot) {
+            w.active = Some(id);
+        }
     });
     push(app);
     Ok(())
@@ -3292,7 +3435,9 @@ pub fn session_snapshot(app: &AppHandle) -> crate::session::Session {
             }
             ts.into_iter().map(saved_addr).collect()
         },
-        active: i.active.and_then(|a| i.tabs.iter().filter(kept).position(|t| t.id == a)).unwrap_or(0),
+        // Every window's tabs, in one list (multi-window restore is P3: a restart folds them into one window);
+        // the front window's active tab.
+        active: i.key_active().and_then(|a| i.tabs.iter().filter(kept).position(|t| t.id == a)).unwrap_or(0),
         closed: i.closed.iter().map(|c| c.1.clone()).collect(),
         // Pinned tabs are always first, so a count says which ones (a local page is not saved, so not counted).
         pinned: if qol2_control("nopinsave") { 0 } else { i.tabs.iter().filter(kept).filter(|t| t.pinned).count() },
@@ -3307,13 +3452,15 @@ pub fn session_snapshot(app: &AppHandle) -> crate::session::Session {
 pub fn restore(app: &AppHandle, session: &crate::session::Session, replace: Option<(u32, String)>) -> Result<(), String> {
     let _op = op_lock(app);
     let old_closed = with(app, |i| i.closed.clone());
+    // Every saved tab comes back in the front window (multi-window restore is P3).
+    let win = crate::wins::key();
     let ids: Vec<u32> = with(app, |i| {
         session
             .tabs
             .iter()
             .map(|u| {
                 i.next += 1;
-                i.tabs.push(if u == crate::session::HOME { Tab::home(i.next) } else { Tab { url: u.clone(), target: u.clone(), lazy: true, ..Tab::blank(i.next) } });
+                i.tabs.push(if u == crate::session::HOME { Tab { win, ..Tab::home(i.next) } } else { Tab { url: u.clone(), target: u.clone(), lazy: true, win, ..Tab::blank(i.next) } });
                 i.next
             })
             .collect()
@@ -3365,16 +3512,20 @@ pub fn restore(app: &AppHandle, session: &crate::session::Session, replace: Opti
 /// full-page view (OVERLAY_FULL). 0 puts everything back. Tab webviews sit over the
 /// chrome, so without this a list in the chrome would be drawn under the page.
 /// `left` and `top` are the chrome's insets (sidebar width, toolbar + tab bar + slim bar).
-pub fn set_overlay(app: &AppHandle, px: u32, left: u32, top: u32) -> Result<(), String> {
+/// `slot`: the calling chrome's window (only its own insets change).
+pub fn set_overlay(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, px: u32, left: u32, top: u32) -> Result<(), String> {
     let _op = op_lock(app);
+    let slot = live(slot)?;
     with(app, |i| {
-        i.overlay = if px >= OVERLAY_FULL { OVERLAY_FULL } else { px.min(OVERLAY_MAX) };
-        i.left = left.min(MAX_LEFT);
+        let w = i.win_mut(slot).ok_or("no window")?;
+        w.overlay = if px >= OVERLAY_FULL { OVERLAY_FULL } else { px.min(OVERLAY_MAX) };
+        w.left = left.min(MAX_LEFT);
         // Never above the toolbar, whatever the chrome sends.
-        i.top = top.clamp(DEFAULT_TOP, MAX_TOP);
-    });
-    layout(app).map_err(|e| e.to_string())?;
-    match active(app) {
+        w.top = top.clamp(DEFAULT_TOP, MAX_TOP);
+        Ok::<(), String>(())
+    })?;
+    layout_slot(app, slot).map_err(|e| e.to_string())?;
+    match active_in(app, slot) {
         Some(id) => show_only(app, id),
         None => Ok(()),
     }
@@ -3522,6 +3673,169 @@ pub fn close(app: &AppHandle, id: u32) -> Result<(), String> {
     close_locked(app, id)
 }
 
+// ---- Move Tab to New Window (multi-window P2a) ----
+
+/// Selftest: the next move's reparent fails (once).
+#[cfg(feature = "selftest")]
+pub static MOVE_FAIL: AtomicBool = AtomicBool::new(false);
+
+pub const MOVE_SHARED: &str = "Stop sharing this tab with Claude first.";
+pub const MOVE_REFUSED: &str = "Iron cannot move this tab to a new window.";
+
+/// May tab `id` move to a new window? Its window slot, or why not. Not a tab Claude uses (agent group,
+/// a job's tab, a sidebar tab), not a hidden page, not a tab with a filled password (sealed), a hidden
+/// store or a local file. Pure on the state, so the menu can grey the item out with the same rule.
+fn movable(i: &Inner, id: u32) -> Result<u8, &'static str> {
+    let t = i.tabs.iter().find(|t| t.id == id && !t.hidden).ok_or("no such tab")?;
+    // Selftest negative control: no refusals (the MULTIWIN refusal line fails).
+    #[cfg(feature = "selftest")]
+    if std::env::var("IRON_MULTIWIN_CONTROL").is_ok_and(|v| v.split(',').any(|x| x == "movenocheck")) {
+        return Ok(t.win);
+    }
+    if t.agent || t.job != 0 || t.side != 0 {
+        return Err(MOVE_SHARED);
+    }
+    if t.sealed || t.store != 0 || t.file.is_some() {
+        return Err(MOVE_REFUSED);
+    }
+    Ok(t.win)
+}
+
+/// Can tab `id` move to a new window now (the tab menu's item)?
+pub fn can_move(app: &AppHandle, id: u32) -> bool {
+    with(app, |i| movable(i, id).is_ok())
+}
+
+/// Move Tab to New Window: a new window, the tab's own view moved into it (the same WebKit view, so its
+/// page, history and scroll stay), and the old window shows the tab next to it, as a close would. An
+/// old window left with no tab closes. The new window's slot. Not on the main thread (a window is built).
+pub fn move_to_new_window(app: &AppHandle, id: u32) -> Result<u8, String> {
+    // Checked before a window is built for nothing, and again under the operation lock.
+    with(app, |i| movable(i, id))?;
+    let real = crate::wins::real_run();
+    let to = crate::wins::new_window(app, real)?;
+    let to_c = crate::ipc_guard::Caller::from(to);
+    let moved = move_win_locked(app, id, to_c);
+    let (from, was_active) = match moved {
+        Ok(v) => v,
+        Err(e) => {
+            crate::wins::close(app, to);
+            return Err(e);
+        }
+    };
+    // A popover in the old window was about the page that just left it (site info, a picker).
+    if was_active {
+        crate::overlay::hide_for(app, crate::ipc_guard::Caller::from(from));
+    }
+    if real {
+        crate::wins::set_key(app, to);
+    }
+    Ok(to)
+}
+
+/// The move's commit on the tab state, one step under the tab lock: the refusal check, the tab into
+/// window `to` (active there, move count bumped), the old window's neighbour. (old window, was the tab
+/// its active one, the neighbour to show.)
+fn move_commit(i: &mut Inner, id: u32, to: u8) -> Result<(u8, bool, Option<u32>), &'static str> {
+    let from = movable(i, id)?;
+    let idx = i.tabs.iter().position(|t| t.id == id).ok_or("no such tab")?;
+    let shown_before = i.tabs[..idx].iter().filter(|t| !t.hidden && t.win == from).count();
+    i.tabs[idx].win = to;
+    i.tabs[idx].moves += 1;
+    if let Some(w) = i.win_mut(to) {
+        w.active = Some(id);
+    }
+    if i.active_in(from) != Some(id) {
+        return Ok((from, false, None));
+    }
+    if let Some(w) = i.win_mut(from) {
+        w.active = None;
+    }
+    // The neighbour slides into its place (close_locked's rule).
+    let shown: Vec<u32> = i.tabs.iter().filter(|t| !t.hidden && t.win == from).map(|t| t.id).collect();
+    Ok((from, true, shown.get(shown_before.min(shown.len().saturating_sub(1))).copied()))
+}
+
+/// The move itself, under the operation lock: (the old window, was the tab its active one). An old
+/// window left with no tab is closed before the lock is let go, so an open queued behind the lock is
+/// refused (its window is no longer registered) rather than adding a tab that the close then takes.
+fn move_win_locked(app: &AppHandle, id: u32, to: crate::ipc_guard::Caller) -> Result<(u8, bool), String> {
+    let _op = op_lock(app);
+    let to_slot = live(to)?;
+    let win = crate::wins::window(app, to_slot).ok_or("no window")?;
+    // The check and the commit in one step under the tab lock: a seal (seal_if_same, main thread, tab
+    // lock only) lands either before (refused) or after (the move count no longer matches its spot).
+    // From here the tab is in the new window and active there, so a tab list pushed meanwhile still
+    // counts it as shown (claude::active_is).
+    let (from, was_active, next) = with(app, |i| move_commit(i, id, to_slot)).map_err(str::to_string)?;
+    // A question bar about this tab stays in the old window: it is answered no (confirm.rs also
+    // catches a bar registered from a window read before this commit).
+    #[cfg(feature = "selftest")]
+    let keep_bar = std::env::var("IRON_MULTIWIN_CONTROL").is_ok_and(|v| v.split(',').any(|x| x == "movekeepbar"));
+    #[cfg(not(feature = "selftest"))]
+    let keep_bar = false;
+    if !keep_bar {
+        crate::confirm::tab_moved(app, id);
+    }
+    // Full screen ends for a tab that leaves its window (as a close ends it), before its view moves.
+    crate::fullscreen::tab_gone(app, id);
+    // A tab with a view takes it along (WKWebView moves between NSWindows; spike P0 (b)); a sleeping
+    // tab has none and gets one in the new window when shown.
+    // tauri 2.12.7 points the webview at `win` before it dispatches, and its runtime takes the view off
+    // the old window's list first; wry's macOS reparent itself cannot fail (addSubview). The one native
+    // failure that loses the view is a target window missing from the runtime, and `to` cannot be
+    // destroyed while this lock is held (wins::close destroys after close_win, which takes it). Any
+    // other error leaves the view where it was; the ref is pointed back below.
+    if let Some(w) = app.get_webview(&label(id)) {
+        #[cfg(feature = "selftest")]
+        let forced = MOVE_FAIL.swap(false, Ordering::SeqCst);
+        #[cfg(not(feature = "selftest"))]
+        let forced = false;
+        let r = w.hide().and_then(|_| if forced { Err(tauri::Error::FailedToReceiveMessage) } else { w.reparent(&win) });
+        if let Err(e) = r {
+            // Put it back: in its old window (Tauri's window ref too), active there again if it was.
+            with(app, |i| {
+                if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id) {
+                    t.win = from;
+                }
+                if let Some(w) = i.win_mut(to_slot) {
+                    w.active = None;
+                }
+                if was_active {
+                    if let Some(w) = i.win_mut(from) {
+                        w.active = Some(id);
+                    }
+                }
+            });
+            if let Some(old) = crate::wins::window(app, from) {
+                let _ = w.reparent(&old);
+            }
+            if was_active {
+                let _ = w.show();
+            }
+            push(app);
+            return Err(e.to_string());
+        }
+    }
+    // A tab that cannot show now (a sleeping tab whose wake failed) stays in the new window, like a
+    // switch to it would leave it.
+    if let Err(e) = show_only(app, id) {
+        eprintln!("tabs: move to a new window, showing the tab: {e}");
+    }
+    let _ = layout_slot(app, to_slot);
+    if let Some(n) = next {
+        if let Err(e) = show_only(app, n) {
+            eprintln!("tabs: move to a new window, showing the neighbour: {e}");
+        }
+    }
+    let _ = layout_slot(app, from);
+    push(app);
+    if with(app, |i| !i.tabs.iter().any(|t| !t.hidden && t.win == from)) {
+        crate::wins::close(app, from);
+    }
+    Ok((from, was_active))
+}
+
 // Needs the operation lock held.
 fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
     crate::fullscreen::tab_gone(app, id);
@@ -3535,10 +3849,13 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
             crate::shield::forget(app, &label(id));
         }
     }
-    let (mut freed, mut was_hidden, mut asked) = (None, false, false);
+    let (mut freed, mut was_hidden, mut asked, mut slot) = (None, false, false, 0);
     let next = with(app, |i| {
         let idx = i.tabs.iter().position(|t| t.id == id)?;
-        let shown_before = i.tabs[..idx].iter().filter(|t| !t.hidden).count();
+        // Everything below is within the tab's own window.
+        let win = i.tabs[idx].win;
+        slot = win;
+        let shown_before = i.tabs[..idx].iter().filter(|t| !t.hidden && t.win == win).count();
         let gone = i.tabs.remove(idx);
         // Its sidebar goes with it: tabs that shared it get their own again.
         for t in i.tabs.iter_mut().filter(|t| t.side == id) {
@@ -3561,12 +3878,15 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
             push_recent(&mut i.recent, Recent { id: gone.id, url: url.clone(), title: gone.title.clone(), from: gone.from.clone() });
             push_closed(&mut i.closed, gone.id, url, gone.from.clone());
         }
-        if i.active != Some(id) {
+        // A closing window has no state left (`close_win`): no neighbour, no Home.
+        if i.active_in(win) != Some(id) {
             return None;
         }
-        i.active = None;
-        // The tab that slides into its place, never a hidden page.
-        let shown: Vec<u32> = i.tabs.iter().filter(|t| !t.hidden).map(|t| t.id).collect();
+        if let Some(w) = i.win_mut(win) {
+            w.active = None;
+        }
+        // The tab that slides into its place in the same window, never a hidden page.
+        let shown: Vec<u32> = i.tabs.iter().filter(|t| !t.hidden && t.win == win).map(|t| t.id).collect();
         shown.get(shown_before.min(shown.len().saturating_sub(1))).copied()
     });
     if let Some(gen) = freed {
@@ -3584,7 +3904,7 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
         Some(n) => show_only(app, n),
         // The last tab closed: show the home screen, never a blank window.
         // (Closing a hidden page changes nothing on screen, so it never opens Home.)
-        None if !was_hidden && with(app, |i| i.tabs.iter().all(|t| t.hidden)) => open_home_locked(app).map(|_| ()),
+        None if !was_hidden && with(app, |i| i.win(slot).is_some() && !i.tabs.iter().any(|t| !t.hidden && t.win == slot)) => open_home_locked(app, slot).map(|_| ()),
         None => {
             push(app);
             Ok(())
@@ -3602,7 +3922,8 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
 pub fn gestured(app: &AppHandle) {
     crate::applinks::real_input();
     with(app, |i| {
-        let active = i.active;
+        // Gate (app link, gesture credit, full screen): the front window's active tab only.
+        let active = i.key_active();
         let now = Instant::now();
         i.tabs.iter_mut().filter(|t| Some(t.id) == active).for_each(|t| {
             t.touched = true;
@@ -3626,7 +3947,8 @@ fn fs_fresh(act: Option<(Instant, u32)>, commits: u32, seen: Instant, now: Insta
 /// click or key press on this page. The click is SPENT (one entry per click, like a popup).
 pub fn may_fullscreen(app: &AppHandle, id: u32, need_gesture: bool) -> bool {
     with(app, |i| {
-        let active = i.active;
+        // Gate (app link, gesture credit, full screen): the front window's active tab only.
+        let active = i.key_active();
         i.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| {
             let ok = Some(t.id) == active && !(t.agent || t.hidden || t.frozen || t.home || t.lazy) && (!need_gesture || fs_fresh(t.act, t.commits, t.seen, Instant::now()));
             if ok {
@@ -3673,7 +3995,7 @@ pub fn sleep_round(app: &AppHandle, idle: Duration, pressure: bool) -> usize {
     let min_id = SLEEP_MIN_ID.load(Ordering::SeqCst);
     #[cfg(not(feature = "selftest"))]
     let min_id = 0;
-    let found: Vec<(u32, u32)> = with(app, |i| i.tabs.iter().filter(|t| t.id >= min_id && may_sleep(t, i.active, Instant::now(), idle, pressure)).map(|t| (t.id, t.commits)).collect());
+    let found: Vec<(u32, u32)> = with(app, |i| i.tabs.iter().filter(|t| t.id >= min_id && may_sleep(t, i.shown(t.id).then_some(t.id), Instant::now(), idle, pressure)).map(|t| (t.id, t.commits)).collect());
     let mut slept = 0;
     for (id, gen) in found {
         let Ok(w) = webview(app, id) else { continue };
@@ -3725,7 +4047,7 @@ fn sleep_step(app: &AppHandle, w: &Webview, ptr: *mut std::ffi::c_void, id: u32,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(_) => return false,
     };
-    let same = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.commits == gen && may_sleep(t, i.active, Instant::now(), idle, pressure)));
+    let same = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.commits == gen && may_sleep(t, i.shown(t.id).then_some(t.id), Instant::now(), idle, pressure)));
     if !same || crate::downloads::busy(app) || !crate::mac::quiet(ptr) {
         return false;
     }
@@ -3749,10 +4071,17 @@ fn sleep_step(app: &AppHandle, w: &Webview, ptr: *mut std::ffi::c_void, id: u32,
 
 /// Open the most recently closed tab again, as a new active tab. Pop and open happen
 /// under one lock, and the entry goes back on the stack if the open fails.
+/// Reopen the last closed tab (Cmd+Shift+T) in the front window. The closed stack is one for all windows.
 pub fn reopen(app: &AppHandle) -> Result<u32, String> {
+    reopen_in(app, crate::wins::key())
+}
+
+/// The same, in window `slot` (the chrome's own window).
+pub fn reopen_in(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>) -> Result<u32, String> {
     let _op = op_lock(app);
+    let slot = live(slot)?;
     let (id, url, from) = with(app, |i| i.closed.pop()).ok_or("no closed tabs")?;
-    let r = Url::parse(&url).map_err(|e| e.to_string()).and_then(|u| open_locked(app, u, None, reopen_chain(&from, id), None));
+    let r = Url::parse(&url).map_err(|e| e.to_string()).and_then(|u| open_locked(app, u, None, reopen_chain(&from, id), None, slot));
     match &r {
         // Id 0: an entry from a restored session, which has no Home row of its own.
         Ok(_) => with(app, |i| i.recent.retain(|e| if id == 0 { e.url != url } else { e.id != id })),
@@ -3776,10 +4105,12 @@ pub fn recent(app: &AppHandle) -> Vec<Recent> {
 
 /// Open one of the home screen's closed tabs again, as a new active tab. The address was
 /// a web address when it was saved, and `open_locked` checks it again.
-pub fn reopen_recent(app: &AppHandle, id: u32) -> Result<u32, String> {
+/// `slot`: the window it opens in (the chrome's own window).
+pub fn reopen_recent(app: &AppHandle, id: u32, slot: impl Into<crate::ipc_guard::Caller>) -> Result<u32, String> {
     let _op = op_lock(app);
+    let slot = live(slot)?;
     let (url, from) = with(app, |i| i.recent.iter().find(|e| e.id == id).map(|e| (e.url.clone(), e.from.clone()))).ok_or("that tab is no longer in the list")?;
-    let opened = open_locked(app, Url::parse(&url).map_err(|e| e.to_string())?, None, reopen_chain(&from, id), None)?;
+    let opened = open_locked(app, Url::parse(&url).map_err(|e| e.to_string())?, None, reopen_chain(&from, id), None, slot)?;
     with(app, |i| {
         i.recent.retain(|e| e.id != id);
         i.closed.retain(|c| c.0 != id);
@@ -3797,13 +4128,80 @@ pub fn closed_len(app: &AppHandle) -> usize {
     with(app, |i| i.closed.len())
 }
 
+/// The front window's active tab (wins.rs KEY): "the tab Ali is using". Every gate reads this.
 fn active(app: &AppHandle) -> Option<u32> {
-    with(app, |i| i.active)
+    with(app, |i| i.key_active())
 }
 
-/// The tab the user is looking at.
+/// The tab the user is looking at: the front window's active tab.
 pub fn active_id(app: &AppHandle) -> Option<u32> {
     active(app)
+}
+
+/// Window `slot`'s active tab.
+pub fn active_in(app: &AppHandle, slot: u8) -> Option<u32> {
+    with(app, |i| i.active_in(slot))
+}
+
+/// Is tab `id` the active tab of its own window (shown in some window)? (selftest)
+#[cfg(feature = "selftest")]
+pub fn shown(app: &AppHandle, id: u32) -> bool {
+    with(app, |i| i.shown(id))
+}
+
+/// When tab `id` last got a gesture (a click or key while it was the front window's tab). Selftest.
+#[cfg(feature = "selftest")]
+pub fn act_of(app: &AppHandle, id: u32) -> Option<Instant> {
+    with(app, |i| i.tabs.iter().find(|t| t.id == id).and_then(|t| t.act.map(|a| a.0)))
+}
+
+/// The window of tab `id` (hidden pages too).
+pub fn win_of(app: &AppHandle, id: u32) -> Option<u8> {
+    with(app, |i| i.win_of(id))
+}
+
+/// Is tab `id` in window `slot`? (Chrome commands act only on their own window's tabs.)
+pub fn in_win(app: &AppHandle, id: u32, slot: u8) -> bool {
+    win_of(app, id) == Some(slot)
+}
+
+/// wins.rs built window `slot`: its tab state, empty, with the default insets.
+pub fn add_win(app: &AppHandle, slot: u8) {
+    with(app, |i| {
+        if i.win(slot).is_none() {
+            i.wins.push(Win { slot, ..Win::default() });
+        }
+    });
+}
+
+/// wins.rs could not finish building window `slot`.
+pub fn remove_win(app: &AppHandle, slot: u8) {
+    with(app, |i| i.wins.retain(|w| w.slot != slot));
+}
+
+/// Window `slot` is closing (wins.rs `close`): its state goes first, so nothing opens there any more and
+/// no close below picks a neighbour or opens Home there; then each of its tabs closes the normal way
+/// (`close_locked`: Claude's job ends, Recently Closed fills). Hidden pages that live there close too.
+pub fn close_win(app: &AppHandle, slot: u8) {
+    let _op = op_lock(app);
+    with(app, |i| i.wins.retain(|w| w.slot != slot));
+    let ids: Vec<u32> = with(app, |i| i.tabs.iter().filter(|t| t.win == slot).map(|t| t.id).collect());
+    for id in ids {
+        if let Err(e) = close_locked(app, id) {
+            eprintln!("tabs: closing window {slot}: tab {id} did not close ({e})");
+        }
+    }
+    // A tab whose normal close failed must not stay in the list with the dead slot: the next window
+    // built in that slot would adopt it. It is dropped (its view goes with the window anyway).
+    let left: Vec<u32> = with(app, |i| i.tabs.iter().filter(|t| t.win == slot).map(|t| t.id).collect());
+    for id in left {
+        if let Some(w) = app.get_webview(&format!("tab-{id}")) {
+            let _ = close_view(&w);
+        }
+        with(app, |i| i.tabs.retain(|t| t.id != id));
+        eprintln!("tabs: closing window {slot}: tab {id} dropped");
+    }
+    push(app);
 }
 
 /// Close the active tab. The active tab is read under the operation lock.
@@ -3821,7 +4219,7 @@ pub fn on_active(app: &AppHandle, f: fn(&AppHandle, u32) -> Result<(), String>) 
 /// Make the next (1) or previous (-1) tab active, wrapping around.
 pub fn step(app: &AppHandle, delta: i32) -> Result<(), String> {
     let _op = op_lock(app);
-    let s = snapshot(app);
+    let s = snapshot_win(app, crate::wins::key());
     let n = s.tabs.len() as i32;
     let at = s.tabs.iter().position(|t| Some(t.id) == s.active).ok_or("no tabs")? as i32;
     show_only(app, s.tabs[(at + delta).rem_euclid(n) as usize].id)
@@ -3831,7 +4229,9 @@ pub fn step(app: &AppHandle, delta: i32) -> Result<(), String> {
 /// pages are not in the strip and keep their own places. The session file follows the list order.
 fn move_locked(app: &AppHandle, id: u32, index: usize) -> Result<(), String> {
     with(app, |i| {
-        let shown: Vec<usize> = i.tabs.iter().enumerate().filter(|(_, t)| !t.hidden).map(|(n, _)| n).collect();
+        // Places count in the tab's own window's strip.
+        let win = i.win_of(id).ok_or("no such tab")?;
+        let shown: Vec<usize> = i.tabs.iter().enumerate().filter(|(_, t)| !t.hidden && t.win == win).map(|(n, _)| n).collect();
         let from = shown.iter().position(|&n| i.tabs[n].id == id).ok_or("no such tab")?;
         // Pinned and other tabs stay apart: a pinned tab moves only among the pinned, the rest only after them.
         let pins = shown.iter().filter(|&&n| i.tabs[n].pinned).count();
@@ -3853,7 +4253,7 @@ pub fn move_tab(app: &AppHandle, id: u32, index: usize) -> Result<(), String> {
 /// Move the active tab one place left (-1) or right (1). The ends stay put (no wrap, like Chrome).
 pub fn move_active(app: &AppHandle, delta: i32) -> Result<(), String> {
     let _op = op_lock(app);
-    let s = snapshot(app);
+    let s = snapshot_win(app, crate::wins::key());
     let at = s.tabs.iter().position(|t| Some(t.id) == s.active).ok_or("no tabs")?;
     let to = at as i32 + delta;
     if to < 0 || to >= s.tabs.len() as i32 {
@@ -3885,7 +4285,8 @@ pub fn set_pinned(app: &AppHandle, id: u32, on: bool) -> Result<(), String> {
         let at = i.tabs.iter().position(|t| t.id == id && !t.hidden).ok_or("no such tab")?;
         let mut tab = i.tabs.remove(at);
         tab.pinned = on;
-        let to = if qol2_control("nopinsort") { at } else { i.tabs.iter().position(|t| !t.hidden && !t.pinned).unwrap_or(i.tabs.len()) };
+        let win = tab.win;
+        let to = if qol2_control("nopinsort") { at } else { first_unpinned(&i.tabs, win) };
         i.tabs.insert(to, tab);
         Ok::<(), String>(())
     })?;
@@ -3953,7 +4354,8 @@ pub fn duplicate(app: &AppHandle, id: u32) -> Result<u32, String> {
                 (tab.asleep, tab.slept, tab.slept_url) = (true, Some(bytes), Some(expect));
             }
         }
-        let to = if src.pinned { i.tabs.iter().position(|t| !t.hidden && !t.pinned).unwrap_or(i.tabs.len()) } else { at + 1 };
+        tab.win = src.win;
+        let to = if src.pinned { first_unpinned(&i.tabs, src.win) } else { at + 1 };
         i.tabs.insert(to, tab);
         Some(nid)
     });
@@ -3976,7 +4378,11 @@ pub fn duplicate(app: &AppHandle, id: u32) -> Result<u32, String> {
 /// Hidden pages stay.
 pub fn close_many(app: &AppHandle, id: u32, right: bool) -> Result<usize, String> {
     let _op = op_lock(app);
-    let shown: Vec<(u32, bool)> = with(app, |i| i.tabs.iter().filter(|t| !t.hidden).map(|t| (t.id, t.pinned)).collect());
+    // Only the tab's own window's strip.
+    let shown: Vec<(u32, bool)> = with(app, |i| {
+        let win = i.win_of(id);
+        i.tabs.iter().filter(|t| !t.hidden && Some(t.win) == win).map(|t| (t.id, t.pinned)).collect()
+    });
     let at = shown.iter().position(|t| t.0 == id).ok_or("no such tab")?;
     show_only(app, id)?;
     let victims: Vec<u32> = shown.iter().enumerate().filter(|(n, t)| !t.1 && if right { (*n > at) != qol2_control("closeleft") } else { t.0 != id || qol2_control("closeself") }).map(|(_, t)| t.0).collect();
@@ -4003,7 +4409,7 @@ pub fn reload_all(app: &AppHandle) -> Result<(), String> {
 /// Make tab number `n` (0 is the first) active. `None` means the last tab.
 pub fn nth(app: &AppHandle, n: Option<usize>) -> Result<(), String> {
     let _op = op_lock(app);
-    let s = snapshot(app);
+    let s = snapshot_win(app, crate::wins::key());
     let t = match n {
         Some(n) => s.tabs.get(n),
         None => s.tabs.last(),
@@ -4081,7 +4487,8 @@ fn leave_home(app: &AppHandle, id: u32, url: Url) -> Result<(), String> {
     if !woke {
         return Err("that tab changed, try again".into());
     }
-    let shown = active(app).unwrap_or(id);
+    // The tab Ali looks at in that window stays shown.
+    let shown = with(app, |i| i.active_in(i.win_of(id).unwrap_or(0))).unwrap_or(id);
     if let Err(e) = materialize(app, id).and_then(|()| show_only(app, shown)) {
         if let Some(w) = app.get_webview(&label(id)) {
             let _ = close_view(&w);
@@ -4182,11 +4589,24 @@ pub fn crashed(app: &AppHandle, label: &str) {
 
 /// The active tab's view, if it shows a page (not home, not a failed or placeholder tab).
 fn page_view(app: &AppHandle) -> Result<Webview, String> {
-    let id = active(app).ok_or("no page")?;
-    if !with(app, |i| i.tabs.iter().any(|t| t.id == id && !t.home && !t.lazy && !t.failed && !t.hidden)) {
-        return Err("no page".into());
-    }
+    page_view_in(app, crate::wins::key().into())
+}
+
+/// The same for window `c`'s active tab (the find bar acts on its own window's page). The window is
+/// checked to be the build `c` saw in the same read of the tab list that picks the tab, so a window
+/// closed and rebuilt in the slot meanwhile gives "no page", never the new window's page.
+fn page_view_in(app: &AppHandle, c: crate::ipc_guard::Caller) -> Result<Webview, String> {
+    let id = with(app, |i| {
+        let id = i.active_in(c.slot).filter(|_| crate::ipc_guard::current(c))?;
+        i.tabs.iter().any(|t| t.id == id && !t.home && !t.lazy && !t.failed && !t.hidden).then_some(id)
+    })
+    .ok_or("no page")?;
     webview(app, id)
+}
+
+/// Window `c`'s active tab, if `c` is still the window open in its slot (one read of the tab list).
+pub fn active_of(app: &AppHandle, c: crate::ipc_guard::Caller) -> Option<u32> {
+    with(app, |i| i.active_in(c.slot).filter(|_| crate::ipc_guard::current(c)))
 }
 
 /// The answer to a find: a match was found, which one the page is on (1 based, 0 if unknown) and how
@@ -4199,19 +4619,22 @@ pub struct FindOut {
 }
 
 /// Find `text` in the active page (WKWebView's own search). Ok(true) if found.
-/// Empty text clears the highlight. `backwards` searches up from the current match.
+/// Empty text clears the highlight. `backwards` searches up from the current match. (Selftest; the
+/// find bar and the menu name their window through `find_counted`.)
+#[cfg(feature = "selftest")]
 pub fn find(app: &AppHandle, text: &str, backwards: bool) -> Result<bool, String> {
-    find_counted(app, text, backwards, false).map(|o| o.found)
+    find_counted(app, crate::wins::key().into(), text, backwards, false).map(|o| o.found)
 }
 
 /// `find`, and with `count` the match number and the total ("3 of 12" in the find bar).
 #[cfg(target_os = "macos")]
-pub fn find_counted(app: &AppHandle, text: &str, backwards: bool, count: bool) -> Result<FindOut, String> {
+/// In window `slot` (the find bar's own window; the menu's Find Next uses the front window).
+pub fn find_counted(app: &AppHandle, c: crate::ipc_guard::Caller, text: &str, backwards: bool, count: bool) -> Result<FindOut, String> {
     let text = cap(text, MAX_FIND);
     if !text.is_empty() {
         *LAST_FIND.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
     }
-    let w = page_view(app)?;
+    let w = page_view_in(app, c)?;
     let (tx, rx) = std::sync::mpsc::channel();
     w.with_webview(move |pw| crate::mac::find(pw.inner(), &text, backwards, count, move |found, index, total| {
         let _ = tx.send(FindOut { found, index, total });
@@ -4220,7 +4643,7 @@ pub fn find_counted(app: &AppHandle, text: &str, backwards: bool, count: bool) -
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn find_counted(_: &AppHandle, _: &str, _: bool, _: bool) -> Result<FindOut, String> {
+pub fn find_counted(_: &AppHandle, _: crate::ipc_guard::Caller, _: &str, _: bool, _: bool) -> Result<FindOut, String> {
     Err("Not available on Windows yet.".into())
 }
 
@@ -4255,10 +4678,12 @@ pub fn last_find() -> String {
 }
 
 /// Close the find bar's search: clear the highlight and give the keyboard back to the page.
-pub fn find_close(app: &AppHandle) -> Result<(), String> {
-    let _ = find(app, "", false);
-    // The chrome held the keyboard (the bar's field): the page takes it back.
-    if let Some(id) = active(app) {
+/// The find bar of window `slot` closed: its page's highlight goes.
+pub fn find_close(app: &AppHandle, c: crate::ipc_guard::Caller) -> Result<(), String> {
+    let _ = find_counted(app, c, "", false, false);
+    // The chrome held the keyboard (the bar's field): the page takes it back (front window only, so a
+    // background window never takes the keyboard).
+    if let Some(id) = active_of(app, c) {
         focus_page(app, id);
     }
     Ok(())
@@ -4389,7 +4814,7 @@ fn reader_notice(app: &AppHandle, text: &'static str) {
 #[cfg(target_os = "macos")]
 pub fn reader_toggle(app: &AppHandle, want: Option<u32>) -> Result<(), String> {
     let (opener, is_reader, url, before) = with(app, |i| {
-        let a = i.active?;
+        let a = i.key_active()?;
         let t = i.tabs.iter().find(|t| t.id == a && want.is_none_or(|w| w == a) && !t.home && !t.lazy && !t.failed && !t.hidden)?;
         Some((a, t.reader == 2, t.url.clone(), t.commits))
     })
@@ -4435,7 +4860,7 @@ pub fn open_reader(app: &AppHandle, opener: u32, seen: u32, url: &str, json: &st
 /// (None: the shown one). False if that tab is no reader view. Safe on the main thread (the work runs on another one).
 #[cfg(target_os = "macos")]
 pub fn reader_leave(app: &AppHandle, only: Option<u32>) -> bool {
-    let Some((id, of)) = with(app, |i| i.active.and_then(|a| i.tabs.iter().find(|t| t.id == a && t.reader == 2 && only.is_none_or(|o| o == a)).map(|t| (t.id, t.reader_of)))) else { return false };
+    let Some((id, of)) = with(app, |i| i.key_active().and_then(|a| i.tabs.iter().find(|t| t.id == a && t.reader == 2 && only.is_none_or(|o| o == a)).map(|t| (t.id, t.reader_of)))) else { return false };
     let app = app.clone();
     std::thread::spawn(move || {
         let _op = op_lock(&app);
@@ -4457,7 +4882,7 @@ pub fn reader_leave(app: &AppHandle, only: Option<u32>) -> bool {
 /// Esc stops that load and the reader stays; else it leaves. Decided off the main thread.
 #[cfg(target_os = "macos")]
 pub fn reader_esc(app: &AppHandle) -> bool {
-    let Some(id) = with(app, |i| i.active.filter(|a| i.tabs.iter().any(|t| t.id == *a && t.reader == 2))) else { return false };
+    let Some(id) = with(app, |i| i.key_active().filter(|a| i.tabs.iter().any(|t| t.id == *a && t.reader == 2))) else { return false };
     let app = app.clone();
     std::thread::spawn(move || {
         if webview(&app, id).ok().and_then(|w| loading(&w)) == Some(true) {
@@ -4979,9 +5404,9 @@ mod tests {
         let with_token = |at: Instant, commits: u32| {
             let mut t = claude(1);
             t.claude_act = Some((at, commits, seen));
-            Inner { tabs: vec![t], active: Some(1), next: 1, ..Default::default() }
+            Inner { tabs: vec![t], wins: vec![super::Win { slot: 1, active: Some(1), ..Default::default() }], next: 1, ..Default::default() }
         };
-        let mut none = Inner { tabs: vec![claude(1)], active: Some(1), next: 1, ..Default::default() };
+        let mut none = Inner { tabs: vec![claude(1)], wins: vec![super::Win { slot: 1, active: Some(1), ..Default::default() }], next: 1, ..Default::default() };
         assert_eq!(claude_popup(&mut none, 1, &url, true, now), Err("refused: no click by Claude"));
         let mut old = with_token(now - ACTIVATION - Duration::from_millis(1), 2);
         assert!(claude_popup(&mut old, 1, &url, true, now).unwrap_err().contains("too old"));
@@ -5001,23 +5426,43 @@ mod tests {
         assert_eq!(claude_popup(&mut good, 1, &url, true, now), Err("refused: no click by Claude"));
     }
 
+    // P2a fix round 1: a fill spot taken before a move never matches after it, even when the tab is back
+    // in front (moved out and back); the refusal check is part of the same commit.
+    #[test]
+    fn a_move_changes_the_fill_spot() {
+        use super::{move_commit, spot_of, Inner, Tab, Win, MOVE_REFUSED};
+        let page = |id: u32| Tab { url: format!("https://example.com/{id}"), commits: 1, loaded: true, ..Tab::blank(id) };
+        let mut i = Inner { tabs: vec![page(1), page(2)], wins: vec![Win { slot: 1, active: Some(1), ..Default::default() }, Win { slot: 2, ..Default::default() }], ..Default::default() };
+        let before = spot_of(&i, 1, None).unwrap();
+        assert_eq!(move_commit(&mut i, 1, 2), Ok((1, true, Some(2))), "window 1 shows its neighbour");
+        assert_eq!((i.win(2).and_then(|w| w.active), i.tabs[0].win), (Some(1), 2), "active in its new window at once");
+        assert_eq!(move_commit(&mut i, 1, 1), Ok((2, true, None)));
+        i.win_mut(1).unwrap().active = Some(1);
+        let after = spot_of(&i, 1, None).unwrap();
+        assert_eq!((after.id, &after.url, after.commits), (before.id, &before.url, before.commits), "only the move count differs");
+        assert_ne!(after, before, "a spot from before the move does not match");
+        i.tabs[1].sealed = true;
+        assert_eq!(move_commit(&mut i, 2, 2), Err(MOVE_REFUSED), "a sealed tab is refused in the commit itself");
+        assert_eq!(i.tabs[1].win, 1);
+    }
+
     #[test]
     fn fill_spot_rules() {
         use super::{spot_of, FillSpot, Inner, Tab, FILL_CLAUDE, FILL_NOT_HERE};
         let page = |id: u32| Tab { url: format!("https://example.com/{id}"), commits: 1, loaded: true, ..Tab::blank(id) };
-        let mut i = Inner { tabs: vec![page(1), page(2)], active: Some(1), ..Default::default() };
+        let mut i = Inner { tabs: vec![page(1), page(2)], wins: vec![super::Win { slot: 1, active: Some(1), ..Default::default() }], ..Default::default() };
         let spot = spot_of(&i, 1, None).unwrap();
-        assert_eq!(spot, FillSpot { id: 1, url: "https://example.com/1".into(), commits: 1 });
+        assert_eq!(spot, FillSpot { id: 1, url: "https://example.com/1".into(), commits: 1, moves: 0 });
         assert_eq!(spot_of(&i, 2, None), Err(FILL_NOT_HERE), "not the active tab");
         assert_eq!(spot_of(&i, 3, None), Err(FILL_NOT_HERE), "no such tab");
         assert_eq!(spot_of(&i, 1, Some(1)), Err(FILL_CLAUDE), "a Claude answer runs on it");
         for f in [|t: &mut Tab| t.agent = true, |t: &mut Tab| t.job = 4, |t: &mut Tab| t.hidden = true] {
-            let mut j = Inner { tabs: vec![page(1)], active: Some(1), ..Default::default() };
+            let mut j = Inner { tabs: vec![page(1)], wins: vec![super::Win { slot: 1, active: Some(1), ..Default::default() }], ..Default::default() };
             f(&mut j.tabs[0]);
             assert_eq!(spot_of(&j, 1, None), Err(FILL_CLAUDE));
         }
         for f in [|t: &mut Tab| t.home = true, |t: &mut Tab| t.lazy = true, |t: &mut Tab| t.failed = true, |t: &mut Tab| t.url.clear()] {
-            let mut j = Inner { tabs: vec![page(1)], active: Some(1), ..Default::default() };
+            let mut j = Inner { tabs: vec![page(1)], wins: vec![super::Win { slot: 1, active: Some(1), ..Default::default() }], ..Default::default() };
             f(&mut j.tabs[0]);
             assert_eq!(spot_of(&j, 1, None), Err(FILL_NOT_HERE));
         }
@@ -5026,6 +5471,32 @@ mod tests {
         assert_eq!(spot_of(&i, 1, None).as_ref(), Ok(&spot));
         i.tabs[0].commits = 2;
         assert_ne!(spot_of(&i, 1, None).as_ref(), Ok(&spot));
+    }
+
+    // Multi-window P1: "active" for a gate is the FRONT window's active tab (KEY, 1 in unit tests). A
+    // tab that is active in a background window is shown there, but no gate takes it.
+    #[test]
+    fn gates_read_the_front_window_only() {
+        use super::{after_opener, first_unpinned, spot_of, Inner, Tab, Win, FILL_NOT_HERE};
+        let page = |id: u32, win: u8| Tab { url: format!("https://example.com/{id}"), commits: 1, loaded: true, win, ..Tab::blank(id) };
+        let w = |slot: u8, active: u32| Win { slot, active: Some(active), ..Default::default() };
+        let i = Inner { tabs: vec![page(1, 1), page(2, 2), page(3, 2)], wins: vec![w(1, 1), w(2, 2)], ..Default::default() };
+        assert_eq!(crate::wins::key(), 1);
+        assert_eq!(i.key_active(), Some(1));
+        assert!(i.shown(1) && i.shown(2) && !i.shown(3), "each window shows its own active tab");
+        assert!(spot_of(&i, 1, None).is_ok());
+        assert_eq!(spot_of(&i, 2, None), Err(FILL_NOT_HERE), "active in window 2, which is not in front");
+        assert_eq!((i.win_of(3), i.win_of(9)), (Some(2), None));
+        // No state for a window: nothing is active there.
+        assert_eq!(i.active_in(5), None);
+        // Places count within one window: window 1's pinned group ends at its own first unpinned tab,
+        // even when window 2's unpinned tabs come first in the list.
+        let pinned = |id: u32, win: u8| Tab { pinned: true, ..page(id, win) };
+        let tabs = vec![page(10, 2), pinned(11, 1), page(12, 1)];
+        assert_eq!(first_unpinned(&tabs, 1), 2);
+        assert_eq!(first_unpinned(&tabs, 2), 0);
+        assert_eq!(first_unpinned(&tabs, 3), 3, "no such window: the end");
+        assert_eq!(after_opener(&tabs, 11), 2, "a pinned opener's tab goes after its own window's pins");
     }
 
     #[test]

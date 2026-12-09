@@ -46,17 +46,17 @@ impl Run {
 
     fn bm_inset(&self) -> Result<String, String> {
         self.bm_set(false)?;
-        let base = crate::tabs::inset_top(&self.app);
+        let base = crate::tabs::inset_top(&self.app, 1);
         self.bm_set(true)?;
-        if !wait(|| crate::tabs::inset_top(&self.app) == base + 28.0) {
-            return Err(format!("inset {} with the bar on, expected {}", crate::tabs::inset_top(&self.app), base + 28.0));
+        if !wait(|| crate::tabs::inset_top(&self.app, 1) == base + 28.0) {
+            return Err(format!("inset {} with the bar on, expected {}", crate::tabs::inset_top(&self.app, 1), base + 28.0));
         }
         if !wait(|| self.chrome_read("document.querySelector('.bmbar') ? '1' : '0'").is_ok_and(|s| s == "1")) {
             return Err("the bar is not in the chrome".into());
         }
         self.bm_set(false)?;
-        if !wait(|| crate::tabs::inset_top(&self.app) == base) {
-            return Err(format!("inset {} after off, expected {base}", crate::tabs::inset_top(&self.app)));
+        if !wait(|| crate::tabs::inset_top(&self.app, 1) == base) {
+            return Err(format!("inset {} after off, expected {base}", crate::tabs::inset_top(&self.app, 1)));
         }
         Ok(format!("inset {base} off, {} on, back to {base}", base + 28.0))
     }
@@ -86,7 +86,7 @@ impl Run {
                 return Err(format!("plain click: tab a at {:?}, {} tabs (was {before})", tabs::url_of(&self.app, a), tabs::snapshot(&self.app).tabs.len()));
             }
             // Unknown ids are refused for open and for the menu (the menu is refused before it would pop).
-            if crate::open_bookmark(&self.app, 999_999, &u1).is_ok() || crate::menu::bookmark_popup(&self.app, 999_999, &u1, 1.0, 1.0).is_ok() || crate::open_bookmark(&self.app, 0, &u1).is_ok() {
+            if crate::open_bookmark(&self.app, 1, 999_999, &u1).is_ok() || crate::menu::bookmark_popup(&self.app, 1, 999_999, &u1, 1.0, 1.0).is_ok() || crate::open_bookmark(&self.app, 1, 0, &u1).is_ok() {
                 return Err("an unknown bookmark id was accepted by open or by the menu".into());
             }
             // A link tab opened from a first: a bookmark tab goes right after a, in front of it (not after
@@ -167,7 +167,7 @@ impl Run {
             // A removed id is refused for open, for the menu and for a menu event armed before the removal.
             let n = order().len();
             let seq = crate::menu::arm_bookmark_popup(ids.0, &u1);
-            if crate::open_bookmark(&self.app, ids.0, &u1).is_ok() || crate::menu::bookmark_popup(&self.app, ids.0, &u1, 1.0, 1.0).is_ok() || crate::menu::run(&self.app, &format!("bmact:{seq}:{}:open", ids.0)).is_ok() || order().len() != n {
+            if crate::open_bookmark(&self.app, 1, ids.0, &u1).is_ok() || crate::menu::bookmark_popup(&self.app, 1, ids.0, &u1, 1.0, 1.0).is_ok() || crate::menu::run(&self.app, &format!("bmact:{seq}:{}:open", ids.0)).is_ok() || order().len() != n {
                 return Err("a removed bookmark was opened or got a menu".into());
             }
             // An id that now names another address (a reused id) is refused for open, for the menu and for a menu event.
@@ -178,7 +178,7 @@ impl Run {
                     return Err(format!("a menu {act} on an id with the wrong address was accepted"));
                 }
             }
-            if crate::open_bookmark(&self.app, ids.1, &u1).is_ok() || crate::menu::bookmark_popup(&self.app, ids.1, &u1, 1.0, 1.0).is_ok() || order().len() != n || !db.run(crate::bookmarks::list)?.iter().any(|b| b.id == ids.1) {
+            if crate::open_bookmark(&self.app, 1, ids.1, &u1).is_ok() || crate::menu::bookmark_popup(&self.app, 1, ids.1, &u1, 1.0, 1.0).is_ok() || order().len() != n || !db.run(crate::bookmarks::list)?.iter().any(|b| b.id == ids.1) {
                 return Err("an id with the wrong address was opened, got a menu or was removed".into());
             }
             // A pinned active tab: the bookmark tab lands after the whole pinned group, the pinned count is unchanged.
@@ -188,7 +188,7 @@ impl Run {
             let pinned_before = pins();
             let n = order().len();
             let pin_result = (|| {
-                crate::open_bookmark(&self.app, ids.1, &u2)?;
+                crate::open_bookmark(&self.app, 1, ids.1, &u2)?;
                 if !wait(|| order().len() == n + 1) {
                     return Err("the bookmark tab did not open from a pinned tab".to_string());
                 }

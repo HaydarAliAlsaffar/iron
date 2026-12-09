@@ -10,7 +10,7 @@ const BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// A short line for the chrome's note strip.
 fn say(app: &AppHandle, text: String) {
-    let _ = tauri::Emitter::emit_to(app, crate::ipc_guard::CHROME, "note", text);
+    crate::ipc_guard::emit_key(app, "note", text);
 }
 
 /// Every open web tab goes into ONE new top-level folder named with today's date (a taken name gets " (2)").

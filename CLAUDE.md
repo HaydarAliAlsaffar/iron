@@ -4,7 +4,7 @@
 - Platforms: macOS and Windows, one codebase.
 - Stack: Tauri 2. Rust core, Svelte + TypeScript UI.
 - Engine: WKWebView on Mac, WebView2 on Windows.
-- Tabs: Tauri child webviews in one window (unstable feature).
+- Tabs: Tauri child webviews in up to 8 windows (unstable feature). Ali approved multi-window on 03/12/26; it was one window before.
 - Ad blocking: adblock-rust + uBlock Origin and EasyList lists + scriptlets injected at page start.
 - Claude sidebar: spawn `claude -p`. No API key.
 - Agent control: MCP server on a private Unix socket, bridged with /usr/bin/nc. No port, no token.

@@ -153,7 +153,7 @@ impl Run {
             let outer = self.bf_make(&["Bmf Drop"], &[(&u2, "Outer two")])?[0];
             let f = self.bf_folder("Bmf Drop").ok_or("no folder")?;
             // A folder that is gone, or has another name, gets no dropdown (and no native menu is built).
-            if crate::menu::arm_folder_popup(&self.app, 999_999, "Bmf Drop").is_ok() || crate::menu::arm_folder_popup(&self.app, f.id, "Bmf Other").is_ok() || crate::menu::folder_popup(&self.app, f.id, "Bmf Drop", f64::NAN, 1.0).is_ok() {
+            if crate::menu::arm_folder_popup(&self.app, 999_999, "Bmf Drop").is_ok() || crate::menu::arm_folder_popup(&self.app, f.id, "Bmf Other").is_ok() || crate::menu::folder_popup(&self.app, 1, f.id, "Bmf Drop", f64::NAN, 1.0).is_ok() {
                 return Err("a dropdown was made for a missing folder, a wrong name or a bad position".into());
             }
             // The nested bookmark opens in the current tab, through the chrome, as a bar click does.

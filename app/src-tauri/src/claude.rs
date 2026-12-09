@@ -929,11 +929,11 @@ pub fn page_changed(label: &str) {
     stop(|j| !j.agent && j.tab == label, CHANGED);
 }
 
-/// The active tab is now `active` (tabs.rs, with every tab list update). A question about any other
-/// tab stops: an answer belongs to the tab you are looking at. An agent job goes on.
-pub fn active_is(active: Option<u32>) {
-    let label = active.map(|a| format!("tab-{a}"));
-    stop(|j| !j.agent && label.as_deref() != Some(j.tab.as_str()), CHANGED);
+/// The tabs on screen now, one per window (tabs.rs, with every tab list update). A question about a
+/// tab no window shows stops: an answer belongs to a tab you are looking at. Switching to another window
+/// keeps it (its tab is still shown there). An agent job goes on.
+pub fn active_is(shown: &[u32]) {
+    stop(|j| !j.agent && !shown.iter().any(|a| format!("tab-{a}") == j.tab), CHANGED);
 }
 
 /// What the chrome needs to show a job it did not start (after a chrome reload): is a request

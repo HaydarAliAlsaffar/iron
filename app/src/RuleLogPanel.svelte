@@ -2,7 +2,7 @@
   // What Iron did on the page in the active tab, as logged by Rust. Only facts Rust knows: rules
   // applied and video stalls. Hosts and notes come from Rust, never from the page. Shown as text only.
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { listen } from './events';
 
   type Entry = { id: number; kind: 'scriptlet' | 'hide' | 'watchdog'; host: string; detail: string; can_allow: boolean };
   let { tab }: { tab: number | null } = $props();

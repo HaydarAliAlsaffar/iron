@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager, Webview};
+use tauri::{AppHandle, Manager, Webview};
 
 use crate::db::{DataDir, Db};
 use crate::sync::{self, DirFolder, Env, Status};
@@ -172,7 +172,7 @@ fn run(app: &AppHandle, approve: Option<String>) {
     set_status(app, s.clone());
     match s {
         Status::NeedsCheck if !CHECK_SHOWN.swap(true, Ordering::SeqCst) => {
-            let _ = app.emit_to(crate::ipc_guard::CHROME, "show-sync-check", ());
+            crate::ipc_guard::emit_key(app, "show-sync-check", ());
         }
         // Also after an Apply: a held join still here means the set changed, so ask again.
         Status::Held(n, of, d) if !HELD_REFUSED.load(Ordering::SeqCst) => {
@@ -253,7 +253,7 @@ pub fn on_menu(app: &AppHandle, id: &str) {
             send(Msg::Tick);
         }
         MENU_CHECK => {
-            let _ = app.emit_to(crate::ipc_guard::CHROME, "show-sync-check", ());
+            crate::ipc_guard::emit_key(app, "show-sync-check", ());
         }
         MENU_COMPACT => compact(app),
         _ => {}

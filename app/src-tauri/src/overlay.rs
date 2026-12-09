@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use tauri::webview::{NewWindowResponse, PermissionResponse, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl};
 
-use crate::ipc_guard::{self, CHROME, OVERLAY};
+use crate::ipc_guard::{self, OVERLAY};
 
 /// The popover's width in the page (Popover.svelte uses the same numbers).
 pub const W: f64 = 300.0;
@@ -107,9 +107,11 @@ struct St {
     want: bool,
     /// Moved into the window.
     on: bool,
+    /// The window it is for (multi-window): it opens there, and its close goes to that window's chrome.
+    slot: u8,
 }
 
-static ST: Mutex<St> = Mutex::new(St { spec: None, kind: None, pos: (0.0, 0.0), focus: false, page_closes: false, want: false, on: false });
+static ST: Mutex<St> = Mutex::new(St { spec: None, kind: None, pos: (0.0, 0.0), focus: false, page_closes: false, want: false, on: false, slot: 1 });
 static BUILD: Mutex<()> = Mutex::new(());
 
 fn st() -> std::sync::MutexGuard<'static, St> {
@@ -117,12 +119,12 @@ fn st() -> std::sync::MutexGuard<'static, St> {
 }
 
 /// Make the view if it does not exist yet. It loads Iron's own files only.
-fn ensure(app: &AppHandle) -> Result<(), String> {
+fn ensure(app: &AppHandle, slot: u8) -> Result<(), String> {
     let _one = BUILD.lock().unwrap_or_else(|e| e.into_inner());
     if app.get_webview(OVERLAY).is_some() {
         return Ok(());
     }
-    let win = app.get_window("main").ok_or("no main window")?;
+    let win = crate::wins::window(app, slot).ok_or("no window")?;
     let origins = ipc_guard::app_origins(app);
     let b = WebviewBuilder::new(OVERLAY, WebviewUrl::App("index.html".into()))
         .transparent(true)
@@ -151,18 +153,32 @@ pub fn siteinfo_tab() -> Option<u32> {
     s.spec.as_ref()?.get("tab")?.as_u64().and_then(|t| u32::try_from(t).ok())
 }
 
-/// Open or update the popover. It moves into the window once the page has laid out and sent its
-/// height (`size`), so it never shows at the wrong size.
-pub fn show(app: &AppHandle, spec: Spec) -> Result<u64, String> {
+/// Open or update the popover in window `slot` (the asking chrome's, or the tab's for Rust's own). It
+/// moves into the window once the page has laid out and sent its height (`size`), so it never shows at
+/// the wrong size.
+/// `win` carries the build generation the caller saw: a slot reused by a new window is refused.
+pub fn show(app: &AppHandle, spec: Spec, win: impl Into<ipc_guard::Caller>) -> Result<u64, String> {
     check(&spec)?;
-    ensure(app)?;
+    let c = win.into();
+    if !ipc_guard::current(c) {
+        return Err("no window".into());
+    }
+    let slot = c.slot;
+    ensure(app, slot)?;
     let mut json = serde_json::to_value(&spec).map_err(|e| e.to_string())?;
     let (x, y) = origin(&spec);
-    let (on, gen) = {
+    let (on, moved, gen) = {
         let mut s = st();
-        if !s.want || s.kind != Some(spec.kind) {
+        // Checked again under the popover's lock: the window may have closed since.
+        if !ipc_guard::current(c) {
+            return Err("no window".into());
+        }
+        // Another window, or a different kind, is a new opening.
+        if !s.want || s.kind != Some(spec.kind) || s.slot != slot {
             GEN.fetch_add(1, Ordering::SeqCst);
         }
+        let moved = s.slot != slot;
+        s.slot = slot;
         let gen = generation();
         json["gen"] = gen.into();
         s.kind = Some(spec.kind);
@@ -171,12 +187,15 @@ pub fn show(app: &AppHandle, spec: Spec) -> Result<u64, String> {
         s.focus = spec.kind.takes_focus();
         s.page_closes = spec.kind.closes_on_page_click();
         s.want = true;
-        (s.on, gen)
+        (s.on, moved, gen)
     };
     let _ = app.emit_to(OVERLAY, "overlay-state", json);
     if on {
         if let Some(v) = app.get_webview(OVERLAY) {
             let _ = v.set_position(LogicalPosition::new(x, y));
+        }
+        if moved {
+            raise(app);
         }
     }
     Ok(gen)
@@ -209,31 +228,77 @@ pub fn size(app: &AppHandle, h: f64) -> Result<(), String> {
 
 /// Above every tab. Tabs made later sit on top of it, so `tabs.rs` calls this after each one.
 /// Putting the view back into its own window moves it to the front (wry adds it as the last subview).
+/// Multi-window: it goes into the window it is for (St.slot), which may differ from where it was.
 pub fn raise(app: &AppHandle) {
-    if !st().on {
+    let slot = {
+        let s = st();
+        if !s.on {
+            return;
+        }
+        s.slot
+    };
+    if let (Some(v), Some(w)) = (app.get_webview(OVERLAY), crate::wins::window(app, slot)) {
+        let _ = v.reparent(&w);
+    }
+}
+
+/// Window `slot` is about to be destroyed (wins::close, main thread). If the popover is for it, it
+/// closes; and if its view sits in that window, it moves (parked) into another open window, so it is
+/// not destroyed with it.
+pub fn window_closing(app: &AppHandle, slot: u8) {
+    let mine = {
+        let s = st();
+        s.slot == slot && s.want
+    };
+    if mine {
+        hide(app); // its chrome is gone already, so no overlay-close goes out
+    }
+    let Some(v) = app.get_webview(OVERLAY) else { return };
+    if crate::wins::slot_of(&v) != Some(slot) {
         return;
     }
-    if let (Some(v), Some(w)) = (app.get_webview(OVERLAY), app.get_window("main")) {
+    let to = {
+        // Only a popover that was for the closing window changes window. One for another open window
+        // keeps it, and the view goes there.
+        let mut s = st();
+        let to = if s.slot != slot && ipc_guard::is_built(s.slot) { Some(s.slot) } else { ipc_guard::slots().into_iter().find(|&x| x != slot) };
+        if let (Some(t), true) = (to, s.slot == slot) {
+            s.slot = t;
+        }
+        to
+    };
+    let Some(to) = to else { return };
+    if let Some(w) = crate::wins::window(app, to) {
+        let _ = v.set_position(LogicalPosition::new(PARKED, 0.0));
         let _ = v.reparent(&w);
+    }
+}
+
+/// A chrome puts its popover away: only if the popover is for that chrome's window (another window's
+/// chrome must not close a popover it did not open).
+pub fn hide_for(app: &AppHandle, c: crate::ipc_guard::Caller) {
+    if crate::ipc_guard::current(c) && st().slot == c.slot {
+        hide(app);
     }
 }
 
 /// Put it away. If the keyboard is still in it (Ali did not click the page), the chrome gets it back.
 pub fn hide(app: &AppHandle) {
-    {
+    let slot = {
         let mut s = st();
         s.want = false;
         s.on = false;
         s.spec = None;
         s.kind = None;
-    }
+        s.slot
+    };
     let Some(v) = app.get_webview(OVERLAY) else { return };
     #[cfg(target_os = "macos")]
     {
         let handle = app.clone();
         let _ = v.with_webview(move |pw| {
             if crate::mac::holds_focus(pw.inner()) {
-                if let Some(c) = handle.get_webview(CHROME) {
+                if let Some(c) = crate::wins::chrome(&handle, slot) {
                     let _ = c.set_focus();
                 }
             }
@@ -246,16 +311,17 @@ pub fn hide(app: &AppHandle) {
 /// The popover closed itself: put it away and tell the chrome (which owns what is open). `gen` is the
 /// opening the closer saw; if a newer popover is open by now, nothing happens.
 pub fn close(app: &AppHandle, refocus: bool, gen: u64) {
-    {
+    let slot = {
         // Decided and put away under one lock, so a newer `show` cannot slip in between.
         let mut s = st();
         if gen != generation() || !s.want {
             return;
         }
         s.want = false;
-    }
+        s.slot
+    };
     hide(app);
-    let _ = app.emit_to(CHROME, "overlay-close", serde_json::json!({ "refocus": refocus, "gen": gen }));
+    ipc_guard::emit_win(app, slot, "overlay-close", serde_json::json!({ "refocus": refocus, "gen": gen }));
 }
 
 /// Keep popover `gen` on screen through clicks on the page (fullscreen.rs: its notice must stay its
@@ -281,6 +347,19 @@ pub fn page_pressed(app: &AppHandle, gen: u64) {
     if closes {
         close(app, false, gen);
     }
+}
+
+/// The window the popover is for (selftest).
+#[cfg(feature = "selftest")]
+pub fn slot_for_test() -> u8 {
+    st().slot
+}
+
+/// Selftest seam: say the popover is for window `slot` without moving its view (the state a show for
+/// another window is in before the page reports its height).
+#[cfg(feature = "selftest")]
+pub fn set_slot_for_test(slot: u8) {
+    st().slot = slot;
 }
 
 /// Is a popover on screen? (selftest)

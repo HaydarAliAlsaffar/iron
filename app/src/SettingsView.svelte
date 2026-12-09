@@ -3,7 +3,7 @@
   // what Rust says is now true, so this pane and the menu never disagree.
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
-  import { listen } from '@tauri-apps/api/event';
+  import { listen } from './events';
 
   type S = { dark: boolean; sleep?: boolean; ask?: boolean; suggest?: 'ask' | 'on' | 'off'; bmbar: boolean; pinch?: boolean };
   const ROWS = [
