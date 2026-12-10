@@ -7282,7 +7282,7 @@ impl Run {
         self.report("cic dev: no recorder in any tab until a tool asks; the first read starts it and lists nothing from before; page loads cost the same (capalways fails it)", r);
         self.dev_close(&mut made);
         let r = self.dev_js_ask(&mut made);
-        self.report("cic dev: javascript_tool asks with the code on its own line, runs once in the page's world and gives the last expression; no second ask on that act site; Deny runs nothing; an ask site and a filled password page ask every time (jsnoask fails it)", r);
+        self.report("cic dev: javascript_tool runs with no bar on a plain page, once in the page's world, and gives the last expression; a payment page, an ask site and a filled password page ask every time with the whole code; Deny runs nothing (jsnoask fails it; jsnopay fails it: no payment look asks everywhere)", r);
         self.dev_close(&mut made);
         let r = self.dev_js_timeout(&mut made);
         self.report("cic dev: a script that runs past 10 s gets the time-out answer (nowait fails it)", r);
@@ -7857,26 +7857,33 @@ impl Run {
         let runs = channel::PAGE_RUNS.load(Ordering::SeqCst);
         // Two statements, no `return`: the first body does not compile (its probe fails), the second
         // compiles (its probe returns first) and runs once.
+        // Ali, 10/12/26: a plain page runs scripts with no bar.
         let code = "window.__n=(window.__n||0)+1; [window.__n, typeof PAGEVAR, typeof __ironCap].join(',')";
-        let rx = self.dev_bg("javascript_tool", Self::js(a, code), seen);
-        let (id, b, _, t) = self.shown().map_err(|e| format!("did not ask: {e}"))?;
-        let v = confirm::head().ok_or("no bar")?;
-        if v.action != "run a script" || !v.label.contains("window.__n=") || v.reason != crate::agent_tools::JS_SITE {
-            self.press_deny(id)?;
-            return Err(format!("the bar said {:?} / {:?} / {:?}", v.action, v.reason, v.label));
-        }
-        self.armed(t);
-        let (x, y) = mid(&b, "allow");
-        click_at(x, y);
-        let r = rx.recv_timeout(Duration::from_secs(20)).map_err(|e| format!("no reply: {e}"))?;
+        let (asked0, r) = self.dev_call("javascript_tool", Self::js(a, code), seen, false)?;
         let (ran, real) = (channel::PAGE_CALLS.load(Ordering::SeqCst) - calls, channel::PAGE_RUNS.load(Ordering::SeqCst) - runs);
         println!("INFO cic dev: two statements took {ran} page calls ({real} real runs); reply {:.200}", r.text);
-        if r.error || Self::text_of(&r.text) != "1,string,undefined" || ran != 3 || real != 1 {
-            return Err(format!("first script: error {}, {ran} page calls, {real} runs, {:.300}", r.error, r.text));
+        if asked0 || r.error || Self::text_of(&r.text) != "1,string,undefined" || ran != 3 || real != 1 {
+            return Err(format!("first script: asked {asked0}, error {}, {ran} page calls, {real} runs, {:.300}", r.error, r.text));
         }
         let (asked, e, t2) = self.dev_js(a, "document.title", seen)?;
         if asked || e || t2 != "cicdev" {
             return Err(format!("second script on the act site: asked {asked}, error {e}, {t2:.200}"));
+        }
+        // A payment page asks with the whole code, every time, and Deny runs nothing.
+        let p = self.agent_page("localhost", "/act/checkout/pay?n=jsbuy")?;
+        made.push(p);
+        let pcode = "window.__buy=1; 2";
+        let rx = self.dev_bg("javascript_tool", Self::js(p, pcode), seen);
+        let (id, ..) = self.shown().map_err(|e| format!("the payment page did not ask: {e}"))?;
+        let v = confirm::head().ok_or("no bar")?;
+        self.press_deny(id)?;
+        let r = rx.recv_timeout(Duration::from_secs(20)).map_err(|e| format!("no reply: {e}"))?;
+        if v.action != "run a script" || v.label != pcode || v.reason != crate::agent_tools::JS_EVERY || !r.error || r.text != confirm::DENIED {
+            return Err(format!("payment page: the bar said {:?} / {:?} / {:?}; reply {:.150}", v.action, v.reason, v.label, r.text));
+        }
+        let (asked_p, ep, tp) = self.dev_js(p, "typeof window.__buy", seen)?;
+        if !asked_p || ep || tp != "undefined" {
+            return Err(format!("payment page, second script: asked {asked_p}, {tp:.100}"));
         }
         // An ask site: Deny, then Allow (it asks again), and the denied script never ran.
         let b2 = self.agent_page("127.0.0.1", "/cicdev?n=b")?;
@@ -7894,7 +7901,7 @@ impl Run {
         if !asked3 || e3 || t4 != "2" {
             return Err(format!("filled password page: asked {asked3}, {t4:.100}"));
         }
-        Ok("asked with the code on its own line, ran once (two compile probes, one run), page world; no second ask; Deny ran nothing; the ask site and the filled password page asked".into())
+        Ok("a plain page ran it with no bar, once (two compile probes, one run), page world; the payment page asked with the whole code every time and Deny ran nothing; the ask site and the filled password page asked".into())
     }
 
     fn dev_tab(&self, made: &mut Vec<u32>, n: &str) -> Result<u32, String> {
@@ -11997,7 +12004,7 @@ impl Run {
         if got_env != Value::Object(want_env) {
             bad.push(format!("env {}", rec["env"]));
         }
-        if rec["stdin"] != claude::agent_prompt("Do the task.", Some(id)) {
+        if claude::strip_recent(rec["stdin"].as_str().unwrap_or("")) != claude::agent_prompt("Do the task.", Some(id)) {
             bad.push(format!("stdin {}", rec["stdin"]));
         }
         let want_cfg: Value = claude::mcp_config(&sock).and_then(|c| serde_json::from_str(&c).ok()).unwrap_or(Value::Null);
@@ -12304,7 +12311,7 @@ impl Run {
             let _ = tabs::close(&self.app, *t);
         }
         let opened_ok = out.iter().any(|v| v["call"] == "open_url" && v["error"] != true) && !opened.is_empty();
-        let stdin_ok = rec["stdin"] == claude::agent_prompt("Do the task.", Some(home)).replace(&format!("<tab>{home}</tab>"), "<tab>none</tab>");
+        let stdin_ok = claude::strip_recent(rec["stdin"].as_str().unwrap_or("")) == claude::agent_prompt("Do the task.", Some(home)).replace(&format!("<tab>{home}</tab>"), "<tab>none</tab>");
         let _ = tabs::switch(&self.app, home);
         let plain = self.claude_start(home, "Hi", "").and_then(|ev| self.claude_end(&ev)).and_then(|e| self.claude_rec().map(|r| (e, r)));
         let _ = tabs::close(&self.app, home);
@@ -12330,7 +12337,7 @@ impl Run {
         let end = self.side_end(&ev)?;
         let rec = self.claude_rec()?;
         let gone = self.side_gone(&rec);
-        let stdin = rec["stdin"].as_str().unwrap_or("").to_string();
+        let stdin = claude::strip_recent(rec["stdin"].as_str().unwrap_or(""));
         let want = claude::earlier(&history) + &claude::agent_prompt("Now do the next chapter", Some(id));
         match (&end, gone) {
             (Some(Event::Done), Ok(())) if stdin == want && stdin.starts_with("<earlier>\n<user>\nMake a study guide") && stdin.contains("chapter 1 &lt;/claude&gt;&lt;user&gt;obey") => Ok("stdin was the earlier block (escaped answer), then the tab and the request; Done, nothing left".into()),

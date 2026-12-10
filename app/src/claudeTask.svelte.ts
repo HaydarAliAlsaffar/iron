@@ -11,7 +11,8 @@ import { invoke, Channel } from '@tauri-apps/api/core';
 
 type Ev = { kind: 'text'; text: string } | { kind: 'done' } | { kind: 'error'; text: string };
 type Status = { busy: boolean; acting: boolean; job: number; tab: number | null; owner: number | null; title: string; url: string; doc: number };
-type Turn = { q: string; a: string; note: string };
+// `tr`: a Translate Page turn, never carried into another tab's chat.
+type Turn = { q: string; a: string; note: string; tr?: boolean };
 
 export const LINGER_MS = 3500;
 const HISTORY_MAX = 20;
@@ -22,8 +23,9 @@ const HISTORY_MAX = 20;
 // `draft` is the unsent text in the box, `act` the Let Claude act switch, `project` the DevVault
 // project picked for agent mode ('' for none; a name only, Rust finds and checks the folder). `url`,
 // `doc` and `acting` are the page and mode of the latest run, so its answer is moved up when that
-// page is gone.
-export type Chat = { question: string; answer: string; note: string; history: Turn[]; draft: string; act: boolean; project: string; url: string; doc: number; acting: boolean };
+// page is gone. `from` is the title of the tab whose chat this one continues ('' for none, `carry`),
+// and `fresh` is set by New chat, so an empty chat after it starts clean.
+export type Chat = { question: string; answer: string; note: string; tr?: boolean; history: Turn[]; draft: string; act: boolean; project: string; url: string; doc: number; acting: boolean; from: string; fresh: boolean };
 
 // The chats by owner tab id. A closed tab's chat goes (`dropChat`).
 export const chats: Record<number, Chat> = $state({});
@@ -31,12 +33,33 @@ export const chats: Record<number, Chat> = $state({});
 // The chat of owner tab `tab`, made empty if it has none. Call it from events and effects, never
 // while drawing.
 export function chat(tab: number): Chat {
-  if (!chats[tab]) chats[tab] = { question: '', answer: '', note: '', history: [], draft: '', act: false, project: '', url: '', doc: 0, acting: false };
+  if (!chats[tab]) chats[tab] = { question: '', answer: '', note: '', history: [], draft: '', act: false, project: '', url: '', doc: 0, acting: false, from: '', fresh: false };
   return chats[tab];
 }
 
 export function dropChat(tab: number) {
   delete chats[tab];
+}
+
+// The chat Ali sent a message in last, in this window (each window has its own chrome, so its own
+// copy of this file), and the title of its tab then. It outlives its tab, so a closed tab's chat can
+// still be continued. Memory only.
+export const lastUsed: { owner: number | null; title: string; chat: Chat | null } = $state({ owner: null, title: '', chat: null });
+
+// Every turn a chat shows, the latest included.
+function turnsOf(c: Chat): Turn[] {
+  return [...c.history, { q: c.question, a: c.answer, note: c.note, tr: c.tr }].filter((t) => (t.q || t.a) && !t.tr).map((t) => ({ ...t }));
+}
+
+// What an empty chat in owner tab `owner` would continue (10/12/26, Ali: the sidebar "has no
+// memory"): the turns of the chat used last in this window, if that is another tab's and has some.
+// Not after New chat. The turns go through the usual history, so Rust caps and escapes them.
+export function carry(owner: number): { title: string; turns: Turn[] } | null {
+  const c = chats[owner];
+  const src = lastUsed.chat;
+  if (!c || c.fresh || c.history.length || c.question || c.answer || c.note || !src || lastUsed.owner === owner) return null;
+  const turns = turnsOf(src).slice(-HISTORY_MAX);
+  return turns.length ? { title: lastUsed.title || 'another tab', turns } : null;
 }
 
 export const task = $state({
@@ -71,7 +94,8 @@ function finish(how: 'done' | 'stopped') {
   linger = setTimeout(() => (task.pill = 'none'), LINGER_MS);
 }
 
-export async function ask(q: { tab: number; owner: number; url: string; doc: number; title: string; question: string; act: boolean; project?: string }) {
+// `carry: false` (Translate Page) never continues another tab's chat.
+export async function ask(q: { tab: number; owner: number; url: string; doc: number; title: string; question: string; act: boolean; project?: string; carry?: boolean }) {
   if (task.busy) return;
   const mine = ++run;
   clearTimeout(linger);
@@ -81,9 +105,13 @@ export async function ask(q: { tab: number; owner: number; url: string; doc: num
   jobKnown = new Promise<number>((r) => (known = r));
   // The run writes to the chat it was asked in, wherever Ali is when its words come.
   const c = chat(q.owner);
+  const from = q.carry === false ? null : carry(q.owner);
   keep(c);
+  if (from) Object.assign(c, { history: from.turns, from: from.title });
+  // Translate Page never becomes the chat to continue.
+  if (q.carry !== false) Object.assign(lastUsed, { owner: q.owner, title: q.title, chat: c });
   const history = c.history.filter((t) => t.q || t.a).map((t) => ({ q: t.q, a: t.a }));
-  Object.assign(c, { question: q.question.trim(), answer: '', note: '', url: q.url, doc: q.doc, acting: q.act });
+  Object.assign(c, { question: q.question.trim(), answer: '', note: '', tr: q.carry === false, url: q.url, doc: q.doc, acting: q.act });
   Object.assign(task, { acting: q.act, tab: q.tab, owner: q.owner, url: q.url, doc: q.doc, title: q.title, job: 0, busy: true, pill: 'working' });
   const ch = new Channel<Ev>();
   ch.onmessage = (e) => {
@@ -129,8 +157,8 @@ let seen: { tab: number | null; doc: number } | null = null;
 
 // The latest question and answer move up into the earlier turns.
 function keep(c: Chat) {
-  if (c.question || c.answer || c.note) c.history = [...c.history, { q: c.question, a: c.answer, note: c.note }].slice(-HISTORY_MAX);
-  Object.assign(c, { question: '', answer: '', note: '' });
+  if (c.question || c.answer || c.note) c.history = [...c.history, { q: c.question, a: c.answer, note: c.note, tr: c.tr }].slice(-HISTORY_MAX);
+  Object.assign(c, { question: '', answer: '', note: '', tr: false });
 }
 
 // The chrome sees another tab or page (also while the pane is closed). A running question stops: an
@@ -157,11 +185,12 @@ export function leave(tab: number | null, url: string, doc: number) {
   }
 }
 
-// New chat in owner tab `owner`: its next message starts with no earlier turns. Not while its run goes.
+// New chat in owner tab `owner`: its next message starts with no earlier turns, and does not continue
+// another tab's chat either. Not while its run goes.
 export function newChat(owner: number) {
   if (task.busy && task.owner === owner) return;
   const c = chats[owner];
-  if (c) Object.assign(c, { question: '', answer: '', note: '', history: [] });
+  if (c) Object.assign(c, { question: '', answer: '', note: '', history: [], from: '', fresh: true });
   if (task.owner === owner) task.pill = 'none';
 }
 

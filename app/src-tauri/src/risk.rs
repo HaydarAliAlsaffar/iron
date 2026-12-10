@@ -705,15 +705,7 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
             pay_page.push(format!("payment frame or script: {h}"));
         }
     }
-    if f.apple_pay {
-        pay_page.push("Apple Pay button".into());
-    }
-    if f.page_fields.iter().chain(std::iter::once(&f.me)).any(card_field) {
-        pay_page.push("card field on page".into());
-    }
-    if let Some(w) = url_words(page.as_str(), true).into_iter().find(|w| PAGE_BUY_PATH.contains(&w.as_str())) {
-        pay_page.push(format!("page address has \"{w}\""));
-    }
+    pay_page.extend(page_pay(f, page));
     // A click into a text field only puts the cursor there, so its label's words are not checked
     // ("Search orders" is not an order). A checkbox, radio, switch or select can mean what it says
     // ("Subscribe to the plan"), so its words are, and on a payment page every field's are.
@@ -843,6 +835,117 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
         add(Kind::Delete, "the Delete key".into());
     }
     out
+}
+
+/// The payment signals of the page itself that make every click ask: an Apple Pay button, a card
+/// field (the target's too), purchase words in the page's own address. A provider's script or
+/// frame is apart: alone it asks only for some actions (`assess`).
+fn page_pay(f: &Facts, page: &Url) -> Vec<String> {
+    let mut out = vec![];
+    if f.apple_pay {
+        out.push("Apple Pay button".into());
+    }
+    if f.page_fields.iter().chain(std::iter::once(&f.me)).any(card_field) {
+        out.push("card field on page".into());
+    }
+    if let Some(w) = url_words(page.as_str(), true).into_iter().find(|w| PAGE_BUY_PATH.contains(&w.as_str())) {
+        out.push(format!("page address has \"{w}\""));
+    }
+    out
+}
+
+/// Purchase words looked for in a script's own code (`script_pays`). Narrower than BUY_WORDS: code
+/// says "order", "confirm", "book" or "tip" for many things that are not paying.
+const CODE_BUY: [&str; 8] = ["buy", "purchase", "checkout", "pay", "payment", "payments", "billing", "donate"];
+
+/// Purchase words on a page's controls (fix round 1, 10/12/26): a page that offers to buy, pay,
+/// check out or donate is a payment page for scripts. Whole words: "Bookmarks" and "Order history"
+/// are not purchases. "Subscribe" counts only with a price on it (`paid_subscribe`): YouTube's free
+/// Subscribe is on every video page. "Order" and "book" count only as phrases (CONTROL_PARTS).
+const CONTROL_BUY: [&str; 14] = ["buy", "purchase", "checkout", "pay", "payment", "payments", "billing", "donate", "reserve", "bid", "transfer", "upgrade", "renew", "tip"];
+/// BUY_PARTS and purchase phrases, matched in a label's words joined ("Place your order").
+const CONTROL_PARTS: [&str; 12] = ["checkout", "placeorder", "paynow", "buynow", "submitorder", "completepurchase", "topup", "preorder", "placeyourorder", "ordernow", "booknow", "sendmoney"];
+
+/// A control label that subscribes for money: "subscribe" with an amount, a currency sign, or a
+/// period or trial word ("Subscribe $9.99/month", "Subscribe: free trial").
+fn paid_subscribe(label: &str) -> bool {
+    let w = words(label);
+    w.iter().any(|x| x == "subscribe")
+        && (amount(label) || label.chars().any(|c| CURRENCY_SIGNS.contains(&c)) || CURRENCY_MARKS.iter().any(|m| ar(&label.to_lowercase()).contains(m)) || w.iter().any(|x| matches!(x.as_str(), "month" | "monthly" | "year" | "yearly" | "annual" | "annually" | "week" | "weekly" | "trial")))
+}
+
+/// What agent.js may look for in control labels: every word `script_pays` checks them for (CONTROL_BUY,
+/// BUY_PARTS, the Arabic stems). agent.js sends back only labels that hold one of these as a piece
+/// (a wider net than whole words), and Rust then checks them by `find_word`.
+pub fn control_buy_hints() -> Vec<&'static str> {
+    CONTROL_BUY.iter().chain(&["subscribe"]).chain(&CONTROL_PARTS).chain(&AR_BUY).copied().collect()
+}
+
+/// agent.js's payment look for a script (its "secrets" op with a provider list): the page signals a
+/// click's facts have (provider hosts, Apple Pay, the page's inputs in `f`) and the purchase-looking
+/// control labels, from the document, its open shadow roots and its same-origin frames. `ok` is set
+/// only by the look itself; `more`: a list was cut or the walk ran out of time; `opaque`: a frame it
+/// could not look into. `script_pays` asks on any of those three.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct PayLook {
+    pub ok: bool,
+    pub more: bool,
+    pub opaque: bool,
+    pub f: Facts,
+    pub buy: Vec<String>,
+    /// The page's own address then (location.href, fragment and all).
+    pub href: String,
+}
+
+/// Ali, 10/12/26: Claude runs scripts without asking "unless it has to do with paying something".
+/// Why a script asks, or None. A payment page: a payment provider's frame, script or resource anywhere
+/// on it (unlike a click, that alone counts), an Apple Pay button, a card field, purchase words in
+/// its address (`page_pay`, and DEST_BUY's) or on its buttons and links. Or a script that reads as
+/// paying: purchase words (CODE_BUY, BUY_PARTS, Arabic) or a card number in its code. `look`: the
+/// page as agent.js saw it; none, a partial one or one with a frame Iron could not see into asks (fail
+/// closed). The code check is a courtesy (code can spell anything); the 2 s navigation stop after the
+/// script is the backstop for a purchase it starts by navigating.
+pub fn script_pays(look: Option<&PayLook>, page: &Url, code: &str) -> Option<String> {
+    let Some(look) = look.filter(|l| l.ok) else { return Some("Iron could not check the page for payment".into()) };
+    if look.more {
+        return Some("Iron could not check the whole page for payment".into());
+    }
+    if look.opaque {
+        return Some("a frame Iron cannot look into".into());
+    }
+    let f = &look.f;
+    if let Some(w) = look.buy.iter().find_map(|l| find_word(&words(l), &CONTROL_BUY, &CONTROL_PARTS, &AR_BUY).or_else(|| paid_subscribe(l).then(|| "subscribe".to_string()))) {
+        return Some(format!("a button or link: \"{w}\""));
+    }
+    if let Some(h) = f.hosts.iter().find_map(|h| pay_host(h)) {
+        return Some(format!("payment frame or script: {h}"));
+    }
+    // Iron's address for the tab and the page's own (a script can change it with no navigation).
+    let live = Url::parse(&look.href).ok();
+    for u in std::iter::once(page).chain(live.as_ref()) {
+        if let Some(w) = page_pay(f, u).into_iter().next() {
+            return Some(w);
+        }
+        if let Some(w) = path_has(u.as_str(), &DEST_BUY) {
+            return Some(format!("page address has \"{w}\""));
+        }
+        // An app that routes by the fragment ("#/checkout") is on that page. Scripts only: for clicks
+        // a "#post-42" link is not a send.
+        let frag = words(&unescape(u.fragment().unwrap_or("")).to_lowercase());
+        if let Some(w) = frag.iter().find(|w| PAGE_BUY_PATH.contains(&w.as_str()) || DEST_BUY.contains(&w.as_str())) {
+            return Some(format!("page address has \"{w}\""));
+        }
+    }
+    if let Some(w) = find_word(&words(code), &CODE_BUY, &[], &AR_BUY) {
+        return Some(format!("script word: \"{w}\""));
+    }
+    // The joined pieces inside one name only ("placeOrder", "buy_now"), not across the whole script:
+    // "scrollTop; update" is not "topup".
+    if let Some(p) = code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).map(|t| t.to_lowercase().replace(['_', '-'], "")).find_map(|t| BUY_PARTS.iter().find(|p| t.contains(**p))) {
+        return Some(format!("script word: \"{p}\""));
+    }
+    digit_runs(code).iter().any(|(_, ds)| is_card(ds)).then(|| "a card number in the script".into())
 }
 
 /// Every reason for any of `acts` (a key press can be a click and an Enter at once), each once.

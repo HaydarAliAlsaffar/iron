@@ -787,7 +787,7 @@
       chat(owner);
       sidebar = true;
       pane = 'claude';
-      askClaude({ tab: snap.active, owner, url: current.url, doc: current.doc, title: current.title || shown, question: e.payload, act: false });
+      askClaude({ tab: snap.active, owner, url: current.url, doc: current.doc, title: current.title || shown, question: e.payload, act: false, carry: false });
     });
     const offClear = listen('show-clear', () => {
       sidebar = true;

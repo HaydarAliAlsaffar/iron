@@ -7,7 +7,8 @@
   // An answer belongs to one tab and one document: App.svelte tells the task (claudeTask.svelte.ts)
   // about every tab or page change, also while this pane is closed, and the task drops the answer.
   // The chat keeps its earlier turns, and each message sends them to Claude (what the pane shows is
-  // what Claude remembers). New chat clears it.
+  // what Claude remembers). New chat clears it. An empty chat's first message continues the chat used
+  // last in this window (another tab's, maybe closed), with one line saying so; New chat starts clean.
   // "Let Claude act" (off each time the pane opens) picks agent mode for the next question: Claude
   // gets Iron's agent tools instead of the page text, the tab is shared with it, and Iron asks before
   // risky steps in its own confirm bar. Its run belongs to the task, not the page, so a tab switch or
@@ -19,7 +20,7 @@
   // tab's chat, this pane says where and offers to switch there.
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { task, chats, ask as send, stop, sync, newChat } from './claudeTask.svelte';
+  import { task, chats, ask as send, stop, sync, newChat, carry } from './claudeTask.svelte';
 
   let { tab, free, owner, url, doc, title, onswitch }: { tab: number | null; free: boolean; owner: number; url: string; doc: number; title: string; onswitch: () => void } = $props();
   const c = $derived(chats[owner]);
@@ -27,6 +28,8 @@
   const elsewhere = $derived(task.busy && task.owner !== null && task.owner !== owner);
   const mine = $derived(task.busy && !elsewhere);
   const shown = $derived(task.owner === owner && (mine || task.pill !== 'none'));
+  // The chat used last in this window, which this empty chat's first message continues.
+  const pending = $derived(carry(owner));
 
   // Project names only (claude_projects); Rust checks the name again on every ask.
   let projects: string[] = $state([]);
@@ -61,6 +64,7 @@
 <div class="pane claude">
   {#if free}<p class="note free" role="status">Claude acts without asking. Purchases and sends Iron can spot still ask.</p>{/if}
   <div class="log" bind:this={log} onscroll={() => log && (pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 24)} aria-live="polite" aria-busy={mine}>
+    {#if c.from}<p class="note">Continues your chat in {c.from}.</p>{/if}
     {#each c.history as t}
       {#if t.q}<div class="me">{t.q}</div>{/if}
       {#if t.a}<div class="reply">{t.a}</div>{/if}
@@ -79,6 +83,7 @@
       <div class="empty">
         <p>Ask about this page</p>
         <p class="hint">Or turn on Let Claude act and say what to do.</p>
+        {#if pending}<p class="hint">Continues your chat in {pending.title}.</p>{/if}
       </div>
     {:else if c.answer || c.history.length}
       <span class="hint">Answers can repeat what the page says.</span>
@@ -106,7 +111,7 @@
       </select>
     {/if}
     <span class="hint">{c.act ? 'Uses the browser, files, shell and skills.' : 'Sends this page’s text to Claude.'}</span>
-    {#if !mine && (c.history.length || c.question || c.answer || c.note)}
+    {#if !mine && (c.history.length || c.question || c.answer || c.note || pending)}
       <button class="new" aria-label="New chat" title="New chat" onclick={() => newChat(owner)}>
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
       </button>

@@ -446,7 +446,9 @@
   // Form properties can be clobbered by the page (<input name="action"> replaces form.action), so
   // forms are read only through Element.prototype methods, which are this world's own.
   var EP = Element.prototype;
-  function attr(el, n) { return EP.getAttribute.call(el, n) || ""; }
+  // An element of a frame's document has its own realm's prototype; a call through this world's can
+  // answer null there (seen in a headless browser), so it reads its own (payLook walks frames).
+  function attr(el, n) { var v = EP.getAttribute.call(el, n); if (v == null && el.ownerDocument !== document) v = el.getAttribute(n); return v || ""; }
   function inForm(f, sel) { return EP.querySelectorAll.call(f, sel); }
   function abs(u) { try { var x = new URL(u, location.href); return /^https?:$/.test(x.protocol) ? W(x.href, 2000) : ""; } catch (e) { return ""; } }
   function hostOf(u) { try { var x = new URL(u, location.href); return /^https?:$/.test(x.protocol) ? x.hostname : ""; } catch (e) { return ""; } }
@@ -713,8 +715,7 @@
       var eds = inForm(box, "textarea,[contenteditable]");
       for (var j = 0; j < eds.length && j < 50 && !compose; j++) compose = eds[j] !== el && filled(eds[j]);
     }
-    var pf = [], ins = document.getElementsByTagName("input");
-    for (var k = 0; k < ins.length && pf.length < 300; k++) if (ins[k].type !== "hidden") pf.push(fieldOf(ins[k]));
+    var pf = pageFields().f;
     var ce = el.isContentEditable === true;
     return {
       tag: t, me: fieldOf(el, true), role: roleOf(el), name: nameOf(el), icons: iconsOf(el),
@@ -726,9 +727,104 @@
       editable: t === "textarea" || ce, field: t === "select" || (t === "input" && !/^(button|submit|reset|image)$/.test(el.type)) || t === "textarea" || ce,
       submit: submit, in_form: !!form, action: action, method: method, override_method: W(over, 20), submitter: sub,
       fields: fields, hidden: hid, more: more, compose: compose, nearby: box ? textOf(box, 2000) : "",
-      hosts: pageHosts(), apple_pay: !!document.querySelector("apple-pay-button,.apple-pay-button,[class*=apple-pay],[data-apple-pay]"),
-      page_fields: pf,
+      hosts: pageHosts(), apple_pay: applePay(), page_fields: pf,
     };
+  }
+  var APPLE_PAY = "apple-pay-button,.apple-pay-button,[class*=apple-pay],[data-apple-pay]";
+  function applePay() { return !!document.querySelector(APPLE_PAY); }
+  // The page's inputs (at most 300), to find card fields; `more` if it has more.
+  function pageFields() {
+    var pf = [], ins = document.getElementsByTagName("input"), more = false;
+    for (var k = 0; k < ins.length; k++) if (ins[k].type !== "hidden") { if (pf.length >= 300) { more = true; break; } pf.push(fieldOf(ins[k])); }
+    return { f: pf, more: more };
+  }
+  // Lower case, Arabic letters made comparable as risk.rs `ar` does, and only letters and digits kept.
+  function plain(s) {
+    return String(s).toLowerCase().replace(/[\u064B-\u0652\u0640\u0670]/g, "").replace(/[\u0623\u0625\u0622\u0671]/g, "\u0627").replace(/\u0649/g, "\u064A").replace(/\u0629/g, "\u0647").replace(/[^\p{L}\p{N}]/gu, "");
+  }
+  // A script's payment look (Rust's risk.rs `PayLook`, `script_pays`): payment provider hosts (A.pay)
+  // of frames, scripts and loaded resources, Apple Pay, the inputs, and the labels of buttons, links
+  // and submit inputs that hold a purchase word piece (A.buy; Rust checks them by whole words). It
+  // walks the document, its open shadow roots and its same-origin frames, 3 deep. `opaque`: a frame
+  // it could not look into that a page script could still reach (`unseen`). `more`: a list was cut or
+  // time ran out.
+  function payLook() {
+    var pay = A.pay || [], hints = (A.buy || []).map(plain).filter(Boolean), seenH = {}, seenB = {}, n = 0;
+    var out = { ok: true, more: false, opaque: false, f: { hosts: [], apple_pay: false, page_fields: [] }, buy: [] };
+    function host(h) {
+      if (!h || seenH[h]) return;
+      seenH[h] = 1;
+      for (var k = 0; k < pay.length; k++) if (h === pay[k] || h.slice(-pay[k].length - 1) === "." + pay[k]) { if (out.f.hosts.length < 20) out.f.hosts.push(W(h, 100)); return; }
+    }
+    // Where a frame, object or embed points: `src`, or an object's `data`.
+    function addrOf(el) { return el.getAttribute(el.localName === "object" ? "data" : "src"); }
+    // A frame this look cannot open. A page script cannot reach into another site's http(s) frame
+    // either, so that one counts only by its host (a payment provider, through `host`). A same-origin
+    // one, or one with no address of its own (none, about:, srcdoc, data:, blob:), counts as unknown.
+    function unseen(el, doc) {
+      if (el.hasAttribute("srcdoc")) return true;
+      try {
+        var x = new URL(addrOf(el) || "about:blank", doc.baseURI);
+        return !/^https?:$/.test(x.protocol) || x.origin === new URL(doc.URL).origin;
+      } catch (e) { return true; }
+    }
+    function srcHost(el, base) { try { var x = new URL(addrOf(el) || "", base); return /^https?:$/.test(x.protocol) ? x.hostname : ""; } catch (e) { return ""; } }
+    // What a click can act on: buttons, links, submit inputs, elements with a click role or an
+    // onclick attribute, and focusable divs and spans. At most 20,000 of them, else the look is partial.
+    var nControls = 0;
+    function control(el, t) {
+      var role = el.getAttribute("role") || "";
+      var yes = t === "button" || t === "a" || /^(button|link|menuitem|tab|option)$/.test(role) || el.hasAttribute("onclick") || ((t === "div" || t === "span") && el.hasAttribute("tabindex")) || (t === "input" && /^(submit|button|image)$/.test(String(el.type).toLowerCase()));
+      if (yes && ++nControls > 20000) out.more = true;
+      return yes;
+    }
+    // The label exactly as scanned (each part at most 300 characters) goes to Rust whole, so the word
+    // that matched is always in what Rust checks.
+    function label(el, t) {
+      var parts = [el.getAttribute("aria-label"), el.getAttribute("title"), t === "input" ? el.value || el.getAttribute("alt") : el.textContent];
+      var l = parts.map(function (x) { return String(x == null ? "" : x).slice(0, 300); }).join(" ").replace(/\s+/g, " ").trim();
+      var p = plain(l);
+      for (var k = 0; k < hints.length; k++) if (p.indexOf(hints[k]) >= 0) {
+        var w = W(l, 1000);
+        if (seenB[w]) return;
+        seenB[w] = 1;
+        if (out.buy.length >= 50) out.more = true; else out.buy.push(w);
+        return;
+      }
+    }
+    function walk(root, doc, depth) {
+      if (root.querySelector(APPLE_PAY)) out.f.apple_pay = true;
+      var win = root === doc ? doc.defaultView : null;
+      if (win && win.performance) {
+        var r = win.performance.getEntriesByType("resource");
+        if (r.length > 5000) out.more = true;
+        for (var j = 0; j < r.length && j < 5000; j++) { try { host(new URL(r[j].name).hostname); } catch (e) {} }
+      }
+      var tw = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (var el = tw.nextNode(); el; el = tw.nextNode()) {
+        if (out.more) return;
+        if (++n > 300000 || ((n & 255) === 0 && late())) { out.more = true; return; }
+        var t = el.localName;
+        if (el.shadowRoot) walk(el.shadowRoot, doc, depth);
+        var framed = t === "iframe" || t === "frame" || t === "object" || t === "embed";
+        if (t === "script" || framed) host(srcHost(el, doc.baseURI));
+        if (framed) {
+          var d = null;
+          try { d = t === "embed" ? (el.getSVGDocument ? el.getSVGDocument() : null) : el.contentDocument; } catch (e) { d = null; }
+          // Still the first about:blank while its address loads: judged by that address.
+          var src = addrOf(el);
+          if (d && d.URL === "about:blank" && src && !/^about:/i.test(src.trim()) && !el.hasAttribute("srcdoc")) d = null;
+          if (d && d.documentElement && depth < 3) walk(d, d, depth + 1);
+          else if (d || unseen(el, doc)) out.opaque = true;
+          continue;
+        }
+        if (t === "input" && el.type !== "hidden") { if (out.f.page_fields.length >= 300) out.more = true; else out.f.page_fields.push(fieldOf(el)); }
+        if (control(el, t)) label(el, t);
+      }
+    }
+    walk(document, document, 0);
+    out.href = W(location.href, 4000);
+    return out;
   }
   // Watch the page for changes from now on (the "changed: dom" in the state after an action).
   function watch() {
@@ -977,7 +1073,7 @@
   // f: a secret field holds a value (Iron then asks before every script on this page).
   // o: the page held more than this looks at or sends (fix M5): Rust then shows no page output.
   if (OP === "secrets") {
-    var vals = [], filled = false, seenEls = 0, over = false;
+    var vals = [], anyFilled = false, seenEls = 0, over = false;
     var addV = function (v) {
       v = String(v == null ? "" : v);
       if (v.length < 4 || vals.indexOf(v) >= 0) return;
@@ -998,7 +1094,7 @@
         }
         if (!secretCtl(el)) continue;
         var v = t === "input" || t === "textarea" ? el.value : t === "select" ? "" : el.isContentEditable ? el.textContent : "";
-        if (v) { filled = true; addV(v); }
+        if (v) { anyFilled = true; addV(v); }
       }
     };
     if (document.documentElement) fieldsOf(document, 0);
@@ -1027,7 +1123,12 @@
         for (var i = 0; i < st.length && i < 500; i++) { var k = st.key(i); kv(String(k), String(st.getItem(k) || "")); }
       } catch (e) {}
     });
-    return JSON.stringify({ v: vals, f: filled, o: over });
+    // A script's payment look (A.pay, the provider list; `payLook`). `ok` tells Rust it ran; without it
+    // (a throw here too) Rust treats the page as a payment page.
+    // (The local is `anyFilled`: a `var filled` here would replace the function fieldOf calls.)
+    var pay;
+    if (A.pay) { try { pay = payLook(); } catch (e) { pay = undefined; } }
+    return JSON.stringify({ v: vals, f: anyFilled, o: over, p: pay });
   }
   if (OP === "rects") return JSON.stringify(rects());
   if (OP === "scroll") {

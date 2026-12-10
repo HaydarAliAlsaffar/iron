@@ -43,7 +43,7 @@ impl Run {
             ("free 7 POPUP: Claude's window.open to a new public site opens with no bar", Run::fr_popup),
             ("free 8 NAVSTOP: a link to /t/1/delete commits with no Continue bar; open_url to /checkout/pay asks before any request; a page change to /checkout/pay gets Continue", Run::fr_navstop),
             ("free 9 OFF_MIDWAY: the switch going off between the look and the send cancels the action; switch grants end only once Any Site is off too", Run::fr_off_midway),
-            ("free 10 JS: javascript_tool still asks on a new site (JS_SITE) and on /checkout (JS_EVERY)", Run::fr_js),
+            ("free 10 JS: javascript_tool runs with no bar on a plain page and still asks on /checkout (JS_EVERY)", Run::fr_js),
             ("free 11 UPLOAD: upload_file from a folder set to Ask still shows the bar", Run::fr_upload),
             ("free 12 OUTSIDE: line 2 over agent.sock (job 0)", |r| r.fr_basic(None, "off12")),
             ("free 13 NO_COMMAND: set_setting(\"free\") is refused from Rust and the chrome, no tool names it, a tab's get_settings is refused", Run::fr_no_command),
@@ -495,10 +495,15 @@ impl Run {
         self.fr_set(true)?;
         let mut bad = vec![];
         let seen = agent::mark(0);
-        // A plain page: /agentfree holds a filled password, which makes every script ask (JS_EVERY).
+        // A plain page (not /agentfree: its filled password makes every script ask): no bar (Ali, 10/12/26).
         let a = self.agent_page("localhost", "/page?n=frjsa")?;
         let b = self.agent_page("localhost", "/act/checkout/pay?n=frjs")?;
-        for (tab, want) in [(a, crate::agent_tools::JS_SITE), (b, crate::agent_tools::JS_EVERY)] {
+        match self.dev_call("javascript_tool", Self::js(a, "window.__frjs = 1; 2"), seen, false) {
+            Ok((false, r)) if !r.error => {}
+            Ok((asked, r)) => bad.push(format!("plain page: asked {asked}, {:.120}", r.text)),
+            Err(e) => bad.push(format!("plain page: {e}")),
+        }
+        for (tab, want) in [(b, crate::agent_tools::JS_EVERY)] {
             let rx = self.dev_bg("javascript_tool", Self::js(tab, "window.__frjs = 1; 2"), seen);
             match self.shown() {
                 Ok((id, ..)) => {
@@ -513,7 +518,7 @@ impl Run {
             }
         }
         if bad.is_empty() {
-            Ok("a script on a new site asked (JS_SITE) and one on /act/checkout/pay asked (JS_EVERY); Deny ran neither".into())
+            Ok("a script on a plain page ran with no bar; one on /act/checkout/pay asked (JS_EVERY) and Deny did not run it".into())
         } else {
             Err(bad.join("; "))
         }

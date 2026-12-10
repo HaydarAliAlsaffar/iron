@@ -319,6 +319,9 @@ pub struct Recent {
     /// The closed tab's opener chain (`Tab::from`), so reopening it from Home keeps its seal.
     #[serde(skip)]
     pub from: Vec<u32>,
+    /// The window it closed in (`recent_in_window`).
+    #[serde(skip)]
+    pub win: u8,
 }
 
 /// Newest first, one row per address, at most RECENT_MAX.
@@ -334,6 +337,8 @@ struct Win {
     slot: u8,
     /// The window's active tab (one of its own tabs, or None).
     active: Option<u32>,
+    /// The tab that was active before it (`recent_in_window`). It may have closed or moved since.
+    prev: Option<u32>,
     /// Pixels of the content area the chrome UI is using (suggestion list): tabs sit below
     /// them. OVERLAY_FULL means a full-page view (history, bookmarks): tabs are hidden.
     overlay: u32,
@@ -1001,12 +1006,10 @@ pub fn family_of(app: &AppHandle, label: &str) -> Vec<(u32, String)> {
 }
 
 /// CiC round 4 fix H1, right after tabs were sealed (main thread): their console and request
-/// recording ends now (a page script may log the filled value), and Ali's script Allow for their
-/// origins ends in every task. Selftest control `sealcap` keeps the recording. Fix N1 does the same
+/// recording ends now (a page script may log the filled value). Scripts there are refused
+/// (agent_tools `sealed`). Selftest control `sealcap` keeps the recording. Fix N1 does the same
 /// when Ali types a secret into a scripted page.
 pub fn after_seal(sealed: &[(u32, String)]) {
-    let origins: Vec<String> = sealed.iter().filter_map(|(_, u)| Url::parse(u).ok().and_then(|u| crate::grants::origin_key(&u))).collect();
-    crate::agent_tools::revoke_js(&origins);
     #[cfg(target_os = "macos")]
     if !crate::agent_tools::dev_control("sealcap") {
         sealed.iter().for_each(|(id, _)| crate::mac::channel::cap_stop(&label(*id)));
@@ -3404,6 +3407,9 @@ fn show_only(app: &AppHandle, id: u32) -> Result<(), String> {
             t.seen = now;
         }
         if let Some(w) = i.win_mut(slot) {
+            if before.is_some() && before != Some(id) {
+                w.prev = before;
+            }
             w.active = Some(id);
         }
     });
@@ -3876,7 +3882,7 @@ fn close_locked(app: &AppHandle, id: u32) -> Result<(), String> {
         // A view-source tab (about:blank with a page of text) leaves none for the same reason.
         if !gone.home && !gone.hidden && gone.file.is_none() && saved_addr(&gone) != "about:blank" {
             let url = saved_addr(&gone);
-            push_recent(&mut i.recent, Recent { id: gone.id, url: url.clone(), title: gone.title.clone(), from: gone.from.clone() });
+            push_recent(&mut i.recent, Recent { id: gone.id, url: url.clone(), title: gone.title.clone(), from: gone.from.clone(), win });
             push_closed(&mut i.closed, gone.id, url, gone.from.clone());
         }
         // A closing window has no state left (`close_win`): no neighbour, no Home.
@@ -4102,6 +4108,22 @@ fn reopen_chain(from: &[u32], id: u32) -> Vec<u32> {
 /// Closed tabs for the home screen, newest first.
 pub fn recent(app: &AppHandle) -> Vec<Recent> {
     with(app, |i| i.recent.clone())
+}
+
+/// Ali's recent tabs in tab `id`'s window, for the sidebar's agent prompt (claude.rs `recent_block`),
+/// as (kind, title, address): the tab he used before ("previous", still open there), then the tabs
+/// closed there lately ("closed", newest first), at most RECENT_MAX in all. Never `id` itself, a
+/// hidden page, Home or a tab Iron sealed (filled a password in its family). Raw page strings: the
+/// caller cleans them and leaves out blocked sites.
+pub fn recent_in_window(app: &AppHandle, id: u32) -> Vec<(&'static str, String, String)> {
+    with(app, |i| recent_of(i, id))
+}
+
+fn recent_of(i: &Inner, id: u32) -> Vec<(&'static str, String, String)> {
+    let Some(slot) = i.win_of(id) else { return vec![] };
+    let prev = i.win(slot).and_then(|w| w.prev).filter(|p| *p != id).and_then(|p| i.tabs.iter().find(|t| t.id == p && t.win == slot && !t.hidden && !t.home && !t.sealed && !i.sealed_ever.contains(&t.id)));
+    let closed = i.recent.iter().filter(|r| r.win == slot && !i.sealed_ever.contains(&r.id)).map(|r| ("closed", r.title.clone(), r.url.clone()));
+    prev.map(|t| ("previous", t.title.clone(), saved_addr(t))).into_iter().chain(closed).take(RECENT_MAX).collect()
 }
 
 /// Open one of the home screen's closed tabs again, as a new active tab. The address was
@@ -5345,12 +5367,12 @@ mod tests {
     fn recent_list_is_newest_first_one_per_address_and_capped_at_10() {
         let mut l = vec![];
         for n in 0..RECENT_MAX + 4 {
-            push_recent(&mut l, Recent { id: n as u32, url: format!("https://e.com/{n}"), title: format!("T{n}"), from: vec![] });
+            push_recent(&mut l, Recent { id: n as u32, url: format!("https://e.com/{n}"), title: format!("T{n}"), from: vec![], win: 1 });
         }
         assert_eq!(l.len(), 10);
         assert_eq!(l[0].url, "https://e.com/13");
         assert_eq!(l[9].url, "https://e.com/4");
-        push_recent(&mut l, Recent { id: 99, url: "https://e.com/6".into(), title: "again".into(), from: vec![] });
+        push_recent(&mut l, Recent { id: 99, url: "https://e.com/6".into(), title: "again".into(), from: vec![], win: 1 });
         assert_eq!((l.len(), l[0].id, l[0].title.as_str()), (10, 99, "again"), "the same address moves to the front");
     }
 
@@ -5425,6 +5447,34 @@ mod tests {
         assert_eq!(claude_popup(&mut good, 1, &url, true, now), Err("refused: a site Claude may not visit"));
         assert!(good.tabs[0].claude_act.is_none() && good.tabs.len() == 1, "token spent, no tab made");
         assert_eq!(claude_popup(&mut good, 1, &url, true, now), Err("refused: no click by Claude"));
+    }
+
+    // 10/12/26: the sidebar's recent tabs are the window's own: the tab used before (still open, not
+    // hidden, not Home, not the asking tab), then tabs closed there, at most 10.
+    #[test]
+    fn recent_tabs_are_this_windows() {
+        use super::{recent_of, Inner, Recent, Tab, Win, RECENT_MAX};
+        let page = |id: u32, win: u8| Tab { title: format!("T{id}"), url: format!("https://example.com/{id}"), win, ..Tab::blank(id) };
+        let gone = |id: u32, win: u8| Recent { id, url: format!("https://closed.test/{id}"), title: format!("C{id}"), from: vec![], win };
+        let mut i = Inner {
+            tabs: vec![page(1, 1), page(2, 1), page(3, 2), Tab { hidden: true, ..page(4, 1) }],
+            wins: vec![Win { slot: 1, active: Some(1), prev: Some(2), ..Default::default() }, Win { slot: 2, active: Some(3), prev: Some(1), ..Default::default() }],
+            recent: vec![gone(10, 1), gone(11, 2), gone(12, 1)],
+            ..Default::default()
+        };
+        let want = |v: &[(&'static str, &str, &str)]| v.iter().map(|(k, t, u)| (*k, t.to_string(), u.to_string())).collect::<Vec<_>>();
+        assert_eq!(recent_of(&i, 1), want(&[("previous", "T2", "https://example.com/2"), ("closed", "C10", "https://closed.test/10"), ("closed", "C12", "https://closed.test/12")]));
+        assert_eq!(recent_of(&i, 3), want(&[("closed", "C11", "https://closed.test/11")]), "window 2's previous tab is in window 1 now");
+        assert_eq!(recent_of(&i, 2).first().map(|r| r.0), Some("closed"), "never the asking tab itself");
+        i.wins[0].prev = Some(4);
+        assert_eq!(recent_of(&i, 1).len(), 2, "never a hidden page");
+        i.wins[0].prev = Some(2);
+        i.sealed_ever.extend([2, 12]);
+        assert_eq!(recent_of(&i, 1), want(&[("closed", "C10", "https://closed.test/10")]), "never a sealed tab, open or closed");
+        i.sealed_ever.clear();
+        assert!(recent_of(&i, 99).is_empty());
+        i.recent = (0..20).map(|n| gone(n, 1)).collect();
+        assert_eq!(recent_of(&i, 1).len(), RECENT_MAX);
     }
 
     // P2a fix round 1: a fill spot taken before a move never matches after it, even when the tab is back
