@@ -368,6 +368,8 @@ Step 5, the acting tools. `click` takes `{tab, id}`. `type` takes `{tab, id, tex
 
 Fix round 1 (25/11/26): right before the events go, the last look (taken after the cursor went in) runs the risk rules again. A reason Ali did not see cancels the action. The fingerprint a confirm is bound to now holds every fact about the target the rules read.
 
+Send fix (11/12/26): the last look binds what the action is, not how it looks. The fingerprint leaves out class and the UI-state data-* (state, focus, hover, pressed, active, highlighted), which React forms change on blur; id, name, other data-* and the on/off state of a toggle stay bound, and the risk rules still read every token. A click by reference compares its box on the page (plus scroll), or in the window for a fixed bar, with 4 px slack and the size checked. Each refusal names its check (removed or replaced, words or what it does changed, moved, page size changed, another Iron question still open), and after an Allow it starts "The user allowed it, but". act() results carry `"user": "allowed"` or `"not asked"`.
+
 ### risk.rs
 Added 30/11/26: choosing a list option counts like a click on it (its text is read for prices and words), like filling a field (a country list is personal info), and like a submit of its form (a list's change often sends it). A click or Enter into a frame Iron cannot look into asks. `assess_all` checks a key that is two things at once (Enter on a checkbox in a form is a click and a submit).
 

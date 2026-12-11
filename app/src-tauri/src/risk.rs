@@ -84,6 +84,9 @@ pub struct Facts {
     pub value: String,
     /// id, class, name and data-* names and values, space separated.
     pub tokens: String,
+    /// What the last look binds to (agent_tools.rs `fingerprint`): id, name and data-* names and
+    /// values, without class and the data-* attributes UI kits set for focus, hover and press.
+    pub bind: String,
     /// A link's address (absolute).
     pub href: String,
     /// textarea or editable box.

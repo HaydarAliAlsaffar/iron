@@ -2214,6 +2214,35 @@ pub const NO_TYPING: &str = "Iron does not let Claude type into password, card n
 const NO_FOCUS: &str = "Iron could not put the cursor in that field.";
 const NO_INPUT: &str = "Iron could not send the click or the keys to that tab.";
 pub const MOVED: &str = "The element moved or changed, so Iron did not act.";
+// The last look's refusals name the check that failed, and say whether the user had allowed it
+// (11/12/26: a refused Send after Allow read the same as one never asked about).
+pub const STALE_NODE: &str = "The element was removed or replaced since Iron looked at it, so Iron did not act. Read the page again.";
+pub const STALE_FACTS: &str = "The element's words or what it does changed since Iron looked at it, so Iron did not act. Read the page again.";
+pub const STALE_BOX: &str = "The element moved since Iron looked at it, so Iron did not act. Read the page again.";
+pub const STALE_SIZE: &str = "The page size changed since the screenshot, so Iron did not click at that point. Take a new screenshot.";
+pub const ALLOWED_NODE: &str = "The user allowed it, but the element was removed or replaced before Iron could act, so nothing was done. Read the page again.";
+pub const ALLOWED_FACTS: &str = "The user allowed it, but the element's words or what it does changed before Iron could act, so nothing was done. Read the page again.";
+pub const ALLOWED_BOX: &str = "The user allowed it, but the element moved before Iron could act, so nothing was done. Read the page again.";
+pub const ALLOWED_SIZE: &str = "The user allowed it, but the page size changed since the screenshot, so Iron did not click at that point. Take a new screenshot.";
+pub const STALE_PAGE: &str = "The page size changed while Iron was asking and did not come back, so Iron did not act. Try again.";
+pub const OTHER_QUESTION: &str = "Another Iron question is still open, so Iron did not act. Wait until the user answers it, then try again.";
+pub const ALLOWED_PAGE: &str = "The user allowed it, but the page size changed while Iron was asking and did not come back, so nothing was done. Try again.";
+pub const ALLOWED_OTHER: &str = "The user allowed it, but another Iron question is still open, so nothing was done. Wait until the user answers it, then try again.";
+pub const ALLOWED_MOVED: &str = "The user allowed it, but the element moved or changed before Iron could act, so nothing was done.";
+
+/// A last-look refusal after the user said yes says so (send and Continue).
+fn after_allow(why: &'static str) -> &'static str {
+    match why {
+        STALE_NODE => ALLOWED_NODE,
+        STALE_FACTS => ALLOWED_FACTS,
+        STALE_BOX => ALLOWED_BOX,
+        STALE_SIZE => ALLOWED_SIZE,
+        STALE_PAGE => ALLOWED_PAGE,
+        OTHER_QUESTION => ALLOWED_OTHER,
+        MOVED => ALLOWED_MOVED,
+        w => w,
+    }
+}
 pub const RISK_CHANGED: &str = "The page changed what this action would do, so Iron did not act.";
 pub const STEP_LEFT: &str = "Iron stopped a page change after the action, and the user left it.";
 pub const STEP_AGAIN: &str = "Iron stopped another page change after the action, so it left it.";
@@ -2741,6 +2770,10 @@ struct Probe {
     cy: f64,
     vw: f64,
     vh: f64,
+    /// The document's scroll (scrollX, scrollY) with this answer: a by-ref box is compared on the
+    /// page, so a page that scrolled itself during the question is not a move.
+    sx: f64,
+    sy: f64,
     /// The target's id on this page (agent.js gives a point or the focus one, so the last look can
     /// insist on the same element).
     id: u64,
@@ -2822,9 +2855,15 @@ fn fingerprint(p: &Probe) -> String {
     let f = &p.facts;
     let me = (&f.me.t, &f.me.a, &f.me.nm, &f.me.d, &f.me.im, &f.me.l);
     // The visible text too: a page must not turn "Pay $5" into "Pay $500" after Ali said yes.
-    let what = (&f.tag, me, &f.role, &f.name, &f.text, &f.icons, &f.value, &f.tokens);
+    // `bind`, not all tokens: class and UI-state data-* change on focus, blur and hover (React
+    // forms), while id, name and other data-* (a handler may read a recipient there) stay bound.
+    // Selftest control `oldstale` binds all tokens again.
+    let old = act_control("oldstale");
+    let (tk, dtk) = if old { (f.tokens.as_str(), p.drop.as_ref().map_or("", |d| d.tokens.as_str())) } else { (f.bind.as_str(), p.drop.as_ref().map_or("", |d| d.bind.as_str())) };
+    // On/off state too: a toggle the page flips during the question would be clicked back.
+    let what = (&f.tag, me, &f.role, &f.name, &f.text, &f.icons, &f.value, tk, p.checked);
     let goes = (&f.href, f.editable, f.field, f.submit, f.in_form, &f.action, &f.method, &f.override_method, &f.submitter);
-    let drop = p.drop.as_ref().map(|d| (&d.tag, &d.role, &d.name, &d.icons, &d.value, &d.tokens, &d.href, &d.action));
+    let drop = p.drop.as_ref().map(|d| (&d.tag, &d.role, &d.name, &d.icons, &d.value, dtk, &d.href, &d.action));
     format!("{what:?}{goes:?}{drop:?}")
 }
 
@@ -3312,7 +3351,9 @@ fn send(app: &AppHandle, seen: u64, a: &ActArgs, l: &Looked) -> Result<(), &'sta
     }
     let (_, what) = action_of(&l.doing);
     let arm = !l.asked && arms(&l.doing);
-    dispatch(app, &l.r, a.tab, l.nav, &a.aim, &l.doing, &l.p, &l.check, arm, None, l.shot, seen).inspect_err(|why| note(&format!("{what} cancelled"), &l.r.t.url, why))?;
+    dispatch(app, &l.r, a.tab, l.nav, &a.aim, &l.doing, &l.p, &l.check, arm, None, l.shot, seen)
+        .map_err(|why| if l.asked { after_allow(why) } else { why })
+        .inspect_err(|why| note(&format!("{what} cancelled"), &l.r.t.url, why))?;
     let detail = match &l.doing {
         Doing::Type { text, enter, .. } => format!("{} characters{}", text.chars().count(), if *enter { ", then Enter" } else { "" }),
         Doing::Key(k) => format!("{:?}", k.key),
@@ -3330,7 +3371,20 @@ fn act(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Reply, &'static str> {
         Err(reply) => return Ok(reply),
     };
     send(app, seen, a, &l)?;
-    after(app, seen, a, &l)
+    Ok(with_answer(after(app, seen, a, &l)?, l.asked))
+}
+
+/// An act() result says whether Iron asked the user first: `"user": "allowed"` (asked, the user said yes,
+/// and it ran) or `"user": "not asked"`. A no, no answer or a stale element is an error instead.
+fn with_answer(mut reply: Reply, asked: bool) -> Reply {
+    if let Some((head, body)) = reply.text.split_once('\n') {
+        if let Ok(Value::Object(mut v)) = serde_json::from_str::<Value>(body) {
+            // A Continue answer (continue_step) is set first and wins.
+            v.entry("user").or_insert(json!(if asked { "allowed" } else { "not asked" }));
+            reply.text = format!("{head}\n{}", Value::Object(v));
+        }
+    }
+    reply
 }
 
 /// After the action: settle, and a stopped page change asks Ali (step 5 and 6).
@@ -3900,11 +3954,11 @@ fn continue_step(app: &AppHandle, seen: u64, r: &Ready, (nav, aim): (u64, &Aim),
     })?;
     same_page(app, r, seen)?;
     pass.spend(app, &bind)?;
-    dispatch(app, r, r.t.id, nav, aim, again, p, check, true, Some(url.to_string()), shot, seen)?;
+    dispatch(app, r, r.t.id, nav, aim, again, p, check, true, Some(url.to_string()), shot, seen).map_err(after_allow)?;
     note("continued a step", &shown, "The user pressed Continue.");
     match settle_act(app, r, r.t.id, nav, seen)? {
         Settled::Stopped(_) => Err(STEP_AGAIN),
-        done => finish(app, r, nav, done, seen),
+        done => finish(app, r, nav, done, seen).map(|reply| with_answer(reply, true)),
     }
 }
 
@@ -3987,15 +4041,19 @@ fn dispatch(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &D
                 // The element moved or changed, or the page's size never came back in 2 s. The
                 // activity log says which, so a failure on a real site names its check.
                 other => {
-                    let why = match other {
-                        "moved:node" => "the element was replaced",
-                        "moved:facts" => "the element changed",
-                        "moved:box" => "the element moved",
-                        "resizing" | "nosize" => "the page size did not settle",
-                        _ => "the element moved or changed",
+                    let (why, err) = match other {
+                        "moved:node" => ("the element was replaced", STALE_NODE),
+                        "moved:facts" => ("the element changed", STALE_FACTS),
+                        "moved:box" => ("the element moved", STALE_BOX),
+                        // Measured 11/12/26: while another question's bar is up the page stays shorter, and a
+                        // press there reaches the button but WebKit makes no click of it. Say so.
+                        "resizing" | "nosize" if confirm::asking() => ("another question is open", OTHER_QUESTION),
+                        "resizing" | "nosize" if matches!(aim, Aim::At(..)) => ("the page size did not settle", STALE_SIZE),
+                        "resizing" | "nosize" => ("the page size did not settle", STALE_PAGE),
+                        _ => ("the element moved or changed", MOVED),
                     };
                     note("last look", &r.t.url, why);
-                    return Err(MOVED);
+                    return Err(err);
                 }
             }
         }
@@ -4091,6 +4149,9 @@ fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doin
     let ptr = pointer(doing);
     let (fp, bx, app2, doing, check, gen, want) = (fingerprint(first), box_of(first), app.clone(), doing.clone(), check.clone(), r.bound.gen, first.id);
     let (vw1, vh1) = (first.vw, first.vh);
+    // A by-ref box is compared on the page (plus the document's scroll), not in the window.
+    let by_ref = matches!(aim, Aim::Id(..)) && !act_control("oldstale");
+    let (wbx, bx) = (bx, if by_ref { [bx[0] + first.sx, bx[1] + first.sy, bx[2], bx[3]] } else { bx });
     let mut args = aim_args(aim, &doing, shot);
     for (k, v) in [("scroll", json!(false)), ("prep", json!(prep)), ("watch", json!(true)), ("pay", json!(crate::risk::pay_list())), ("want", json!(want))] {
         args[k] = v;
@@ -4126,7 +4187,12 @@ fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doin
                 return Err("moved:facts");
             }
             // Selftest control `nobox`: the box is not compared.
-            if moved(box_of(&p), bx) && !act_control("nobox") {
+            let pb = if by_ref { [p.x + p.sx, p.y + p.sy, p.w, p.h] } else { box_of(&p) };
+            // Relaxed: at another page size the box says nothing; the same element and facts do.
+            // By ref the box is compared on the page (a page that scrolled itself is no move). The
+            // size still counts: a grown box puts its center on another spot, maybe a child control.
+            // A fixed or sticky bar keeps its window box while the page scrolls: either box may match.
+            if moved(pb, bx) && (!by_ref || moved(box_of(&p), wbx)) && !act_control("nobox") {
                 return Err("moved:box");
             }
             // The facts were read after the cursor went in: a new reason (a form that now posts,

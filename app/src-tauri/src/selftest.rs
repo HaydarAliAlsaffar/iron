@@ -591,6 +591,7 @@ fn handle(mut s: TcpStream, fx: &Fixture) -> std::io::Result<()> {
             let css = if param(query, "doc").is_some() { "html{scroll-behavior:smooth}" } else { "html,body{height:100%;overflow:hidden} #sc{height:100%;overflow-y:auto;scroll-behavior:smooth}" };
             (200, INNER_SCROLL.replace("__CSS__", css))
         }
+        ("GET", "/sendform") => (200, SEND_FORM.into()),
         ("GET", "/agentpop") => (200, AGENT_POP.into()),
         ("GET", "/agentpopframe") => (200, AGENT_POP_FRAME.into()),
         ("GET", "/popframe") => (200, POP_FRAME.into()),
@@ -5143,6 +5144,21 @@ const INNER_SCROLL: &str = r#"<!doctype html><meta charset="utf-8"><title>inners
 <div id="tail"></div></div>
 <button id="foot" style="position:fixed;bottom:10px;left:300px" onclick="beacon('foot')">Foot button</button>
 <script>function beacon(n){navigator.sendBeacon("/report",JSON.stringify({n:"inner-"+n}))}</script>"#;
+// IRON_ONLY_SEND_MOVED: a contact form shaped like support.sheerid.com's, whose Send button
+// re-renders on every blur as a React form does (new class and data-state, a new text node with the
+// same word). The submit is caught and reported, so nothing navigates.
+const SEND_FORM: &str = r#"<!doctype html><meta charset="utf-8"><title>sendform</title>
+<style>body{margin:0;font:14px sans-serif} .top{height:calc(100vh - 420px)} input,textarea{display:block;margin:6px} .btn{display:block;margin:14px 6px;padding:12px 40px}</style>
+<div class="top"></div>
+<form id="f" method="post" action="/act/contact" onsubmit="event.preventDefault();beacon('submit')">
+<input name="fullname" aria-label="Full name"><input name="email" aria-label="Email address"><input name="confirmemail" aria-label="Confirm email address"><input name="subject" aria-label="Subject">
+<textarea name="comments" id="c" aria-label="Comments"></textarea>
+<button id="send" type="submit" class="btn idle" data-state="idle" data-recipient="support"><img alt="" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="16" height="16">Send</button>
+</form><div style="height:400px"></div>
+<script>var n=0;function beacon(x){navigator.sendBeacon("/report",JSON.stringify({n:"sendform-"+x}))}
+function render(){var b=document.getElementById('send');if(!b)return;n++;b.className='btn r'+n+(n%2?' focus-ring':'');b.dataset.state='r'+n;b.lastChild.replaceWith(document.createTextNode(b.lastChild.textContent))}
+document.addEventListener('focusout',render,true);window.addEventListener('blur',render);
+</script>"#;
 const AGENT_ACT: &str = r#"<!doctype html><meta charset="utf-8"><title>agentact</title>
 <style>body{font:14px sans-serif;margin:8px} form,div{margin:4px 0} #wrap{position:relative;display:inline-block} #veil{position:absolute;left:0;top:0;right:0;bottom:0}</style>
 <div><button id="safe" onclick="beacon('safe')">Show details</button> <a href="/act/next">Next</a></div>
@@ -9027,7 +9043,7 @@ impl Run {
             }
             self.allow_next(None).map_err(|e| format!("{what} (question {id}): {e}"))?;
             let (err, text) = self.agent_result(&rx, 15)?;
-            let ok = [crate::agent_tools::MOVED, crate::agent_tools::PAGE_CHANGED, confirm::CHANGED].contains(&text.as_str());
+            let ok = [crate::agent_tools::ALLOWED_BOX, crate::agent_tools::ALLOWED_FACTS, crate::agent_tools::PAGE_CHANGED, confirm::CHANGED].contains(&text.as_str());
             if !err || !ok {
                 bad.push(format!("{what}: {err} {text:.120}"));
             }
@@ -9612,7 +9628,7 @@ impl Run {
             let (x, y) = mid(&b, "allow");
             click_at(x, y);
             let (err, text) = self.agent_result(&rx, 15)?;
-            if !err || text != crate::agent_tools::MOVED {
+            if !err || text != crate::agent_tools::ALLOWED_MOVED {
                 return Err(format!("a list that appeared during the question: {err} {}", text.lines().next().unwrap_or("")));
             }
             Ok("a click at a list in a frame, Down on it, a click by id over a list two frames down and a list that appeared during the question were all refused".into())
@@ -11773,8 +11789,8 @@ impl Run {
         confirm::deny_all();
         for (what, js, want) in [
             // The same words, the same handler, the same place: only the node is new.
-            ("replaced", "(function(){var f=document.getElementById('far');f.replaceWith(f.cloneNode(true));return 'ok'})()", crate::agent_tools::MOVED),
-            ("moved", "(function(){document.getElementById('far').style.marginLeft='40px';return 'ok'})()", crate::agent_tools::MOVED),
+            ("replaced", "(function(){var f=document.getElementById('far');f.replaceWith(f.cloneNode(true));return 'ok'})()", crate::agent_tools::ALLOWED_NODE),
+            ("moved", "(function(){document.getElementById('far').style.marginLeft='40px';return 'ok'})()", crate::agent_tools::ALLOWED_BOX),
             ("hidden", "(function(){document.getElementById('far').style.visibility='hidden';return 'ok'})()", "That element is not on screen. Scroll to it or read the page again."),
         ] {
             self.reload_agent(tab, "127.0.0.1", "/innerscroll")?;
@@ -13222,6 +13238,15 @@ pub fn spawn(app: AppHandle) {
         #[cfg(target_os = "macos")]
         if std::env::var_os("IRON_ONLY_CIC_R5").is_some() {
             run.cic_r5();
+            let ok = run.results.iter().all(|&b| b);
+            println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
+            run.app.exit(i32::from(!ok));
+            return;
+        }
+        // Developer shortcut: only the refused-Send lines (IRON_ONLY_SEND_MOVED=1; selftest_send.rs).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("IRON_ONLY_SEND_MOVED").is_some() {
+            run.send_group();
             let ok = run.results.iter().all(|&b| b);
             println!("{}", if ok { "ALL PASS" } else { "SOME FAILED" });
             run.app.exit(i32::from(!ok));
@@ -24990,6 +25015,10 @@ mod approvals_group;
 #[cfg(target_os = "macos")]
 #[path = "selftest_free.rs"]
 mod free_group;
+// ---- Refused Send after Allow (IRON_ONLY_SEND_MOVED), in selftest_send.rs ----
+#[cfg(target_os = "macos")]
+#[path = "selftest_send.rs"]
+mod send_group;
 // ---- Tab audio and mute (IRON_ONLY_MUTE), in selftest_mute.rs ----
 #[cfg(target_os = "macos")]
 #[path = "selftest_mute.rs"]

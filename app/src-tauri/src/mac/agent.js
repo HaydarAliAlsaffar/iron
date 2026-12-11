@@ -513,6 +513,17 @@
     }
     return W(out.filter(Boolean).join(" "), 600);
   }
+  // tokensOf without what a page restyles on focus, hover and press (class, data-state and the
+  // like, 11/12/26): a handler may read any other data-* (a recipient), so those stay bound.
+  var UI_STATE = /^data-(state|focus|focused|focus-visible|focus-within|hover|hovered|pressed|active|highlighted)$/;
+  function bindOf(el) {
+    var out = [el.id, attr(el, "name")];
+    for (var i = 0; i < el.attributes.length && i < 40; i++) {
+      var a = el.attributes[i];
+      if (a.name.indexOf("data-") === 0 && !UI_STATE.test(a.name)) out.push(a.name.slice(5), String(a.value).slice(0, 100));
+    }
+    return W(out.filter(Boolean).join(" "), 600);
+  }
   function iconsOf(el) {
     var out = [attr(el, "title")], q = inForm(el, "img[alt],svg title,[aria-label],[title]");
     for (var i = 0; i < q.length && i < 10; i++) {
@@ -723,7 +734,7 @@
       // Never a field's text (that is its value).
       text: !/^(textarea|select|input)$/.test(t) && !ce ? textOf(el, 100) : "",
       value: t === "input" && /^(button|submit|reset)$/.test(el.type) && !marked(el) ? W(el.value, 100) : "",
-      tokens: tokensOf(el), href: t === "a" ? abs(attr(el, "href")) : (t === "iframe" || t === "frame") ? abs(attr(el, "src")) : "",
+      tokens: tokensOf(el), bind: bindOf(el), href: t === "a" ? abs(attr(el, "href")) : (t === "iframe" || t === "frame") ? abs(attr(el, "src")) : "",
       editable: t === "textarea" || ce, field: t === "select" || (t === "input" && !/^(button|submit|reset|image)$/.test(el.type)) || t === "textarea" || ce,
       submit: submit, in_form: !!form, action: action, method: method, override_method: W(over, 20), submitter: sub,
       fields: fields, hidden: hid, more: more, compose: compose, nearby: box ? textOf(box, 2000) : "",
@@ -892,6 +903,8 @@
       w.focused = focused;
     }
     w.id = mine;
+    w.sx = scrollX;
+    w.sy = scrollY;
     w.text = text;
     // By id, the click lands on what is drawn at the center: a control inside the element's open
     // shadow root is the one whose words count.
