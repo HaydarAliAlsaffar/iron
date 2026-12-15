@@ -505,3 +505,15 @@ pub fn unlink(path: &Path) -> io::Result<()> {
     // SAFETY: the path ends in a zero.
     unsafe { DeleteFileW(PCWSTR(p.as_ptr())) }.map_err(io::Error::from)
 }
+
+/// `%TEMP%\\Iron\\<16 hex>`: a socket folder for data folder `data` (its path hashed, so profiles and
+/// copies do not meet). Made if missing. The user's Temp folder is private to the user.
+pub fn sock_dir(data: &Path) -> std::path::PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in data.to_string_lossy().to_lowercase().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let d = std::env::temp_dir().join("Iron").join(format!("{h:016x}"));
+    let _ = std::fs::create_dir_all(&d);
+    d
+}

@@ -1609,7 +1609,8 @@ fn user_temp_base() -> Option<PathBuf> {
 }
 #[cfg(windows)]
 fn user_temp_base() -> Option<PathBuf> {
-    let d = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Iron").join("Temp");
+    // Temp, not AppData: AF_UNIX socket files under AppData can be undeletable (agent.rs socket_dir).
+    let d = std::env::temp_dir().join("Iron").join("Jobs");
     std::fs::create_dir_all(&d).ok()?;
     Some(d)
 }

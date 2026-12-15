@@ -421,6 +421,17 @@ fn ours_socket(path: &Path) -> Option<bool> {
     lstat(path).ok().map(|s| s.ours)
 }
 
+/// The folder the agent socket lives in for data folder `data`. macOS: the data folder itself.
+/// Windows: a private folder under the user's Temp folder, because on some PCs an AF_UNIX socket
+/// file under AppData can never be deleted again (error 1920, seen on Ali's PC 15/12/26), so the
+/// next start could not bind.
+pub fn socket_dir(data: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    return crate::win::sock_dir(data);
+    #[cfg(not(windows))]
+    data.to_path_buf()
+}
+
 /// Remove the socket file. Windows: by name (DeleteFileW); std opens the file first, which an
 /// AF_UNIX socket file refuses.
 fn unlink(path: &Path) -> std::io::Result<()> {
@@ -485,6 +496,7 @@ fn clear_stale(path: &Path) -> Result<(), Fail> {
 
 /// At launch: the switch is off, so a socket left by a crash goes.
 pub fn remove_stale(dir: &Path) {
+    let dir = socket_dir(dir);
     if let Err(Fail(_, why)) = clear_stale(&dir.join(SOCKET)) {
         log(why);
     }
@@ -519,9 +531,10 @@ static START: Mutex<()> = Mutex::new(());
 
 /// `start`, unless a Stop came after `seen` (a queued click or call older than the latest Stop).
 pub fn start_if(dir: &Path, seen: u64) -> Result<(), String> {
+    let dir = socket_dir(dir);
     let r = {
         let _one = START.lock().unwrap_or_else(|e| e.into_inner());
-        start_one(dir, seen)
+        start_one(&dir, seen)
     };
     r.map_err(|Fail(say, why)| {
         log(why);
