@@ -102,6 +102,38 @@ pub const HIDDEN_LOADING: &str = "Hidden page still loading; open it visible to 
 #[cfg(not(target_os = "macos"))]
 const NO_WINDOWS: &str = "Not available on Windows yet.";
 
+/// A tab's view as the agent's input sees it, and the input module for it.
+#[cfg(target_os = "macos")]
+type PageView = objc2_web_kit::WKWebView;
+#[cfg(windows)]
+type PageView = crate::winview::PageView;
+#[cfg(target_os = "macos")]
+use crate::mac::input as pinput;
+#[cfg(windows)]
+use crate::wininput as pinput;
+/// agent.js's answer: (page number, JSON text) or why not.
+#[cfg(any(target_os = "macos", windows))]
+type AgentAnswer = Result<(u64, String), String>;
+
+/// agent.js "fire" (a right click's events, a list's option), not waited for.
+#[cfg(any(target_os = "macos", windows))]
+fn fire(view: &PageView, nav: u64, args: &Value) {
+    #[cfg(target_os = "macos")]
+    crate::mac::channel::agent_fire(view, nav, args);
+    #[cfg(windows)]
+    crate::winview::agent_fire(view, nav, args);
+}
+
+/// Is the view loading a page now? Main thread.
+#[cfg(any(target_os = "macos", windows))]
+fn view_loading(view: &PageView) -> bool {
+    // SAFETY: main thread (agent answers run there), a live view.
+    #[cfg(target_os = "macos")]
+    return unsafe { view.isLoading() };
+    #[cfg(windows)]
+    view.is_loading()
+}
+
 /// What a tool gives back: the text, and whether it is an error (MCP `isError`).
 #[derive(Debug, PartialEq)]
 pub struct Reply {
@@ -1703,7 +1735,7 @@ pub static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub static HOLD_INPUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static INPUT_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn hold_input() {
     if HOLD_INPUT_MS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
         INPUT_HELD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1866,14 +1898,14 @@ fn same_page(app: &AppHandle, r: &Ready, seen: u64) -> Result<(), &'static str> 
 /// Run agent.js in the tab (on the main thread) and wait for its answer: (page number, JSON text).
 /// The main-thread job first checks that the tab is still on the page `b` (no gap between the
 /// checks and the run), and the answer is checked again by `same_page`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn run_script(app: &AppHandle, b: &Bound, tab: u32, op: &'static str, args: Value, want_nav: Option<u64>, seen: u64) -> Result<(u64, String), &'static str> {
     run_job(app, b, tab, op, args, want_nav, seen, |_, nav, text| Ok((nav, text)))
 }
 
 /// `run_script`, with `then` run on the main thread with the tab's view as soon as the answer comes,
 /// if the tab is still on the same page (step 5: the last check and the native events, no gap).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 fn run_job(
     app: &AppHandle,
@@ -1883,7 +1915,7 @@ fn run_job(
     mut args: Value,
     want_nav: Option<u64>,
     seen: u64,
-    then: impl FnOnce(&objc2_web_kit::WKWebView, u64, String) -> crate::mac::channel::AgentAnswer + Send + 'static,
+    then: impl FnOnce(&PageView, u64, String) -> AgentAnswer + Send + 'static,
 ) -> Result<(u64, String), &'static str> {
     let (tx, rx) = std::sync::mpsc::channel();
     let label = format!("tab-{tab}");
@@ -1898,7 +1930,10 @@ fn run_job(
         let done = crate::hidden::admit(gen, || {
             crate::hidden::admit_hold();
             if still(&app2, tab, &b, seen, conn) {
+                #[cfg(target_os = "macos")]
                 crate::mac::channel::agent_run_then(&label, op, &args, want_nav, tx2, then);
+                #[cfg(windows)]
+                crate::winview::agent_run_then(&label, b.nav, op, &args, want_nav, tx2, then);
             } else {
                 let _ = tx2.send(Err(STALE.into()));
             }
@@ -1911,36 +1946,6 @@ fn run_job(
     wait_answer(&rx, seen, gen)
 }
 
-/// Windows: agent.js in Iron's private world through WebView2's DevTools calls (winview.rs). The page
-/// number is the tab's commit count from `b`; `same_page` checks the answer again as on the Mac.
-#[cfg(windows)]
-fn run_script(app: &AppHandle, b: &Bound, tab: u32, op: &'static str, mut args: Value, _want_nav: Option<u64>, seen: u64) -> Result<(u64, String), &'static str> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let label = format!("tab-{tab}");
-    if let (Some(a), Value::Object(extra)) = (args.as_object_mut(), secret_args()) {
-        a.extend(extra);
-    }
-    hold(&HOLD_BEFORE_MS);
-    let (app2, b, gen, conn) = (app.clone(), b.clone(), b.gen, conn_of(seen));
-    app.run_on_main_thread(move || {
-        let tx2 = tx.clone();
-        let done = crate::hidden::admit(gen, || {
-            crate::hidden::admit_hold();
-            if still(&app2, tab, &b, seen, conn) {
-                crate::winview::agent_run(&label, b.nav, op, &args, move |r| {
-                    let _ = tx2.send(r);
-                });
-            } else {
-                let _ = tx2.send(Err(STALE.into()));
-            }
-        });
-        if done.is_none() {
-            let _ = tx.send(Err(STALE.into()));
-        }
-    })
-    .map_err(|_| NOT_READY)?;
-    wait_answer(&rx, seen, gen)
-}
 
 /// How long a hidden page's load, network and DOM must all be quiet before it counts as settled.
 const QUIET_FOR: Duration = Duration::from_millis(500);
@@ -2874,9 +2879,9 @@ fn parse_probed(answer: &str) -> Option<Probe> {
 }
 
 /// The `then` of a facts run: the answer, wrapped with the gap measured now.
-#[cfg(target_os = "macos")]
-fn with_gap(view: &objc2_web_kit::WKWebView, text: &str) -> String {
-    let gap = serde_json::from_str::<Probe>(text).ok().and_then(|p| crate::mac::input::gap(view, p.vw, p.vh));
+#[cfg(any(target_os = "macos", windows))]
+fn with_gap(view: &PageView, text: &str) -> String {
+    let gap = serde_json::from_str::<Probe>(text).ok().and_then(|p| pinput::gap(view, p.vw, p.vh));
     format!("{{\"gap\":{},\"p\":{text}}}", serde_json::to_string(&gap).unwrap_or_else(|_| "null".into()))
 }
 
@@ -3281,7 +3286,7 @@ fn aim_args(aim: &Aim, doing: &Doing, shot: Option<(f64, f64)>) -> Value {
 pub static BEFORE_SEND: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 /// An action looked at, decided and (if it asked) approved, ready to go.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 struct Looked {
     r: Ready,
     nav: u64,
@@ -3293,11 +3298,11 @@ struct Looked {
     shot: Option<(f64, f64)>,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn act(_: &AppHandle, _: u64, _: &ActArgs) -> Result<Reply, &'static str> {
-    Err(NO_WINDOWS) // shortcut: 2c adds Windows input
+    Err(NO_WINDOWS)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn keys(_: &AppHandle, _: u64, _: u32, _: &[Press]) -> Result<Reply, &'static str> {
     Err(NO_WINDOWS)
 }
@@ -3308,7 +3313,7 @@ fn go_history(_: &AppHandle, _: u64, _: u32, _: bool) -> Result<Reply, &'static 
 
 /// The first look, the risk rules and the question (steps 1 to 3 above). Ok(Err(reply)): a refusal
 /// about the target, or form_input with nothing to change (the tab's state).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn look(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Result<Looked, Reply>, &'static str> {
     use crate::risk;
     let r = ready(app, a.tab, seen)?;
@@ -3385,7 +3390,7 @@ fn look(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Result<Looked, Reply>
 
 /// Send what `look` approved (step 4). A double or triple click is that many single clicks, each
 /// checked again right before it goes.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn send(app: &AppHandle, seen: u64, a: &ActArgs, l: &Looked) -> Result<(), &'static str> {
     #[cfg(feature = "selftest")]
     {
@@ -3409,7 +3414,7 @@ fn send(app: &AppHandle, seen: u64, a: &ActArgs, l: &Looked) -> Result<(), &'sta
 }
 
 /// Every action but keys: look, send, settle (steps 1 to 6).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn act(app: &AppHandle, seen: u64, a: &ActArgs) -> Result<Reply, &'static str> {
     let l = match look(app, seen, a)? {
         Ok(l) => l,
@@ -3433,7 +3438,7 @@ fn with_answer(mut reply: Reply, asked: bool) -> Reply {
 }
 
 /// After the action: settle, and a stopped page change asks Ali (step 5 and 6).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn after(app: &AppHandle, seen: u64, a: &ActArgs, l: &Looked) -> Result<Reply, &'static str> {
     match settle_act(app, &l.r, a.tab, l.nav, seen)? {
         Settled::Stopped(url) => {
@@ -3449,7 +3454,7 @@ fn after(app: &AppHandle, seen: u64, a: &ActArgs, l: &Looked) -> Result<Reply, &
 
 /// `computer` key: each press goes to the focused element, and each is looked at, decided (and
 /// asked about) on its own, since a Tab moves the focus. A press that makes a new page ends the run.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn keys(app: &AppHandle, seen: u64, tab: u32, presses: &[Press]) -> Result<Reply, &'static str> {
     let mut last: Option<(ActArgs, Looked)> = None;
     // agent.js's keydown count before the first key, and the keys sent since (Select All is a
@@ -3508,7 +3513,7 @@ fn keys(app: &AppHandle, seen: u64, tab: u32, presses: &[Press]) -> Result<Reply
 /// Wait (at most 2 s) until the page has seen `want` keydowns (`what` "n") or mouseups ("m"):
 /// agent.js counts them in Iron's world. A page that stops them before Iron's listener, or never
 /// takes them, fails closed.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn landed(app: &AppHandle, r: &Ready, tab: u32, nav: u64, what: &str, want: u64, seen: u64) -> Result<(), &'static str> {
     let end = Instant::now() + Duration::from_secs(2);
     loop {
@@ -3980,7 +3985,7 @@ fn close_tab(app: &AppHandle, seen: u64, tab: u32) -> Result<Reply, &'static str
 
 /// The navigation stop cancelled `url`: ask Ali (Continue or Leave it). Continue runs the action
 /// once more, checked again, with a one-time pass for that address.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 fn continue_step(app: &AppHandle, seen: u64, r: &Ready, (nav, aim): (u64, &Aim), again: &Doing, p: &Probe, check: &Recheck, first: &Binding, url: &str, shot: Option<(f64, f64)>) -> Result<Reply, &'static str> {
     let shown = safe_url(url);
@@ -4008,7 +4013,7 @@ fn continue_step(app: &AppHandle, seen: u64, r: &Ready, (nav, aim): (u64, &Aim),
 }
 
 /// The result after an action: the state, with `changed` navigated, dom or none.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn finish(app: &AppHandle, r: &Ready, nav: u64, done: Settled, seen: u64) -> Result<Reply, &'static str> {
     // A tab the action opened (target=_blank, window.open) is named, so Claude can use it.
     let new_tab = |mut v: Value| {
@@ -4044,7 +4049,7 @@ fn finish(app: &AppHandle, r: &Ready, nav: u64, done: Settled, seen: u64) -> Res
 /// side effects, every 100 ms, up to 2 s) until the page has the first look's size and gap; then one
 /// full look. If that look still sees another size it answers "resizing" and the whole step repeats
 /// (20 times at most). The activity log names the check behind a MOVED.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 fn dispatch(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &Doing, first: &Probe, check: &Recheck, arm: bool, pass: Option<String>, shot: Option<(f64, f64)>, seen: u64) -> Result<(), &'static str> {
     let gap1 = if pointer(doing) { first.gap.ok_or(NO_INPUT)? } else { first.gap.unwrap_or(0.0) };
@@ -4109,7 +4114,7 @@ fn dispatch(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &D
 /// Has the page the size `first` had (and, for a pointer action, gap `gap1` above it)? Asked every
 /// 100 ms for up to 2 s; false if it never came back. agent.js "size" reads only innerWidth and
 /// innerHeight: no focus, no hit test.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 fn size_settled(app: &AppHandle, r: &Ready, tab: u32, nav: u64, first: &Probe, gap1: Option<f64>, seen: u64) -> Result<bool, &'static str> {
     let (vw1, vh1) = (first.vw, first.vh);
@@ -4120,7 +4125,7 @@ fn size_settled(app: &AppHandle, r: &Ready, tab: u32, nav: u64, first: &Probe, g
         let (_, ok) = run_job(app, &r.bound, tab, "size", json!({}), Some(nav), seen, move |view, nav, text| {
             let v: Value = serde_json::from_str(&text).unwrap_or_default();
             let (vw, vh) = (v["vw"].as_f64().unwrap_or(0.0), v["vh"].as_f64().unwrap_or(0.0));
-            let gap_ok = gap1.is_none_or(|g1| crate::mac::input::gap(view, vw, vh).is_some_and(|g| (g - g1).abs() <= 0.5));
+            let gap_ok = gap1.is_none_or(|g1| pinput::gap(view, vw, vh).is_some_and(|g| (g - g1).abs() <= 0.5));
             let same = (vw - vw1).abs() <= 0.5 && (vh - vh1).abs() <= 0.5 && gap_ok;
             Ok((nav, if same { "ok" } else { "wait" }.to_string()))
         })?;
@@ -4167,8 +4172,34 @@ fn key_event(k: Press) -> (&'static str, &'static str, u16, u8, bool) {
     (ch, plain, code, k.mods, f)
 }
 
+/// Windows: the key as DOM key and code names, the Windows virtual key and the text it types.
+#[cfg(windows)]
+fn press_key(view: &PageView, k: Press) -> Result<(), &'static str> {
+    if k.key == Key::SelectAll {
+        return pinput::select_all(view);
+    }
+    let (key, code, vk, text) = match k.key {
+        Key::Enter => ("Enter", "Enter", 13, "\r"),
+        Key::Tab => ("Tab", "Tab", 9, ""),
+        Key::Escape => ("Escape", "Escape", 27, ""),
+        Key::Backspace => ("Backspace", "Backspace", 8, ""),
+        Key::Delete => ("Delete", "Delete", 46, ""),
+        Key::Space => (" ", "Space", 32, " "),
+        Key::Up => ("ArrowUp", "ArrowUp", 38, ""),
+        Key::Down => ("ArrowDown", "ArrowDown", 40, ""),
+        Key::Left => ("ArrowLeft", "ArrowLeft", 37, ""),
+        Key::Right => ("ArrowRight", "ArrowRight", 39, ""),
+        Key::Home => ("Home", "Home", 36, ""),
+        Key::End => ("End", "End", 35, ""),
+        Key::PageUp => ("PageUp", "PageUp", 33, ""),
+        Key::PageDown => ("PageDown", "PageDown", 34, ""),
+        Key::SelectAll => ("a", "KeyA", 65, "a"),
+    };
+    pinput::press(view, key, code, vk, text, k.mods)
+}
+
 #[cfg(target_os = "macos")]
-fn press_key(view: &objc2_web_kit::WKWebView, k: Press) -> Result<(), &'static str> {
+fn press_key(view: &PageView, k: Press) -> Result<(), &'static str> {
     use crate::mac::input;
     if k.key == Key::SelectAll {
         return input::select_all(view);
@@ -4181,10 +4212,10 @@ fn press_key(view: &objc2_web_kit::WKWebView, k: Press) -> Result<(), &'static s
     input::press(view, ch, plain, code, flags)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doing: &Doing, click: u8, first: &Probe, check: &Recheck, gap1: f64, arm: bool, pass: Option<String>, shot: Option<(f64, f64)>, seen: u64) -> Result<String, &'static str> {
-    use crate::mac::input;
+    use pinput as input;
     // `new_tab` names only a tab this action opens, never one a page opened before it (cleared once
     // per action: the second click of a double click keeps the first click's tab).
     if click == 1 {
@@ -4276,7 +4307,7 @@ fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doin
                     Doing::Click { button: Button::Left, mods, .. } => input::click_n(view, p.cx, p.cy, p.vw, gap1, isize::from(click), *mods),
                     // No native right click: WebKit's own menu would open and hold the main thread.
                     Doing::Click { button: Button::Right, .. } => {
-                        crate::mac::channel::agent_fire(view, nav, &json!({"fire": "context", "want": want, "x": p.cx, "y": p.cy}));
+                        fire(view, nav, &json!({"fire": "context", "want": want, "x": p.cx, "y": p.cy}));
                         Ok(())
                     }
                     Doing::Type { text, enter, .. } => (if text.is_empty() { Ok(()) } else { input::insert_text(view, text) }).and_then(|()| if *enter { input::enter(view) } else { Ok(()) }),
@@ -4285,7 +4316,7 @@ fn dispatch_once(app: &AppHandle, r: &Ready, tab: u32, nav: u64, aim: &Aim, doin
                     Doing::Drag(..) => input::drag(view, (p.cx, p.cy), (p.tx, p.ty), p.vw, gap1),
                     Doing::Choose(o) => {
                         if !act_control("nochoose") {
-                            crate::mac::channel::agent_fire(view, nav, &json!({"fire": "choose", "want": want, "option": o, "index": p.option}));
+                            fire(view, nav, &json!({"fire": "choose", "want": want, "option": o, "index": p.option}));
                         }
                         Ok(())
                     }
@@ -4331,11 +4362,10 @@ fn act_json(t: &GroupTab, nav: u64, st: &RawState, changed: &str) -> Value {
 
 /// agent.js "state" on page `nav`, and whether the view is still loading (a navigation may be on
 /// its way). PAGE_CHANGED if the page is a new one by now.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn state_probe(app: &AppHandle, r: &Ready, tab: u32, nav: u64, seen: u64) -> Result<(bool, RawState), &'static str> {
     let (_, out) = run_job(app, &r.bound, tab, "state", json!({"els": true}), Some(nav), seen, |view, nav, text| {
-        // SAFETY: main thread (the completion of an evaluateJavaScript call), a live view.
-        let loading = unsafe { view.isLoading() };
+        let loading = view_loading(view);
         Ok((nav, format!("{{\"loading\":{loading},\"st\":{text}}}")))
     })?;
     #[derive(Deserialize)]
@@ -4350,7 +4380,7 @@ fn state_probe(app: &AppHandle, r: &Ready, tab: u32, nav: u64, seen: u64) -> Res
 /// Wait for the action to settle, looking at the Stop count and the tab every 50 ms: a new page
 /// until it commits and loads (at most 10 s), else 300 ms with no page change and no load under way
 /// (at most 3 s). The navigation stop's cancel is noticed here.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn settle_act(app: &AppHandle, r: &Ready, tab: u32, nav: u64, seen: u64) -> Result<Settled, &'static str> {
     let start = Instant::now();
     loop {

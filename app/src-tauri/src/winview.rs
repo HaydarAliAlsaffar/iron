@@ -32,6 +32,8 @@ struct Tab {
     pending: Option<String>,
     /// The window the page sits in (a real click or key press inside it is a gesture).
     host: isize,
+    /// Commits seen (agent answers from an older page are dropped).
+    commits: u64,
     /// The view's controller (shows a background tab for a moment for the agent's picture).
     controller: ICoreWebView2Controller,
     /// Iron's private script world on the current page (a DevTools context id). Cleared at each commit.
@@ -77,7 +79,7 @@ pub fn attach(app: &AppHandle, label: &str) {
             let mut host = windows::Win32::Foundation::HWND::default();
             let _ = controller.ParentWindow(&mut host);
             TABS.with(|t| {
-                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize, world: None, controller: controller.clone() });
+                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize, world: None, controller: controller.clone(), commits: 0 });
             });
         }
     });
@@ -228,6 +230,7 @@ pub fn committed(label: &str, top: Option<&str>) {
         if let Some(t) = m.borrow_mut().get_mut(label) {
             t.pending = None;
             t.world = None;
+            t.commits += 1;
             let before = t.map.len();
             match top {
                 Some(h) => {
@@ -895,4 +898,57 @@ pub fn hide_again(label: &str) {
             }
         }
     });
+}
+
+// ---- The agent's view of a tab (agent_tools.rs `PageView` on Windows) ----
+
+/// A tab's view as the agent's input and checks see it. Made on the main thread for one call.
+pub struct PageView {
+    view: ICoreWebView2,
+    label: String,
+}
+
+impl PageView {
+    /// One DevTools call whose answer nobody waits for (input events: they run in order).
+    pub fn send(&self, method: &str, params: serde_json::Value) {
+        devtools(&self.view, method, &params, |r| {
+            if let Err(e) = r {
+                crate::crumbs::note("agent", &format!("input call failed: {e}"));
+            }
+        });
+    }
+
+    /// Is the tab loading a page now?
+    pub fn is_loading(&self) -> bool {
+        loading(&self.label).unwrap_or(false)
+    }
+}
+
+/// agent.js `op` on page `nav` of tab `label`, then `then` with the view, right away in the answer's
+/// own main-thread turn (as mac/channel.rs `agent_run_then`). A commit in between makes it stale.
+pub fn agent_run_then(label: &str, nav: u32, op: &str, args: &serde_json::Value, want_nav: Option<u64>, reply: std::sync::mpsc::Sender<Result<(u64, String), String>>, then: impl FnOnce(&PageView, u64, String) -> Result<(u64, String), String> + 'static) {
+    if want_nav.is_some_and(|w| w != u64::from(nav)) {
+        let _ = reply.send(Err("stale".into()));
+        return;
+    }
+    let Some((view, commits)) = TABS.with(|m| m.borrow().get(label).map(|t| (t.view.clone(), t.commits))) else {
+        let _ = reply.send(Err("no view".into()));
+        return;
+    };
+    let l = label.to_string();
+    agent_eval(label, agent_script(nav, op, args), move |r| {
+        let now = TABS.with(|m| m.try_borrow().ok().and_then(|m| m.get(&l).map(|t| t.commits)));
+        let answer = match r {
+            Ok(text) if now == Some(commits) => then(&PageView { view, label: l }, u64::from(nav), text),
+            Ok(_) => Err("stale".into()),
+            Err(e) => Err(e),
+        };
+        let _ = reply.send(answer);
+    });
+}
+
+/// agent.js "fire" on page `nav` (a right click's events or a list's option). Not waited for.
+pub fn agent_fire(v: &PageView, nav: u64, args: &serde_json::Value) {
+    let nav = u32::try_from(nav).unwrap_or(0);
+    agent_eval(&v.label, agent_script(nav, "fire", args), |_| {});
 }
