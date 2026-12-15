@@ -721,8 +721,7 @@ pub fn publish(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Result<
 /// not used: it changes when an external disk is remounted. A swapped-in file has a new birth time even
 /// if it reuses the inode. None when either cannot be read (the row then records NO_ID).
 fn id_of(m: &std::fs::Metadata) -> Option<(u64, u64)> {
-    // shortcut: Windows has no inode here; it needs a real identity (file index + creation time)
-    // before quarantine is turned on there, or every Windows row would be NO_ID and refused (2c).
+    // Windows: a Metadata has no file index; handle_id and identity use win::file_id instead.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -738,6 +737,9 @@ fn id_of(m: &std::fs::Metadata) -> Option<(u64, u64)> {
 
 /// The identity of an open file: the handle itself, so nothing can be swapped between the look and the answer.
 fn handle_id(f: &File) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    return crate::win::file_id(f);
+    #[cfg(not(windows))]
     f.metadata().ok().and_then(|m| id_of(&m))
 }
 
@@ -753,6 +755,8 @@ fn publish_with_id(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Res
             use std::os::unix::fs::OpenOptionsExt;
             OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | libc::O_NONBLOCK).open(staged).ok()
         };
+        #[cfg(windows)]
+        let held = crate::win::open_no_follow(staged).ok();
         for n in 1..=MAX_NUMBER {
             let target = dir.join(numbered(name, n));
             match std::fs::hard_link(staged, &target) {
@@ -768,8 +772,12 @@ fn publish_with_id(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Res
                         let there = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | libc::O_NONBLOCK).open(&target).ok().and_then(|f| handle_id(&f));
                         if seen.is_some() && seen == there { seen } else { None }
                     };
-                    #[cfg(not(unix))]
-                    let id = None;
+                    #[cfg(windows)]
+                    let id = {
+                        let seen = held.as_ref().and_then(handle_id);
+                        let there = crate::win::path_id(&target);
+                        if seen.is_some() && seen == there { seen } else { None }
+                    };
                     return Ok((target, id));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -783,7 +791,10 @@ fn publish_with_id(staged: &Path, dir: &Path, name: &str, link: bool) -> io::Res
         #[cfg(target_os = "macos")]
         crate::mac::ensure_quarantine(&target).map_err(io::Error::other)?;
         io::copy(&mut File::open(staged)?, &mut out)?;
-        out.sync_all()
+        out.sync_all()?;
+        #[cfg(windows)]
+        crate::win::ensure_motw(&target).map_err(io::Error::other)?;
+        Ok(())
     })();
     if let Err(e) = copied {
         let _ = std::fs::remove_file(&target);
@@ -1219,11 +1230,10 @@ fn quarantine(path: &Path) -> Result<(), String> {
         }
         Ok(())
     }
-    // shortcut: no Mark of the Web (Zone.Identifier) yet, so other systems never publish; 2c.
-    #[cfg(not(target_os = "macos"))]
+    // Windows: the Mark of the Web (a Zone.Identifier stream, zone 3).
+    #[cfg(windows)]
     {
-        let _ = path;
-        Err("no quarantine on this system yet".into())
+        crate::win::ensure_motw(path).map(|_| ())
     }
 }
 
@@ -1296,13 +1306,37 @@ fn check_finished_with(f: &Finished, quarantine: bool) -> Result<Option<(u64, u6
         }
         Ok(found)
     }
-    // shortcut: no file checks on Windows yet (2c); Open is Mac only for now.
-    #[cfg(not(unix))]
-    Err("not supported on this system yet".into())
+    #[cfg(windows)]
+    {
+        let file = crate::win::open_no_follow(&f.path).map_err(|_| gone())?;
+        let meta = file.metadata().map_err(|_| gone())?;
+        // A link or junction is opened as itself and is not a plain file.
+        if !meta.file_type().is_file() || std::fs::symlink_metadata(&f.path).map(|m| !m.file_type().is_file()).unwrap_or(true) {
+            return Err(gone());
+        }
+        if f.identity == Some(NO_ID) {
+            return Err("this download has no recorded file id".into());
+        }
+        let found = handle_id(&file);
+        if f.identity.is_some_and(|known| Some(known) != found) {
+            return Err("the file was replaced after it was downloaded".into());
+        }
+        let changed_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+        if !file_unchanged(meta.len(), f.bytes, changed_ms, f.finished_ms) && !control("nochange") {
+            return Err("the file was changed after it was downloaded".into());
+        }
+        if quarantine && !crate::win::has_motw(&f.path) {
+            return Err("the file lost its Windows safety mark".into());
+        }
+        Ok(found)
+    }
 }
 
 /// The identity (inode, birth time) of the file at `path` itself (a symlink is not followed).
 pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    return crate::win::path_id(path);
+    #[cfg(not(windows))]
     std::fs::symlink_metadata(path).ok().and_then(|m| id_of(&m))
 }
 
@@ -1335,11 +1369,16 @@ fn open_inner<R: Runtime>(app: &AppHandle<R>, id: i64, with: Option<&'static str
         Some(fixed) => crate::mac::open_file_with(&f.path, fixed),
         None => crate::mac::open_file(&f.path),
     }).map_err(|e| e.to_string());
-    // shortcut: no open on Windows yet (2c).
-    #[cfg(all(not(feature = "selftest"), not(target_os = "macos")))]
+    // Windows: always the default app ("with" names a Mac app).
+    #[cfg(all(not(feature = "selftest"), windows))]
     {
-        let _ = f;
-        Err("not supported on this system yet".into())
+        let _ = with;
+        app.run_on_main_thread(move || {
+            if let Err(e) = crate::win::shell_open(&f.path) {
+                eprintln!("download: {e}");
+            }
+        })
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -1504,12 +1543,14 @@ pub fn reveal<R: Runtime>(app: &AppHandle<R>, id: i64) -> Result<(), String> {
     }
     #[cfg(all(not(feature = "selftest"), target_os = "macos"))]
     return app.run_on_main_thread(move || crate::mac::reveal(&path)).map_err(|e| e.to_string());
-    // shortcut: no reveal on Windows yet (2c uses explorer /select through an argument list).
-    #[cfg(all(not(feature = "selftest"), not(target_os = "macos")))]
-    {
-        let _ = path;
-        Err("not supported on this system yet".into())
-    }
+    #[cfg(all(not(feature = "selftest"), windows))]
+    return app
+        .run_on_main_thread(move || {
+            if let Err(e) = crate::win::reveal(&path) {
+                eprintln!("download: {e}");
+            }
+        })
+        .map_err(|e| e.to_string());
 }
 
 /// Move finished download `id` to the Trash (never an unlink), then drop its row. Same checks as
@@ -1531,9 +1572,8 @@ pub fn trash(app: &AppHandle, id: i64) -> Result<(), String> {
     }
     #[cfg(all(not(feature = "selftest"), target_os = "macos"))]
     crate::mac::trash(&path)?;
-    // shortcut: no Trash on Windows yet (2c).
-    #[cfg(all(not(feature = "selftest"), not(target_os = "macos")))]
-    return Err("not supported on this system yet".into());
+    #[cfg(all(not(feature = "selftest"), windows))]
+    crate::win::trash(&path)?;
     app.state::<crate::db::Db>().run(|c| c.execute("DELETE FROM downloads WHERE id = ?1 AND state IN ('done', 'recovered')", [id]))?;
     changed(app);
     Ok(())

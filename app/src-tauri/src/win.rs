@@ -382,3 +382,95 @@ pub fn mcp_bridge(sock: &Path) -> i32 {
     drop(t);
     0
 }
+
+// ---- Downloads: file identity, Mark of the Web, open, reveal, Recycle Bin ----
+
+/// The identity of an open file: (file index, volume serial). Same pair means the same file.
+pub fn file_id(f: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for the call.
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
+    Some((((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64, info.dwVolumeSerialNumber as u64))
+}
+
+/// Open `path` itself for reading: a link or junction is opened as the link, never followed.
+pub fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    std::fs::OpenOptions::new().read(true).custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0).open(path)
+}
+
+/// The identity of the file at `path` itself (links not followed).
+pub fn path_id(path: &Path) -> Option<(u64, u64)> {
+    open_no_follow(path).ok().and_then(|f| file_id(&f))
+}
+
+fn zone_stream(path: &Path) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(":Zone.Identifier");
+    s.into()
+}
+
+/// The file has a Mark of the Web (an internet zone note that Windows checks before it runs the file).
+pub fn has_motw(path: &Path) -> bool {
+    std::fs::read_to_string(zone_stream(path)).map(|t| t.lines().any(|l| l.trim().starts_with("ZoneId=") && l.trim() != "ZoneId=0")).unwrap_or(false)
+}
+
+/// Make sure the file has a Mark of the Web (zone 3, internet). Ok(true) if it was there already.
+/// Fails on a drive without alternate streams (FAT); downloads then fail closed.
+pub fn ensure_motw(path: &Path) -> Result<bool, String> {
+    if has_motw(path) {
+        return Ok(true);
+    }
+    std::fs::write(zone_stream(path), "[ZoneTransfer]\r\nZoneId=3\r\n").map_err(|e| format!("no Mark of the Web: {e}"))?;
+    if has_motw(path) { Ok(false) } else { Err("the Mark of the Web did not stick".into()) }
+}
+
+/// Open the file with its default app. Windows checks the Mark of the Web (SmartScreen) first.
+pub fn shell_open(path: &Path) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let p = wide(path);
+    let verb = wide(Path::new("open"));
+    // SAFETY: both strings end in a zero and live across the call.
+    let r = unsafe { ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(p.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as isize > 32 { Ok(()) } else { Err("Windows could not open the file".into()) }
+}
+
+/// Show the file selected in a File Explorer window.
+pub fn reveal(path: &Path) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let p = wide(path);
+    // SAFETY: the path ends in a zero; the item list is freed after use.
+    unsafe {
+        let item = ILCreateFromPathW(PCWSTR(p.as_ptr()));
+        if item.is_null() {
+            return Err("the file is gone or was moved".into());
+        }
+        let r = SHOpenFolderAndSelectItems(item, None, 0);
+        ILFree(Some(item));
+        r.map_err(|e| e.to_string())
+    }
+}
+
+/// Move the file to the Recycle Bin (never a plain delete), with no Windows dialogs.
+pub fn trash(path: &Path) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
+    // The list of names ends in two zeros.
+    let mut from = wide(path);
+    from.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from` lives across the call.
+    let r = unsafe { SHFileOperationW(&mut op) };
+    if r == 0 && !op.fAnyOperationsAborted.as_bool() && !path.exists() { Ok(()) } else { Err("the file could not go to the Recycle Bin".into()) }
+}
