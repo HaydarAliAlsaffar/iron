@@ -8,8 +8,8 @@ use std::process::Command;
 
 const URL: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 // brave/adblock-resources only holds Brave's own scriptlets (no set-constant, json-prune, ...),
-// so the uBO scriptlets come from uBO itself, pinned to the commit of release 1.77.0.
-const UBO_RAW: &str = "https://raw.githubusercontent.com/gorhill/uBlock/07960e23ab0a994b4ffb88be35d625cd8aa6ad7b/src/js";
+// so the uBO scriptlets come from uBO itself, pinned to uBO master of 14/12/26 (1.77.4 plus later scriptlet fixes).
+const UBO_RAW: &str = "https://raw.githubusercontent.com/gorhill/uBlock/7985217429bf342630c118c41bd30d40f79b67e9/src/js";
 const UBO_FILES: [&str; 35] = [
     "urlskip.js", "arglist-parser.js", "jsonpath.js",
     "resources/abort-current-script.js", "resources/attribute.js", "resources/base.js", "resources/cookie.js",
