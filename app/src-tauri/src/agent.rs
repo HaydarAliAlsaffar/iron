@@ -418,25 +418,30 @@ fn check_path(path: &Path) -> Result<(), String> {
 
 /// None: nothing there. Some(true): a socket owned by us. Some(false): anything else.
 fn ours_socket(path: &Path) -> Option<bool> {
-    let m = std::fs::symlink_metadata(path).ok()?;
-    #[cfg(unix)]
-    return Some(m.file_type().is_socket() && m.uid() == my_uid());
-    // Windows: an AF_UNIX socket file is a reparse point in Iron's own private data folder. Nothing
-    // that is a folder counts.
-    #[cfg(windows)]
-    return Some(!m.is_dir());
+    lstat(path).ok().map(|s| s.ours)
 }
 
-/// What tells our socket file from one put in its place later: device and inode on macOS, the
-/// creation time on Windows.
-fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
-    #[cfg(unix)]
-    return (m.dev(), m.ino());
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        (m.creation_time(), 0)
-    }
+/// What a look at the socket's place (links not followed) found: is it our socket, and what tells
+/// this file from one put in its place later.
+struct Lstat {
+    ours: bool,
+    id: (u64, u64),
+}
+
+/// macOS: a socket of our own user; its id is device and inode.
+#[cfg(unix)]
+fn lstat(path: &Path) -> std::io::Result<Lstat> {
+    let m = std::fs::symlink_metadata(path)?;
+    Ok(Lstat { ours: m.file_type().is_socket() && m.uid() == my_uid(), id: (m.dev(), m.ino()) })
+}
+
+/// Windows: an AF_UNIX socket file is a reparse point that no program can open (std's
+/// symlink_metadata fails on it), so its attributes are read by name. In Iron's own private data
+/// folder, anything that is not a folder counts as ours; its id is its creation time.
+#[cfg(windows)]
+fn lstat(path: &Path) -> std::io::Result<Lstat> {
+    let (attrs, created) = crate::win::attrs(path)?;
+    Ok(Lstat { ours: attrs & 0x10 == 0, id: (created, 0) })
 }
 
 /// A folder only we may use: macOS 0700 and ours. Windows: a folder under the user's own profile
@@ -517,7 +522,7 @@ pub fn start_if(dir: &Path, seen: u64) -> Result<(), String> {
 
 /// Remove the socket at `path` only if it is still the one with this device and inode.
 fn remove_if_same(path: &Path, file: (u64, u64)) {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| ours_socket(path) == Some(true) && file_id(&m) == file) {
+    if lstat(path).is_ok_and(|s| s.ours && s.id == file) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -543,8 +548,8 @@ fn start_one(dir: &Path, seen: u64) -> Result<(), Fail> {
     let l = UnixListener::bind(&path).map_err(|e| fail("bind", e))?;
     let stop = Arc::new(AtomicBool::new(false));
     let setup = owner_only(&path)
-        .and_then(|()| std::fs::symlink_metadata(&path))
-        .and_then(|m| l.set_nonblocking(true).map(|()| file_id(&m)))
+        .and_then(|()| lstat(&path))
+        .and_then(|s| l.set_nonblocking(true).map(|()| s.id))
         .and_then(|file| {
             let (stop, run) = (stop.clone(), Running::new());
             std::thread::Builder::new()
@@ -857,13 +862,13 @@ fn open_side(dir: &Path, path: &Path, job: u64) -> Result<PathBuf, Fail> {
         return Err(fail("sidebar", "a sidebar socket is already open"));
     }
     // The folder is new and private, so nothing may be in the socket's place.
-    if std::fs::symlink_metadata(path).is_ok() {
+    if lstat(path).is_ok() {
         return Err(fail("sidebar", "something is already in the socket's place"));
     }
     let l = UnixListener::bind(path).map_err(|e| fail("bind", e))?;
     let file = owner_only(path)
-        .and_then(|()| std::fs::symlink_metadata(path))
-        .and_then(|m| l.set_nonblocking(true).map(|()| file_id(&m)));
+        .and_then(|()| lstat(path))
+        .and_then(|s| l.set_nonblocking(true).map(|()| s.id));
     let file = match file {
         Ok(f) => f,
         Err(e) => {

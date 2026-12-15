@@ -483,3 +483,16 @@ pub fn trash(path: &Path) -> Result<(), String> {
     let r = unsafe { SHFileOperationW(&mut op) };
     if r == 0 && !op.fAnyOperationsAborted.as_bool() && !path.exists() { Ok(()) } else { Err("the file could not go to the Recycle Bin".into()) }
 }
+
+/// A file's attributes and creation time, read by name without opening it (an AF_UNIX socket file
+/// cannot be opened). Links are not followed.
+pub fn attrs(path: &Path) -> io::Result<(u32, u64)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
+    let p = wide(path);
+    let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
+    // SAFETY: the path ends in a zero; `d` is the right struct for GetFileExInfoStandard.
+    unsafe { GetFileAttributesExW(PCWSTR(p.as_ptr()), GetFileExInfoStandard, &mut d as *mut _ as *mut _) }.map_err(io::Error::from)?;
+    let created = (u64::from(d.ftCreationTime.dwHighDateTime) << 32) | u64::from(d.ftCreationTime.dwLowDateTime);
+    Ok((d.dwFileAttributes, created))
+}
