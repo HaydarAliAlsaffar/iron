@@ -38,6 +38,9 @@ struct Tab {
     controller: ICoreWebView2Controller,
     /// Iron's private script world on the current page (a DevTools context id). Cleared at each commit.
     world: Option<i64>,
+    /// The Dark Pages script's id, and a count bumped at each change (as `script` and `gen`).
+    dark: Option<String>,
+    dark_gen: u64,
 }
 
 thread_local! {
@@ -79,7 +82,10 @@ pub fn attach(app: &AppHandle, label: &str) {
             let mut host = windows::Win32::Foundation::HWND::default();
             let _ = controller.ParentWindow(&mut host);
             TABS.with(|t| {
-                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize, world: None, controller: controller.clone(), commits: 0 });
+                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize, world: None, controller: controller.clone(), commits: 0, dark: None, dark_gen: 0 });
+                if let Some(t) = t.borrow_mut().get_mut(&label) {
+                    install_dark(&label, t);
+                }
             });
         }
     });
@@ -197,6 +203,92 @@ fn rebuild(label: &str, t: &mut Tab) {
                 Ok(())
             })),
         );
+    }
+}
+
+thread_local! {
+    /// Dark Pages' script (dark.rs), None when off. Main thread.
+    static DARK: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Dark Pages on or off for every tab (dark.rs `apply`), as on the Mac: top frame only, at document
+/// start, so open pages change at their next load. Main thread.
+pub fn set_dark(js: Option<String>) {
+    DARK.with(|d| *d.borrow_mut() = js.map(|j| format!("(function(){{if(window!==window.top)return;\n{j}\n}})();")));
+    TABS.with(|m| {
+        for (l, t) in m.borrow_mut().iter_mut() {
+            install_dark(l, t);
+        }
+    });
+}
+
+fn install_dark(label: &str, t: &mut Tab) {
+    t.dark_gen += 1;
+    let gen = t.dark_gen;
+    // SAFETY: main thread; the view is alive while it is in TABS.
+    unsafe {
+        if let Some(old) = t.dark.take() {
+            let _ = t.view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old));
+        }
+        let Some(js) = DARK.with(|d| d.borrow().clone()) else { return };
+        let (l, view) = (label.to_string(), t.view.clone());
+        let _ = t.view.AddScriptToExecuteOnDocumentCreated(
+            &HSTRING::from(js),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |r, id| {
+                if r.is_err() {
+                    return Ok(());
+                }
+                let stale = TABS.with(|m| match m.try_borrow_mut().ok().as_mut().and_then(|m| m.get_mut(&l)) {
+                    Some(t) if t.dark_gen == gen => {
+                        t.dark = Some(id.clone());
+                        false
+                    }
+                    _ => true,
+                });
+                if stale {
+                    let _ = view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                }
+                Ok(())
+            })),
+        );
+    }
+}
+
+/// Sleep Background Tabs on Windows: WebView2 suspends a hidden view's page (scripts and timers
+/// stop, memory is trimmed) and wakes it by itself when the tab is shown again, with its page, scroll
+/// and form state kept. Not a view that is shown, already asleep or playing sound. `done` gets true if
+/// it went to sleep. Main thread.
+pub fn try_suspend(label: &str, done: impl FnOnce(bool) + 'static) {
+    let Some((view, controller)) = TABS.with(|m| m.borrow().get(label).map(|t| (t.view.clone(), t.controller.clone()))) else {
+        return done(false);
+    };
+    // SAFETY: main thread COM calls on a live view.
+    unsafe {
+        let mut shown = windows::core::BOOL::default();
+        if controller.IsVisible(&mut shown).is_err() || shown.as_bool() {
+            return done(false);
+        }
+        let Ok(v3) = view.cast::<ICoreWebView2_3>() else { return done(false) };
+        let mut asleep = windows::core::BOOL::default();
+        if v3.IsSuspended(&mut asleep).is_err() || asleep.as_bool() {
+            return done(false);
+        }
+        if let Ok(v8) = view.cast::<ICoreWebView2_8>() {
+            let mut sound = windows::core::BOOL::default();
+            if v8.IsDocumentPlayingAudio(&mut sound).is_err() || sound.as_bool() {
+                return done(false);
+            }
+        }
+        let done = std::cell::Cell::new(Some(done));
+        let r = v3.TrySuspend(&webview2_com::TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+            if let Some(d) = done.take() {
+                d(hr.is_ok() && ok);
+            }
+            Ok(())
+        })));
+        if let Err(e) = r {
+            crate::crumbs::note("sleep", &format!("suspend refused: {e}"));
+        }
     }
 }
 

@@ -162,7 +162,13 @@ fn apply(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || crate::mac::blocker::set_dark(js));
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn apply(app: &AppHandle) {
+    let js = store().cfg.script(cfg!(feature = "selftest"));
+    let _ = app.run_on_main_thread(move || crate::winview::set_dark(js));
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn apply(_: &AppHandle) {}
 
 #[cfg(test)]

@@ -4094,7 +4094,24 @@ fn sleep_try(app: &AppHandle, w: &Webview, id: u32, gen: u32, idle: Duration, pr
     sent.is_ok() && rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows: the tab's view stays and WebView2 suspends its page (winview.rs `try_suspend`), after
+/// the same last look as on the Mac (rules, downloads) on the main thread.
+#[cfg(windows)]
+fn sleep_try(app: &AppHandle, _: &Webview, id: u32, gen: u32, idle: Duration, pressure: bool) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let app2 = app.clone();
+    let sent = app.run_on_main_thread(move || {
+        let same = with(&app2, |i| i.tabs.iter().any(|t| t.id == id && t.commits == gen && may_sleep(t, i.shown(t.id).then_some(t.id), Instant::now(), idle, pressure)));
+        if !same || crate::downloads::busy(&app2) {
+            let _ = tx.send(false);
+            return;
+        }
+        crate::winview::try_suspend(&label(id), move |ok| drop(tx.send(ok)));
+    });
+    sent.is_ok() && rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn sleep_try(_: &AppHandle, _: &Webview, _: u32, _: u32, _: Duration, _: bool) -> bool {
     false
 }
