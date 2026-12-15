@@ -171,7 +171,9 @@ impl UnixStream {
         let mut got: u32 = 0;
         // SAFETY: a live socket; the out buffer is a u32, as SIO_AF_UNIX_GETPEERPID fills.
         let r = unsafe { ws::WSAIoctl(self.raw(), ws::SIO_AF_UNIX_GETPEERPID, None, 0, Some((&mut pid as *mut u32).cast()), 4, &mut got, None, None) };
-        (r == 0 && got == 4 && pid > 0).then_some(pid)
+        // Windows fills the pid but may leave the byte count at 0 (seen on Windows 11, 15/12/26).
+        let _ = got;
+        (r == 0 && pid > 0).then_some(pid)
     }
 
     /// Has the other end hung up? A readable socket whose peek reads 0 bytes is closed.
