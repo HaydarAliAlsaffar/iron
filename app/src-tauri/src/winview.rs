@@ -438,9 +438,13 @@ thread_local! {
 pub fn find(w: &tauri::Webview, text: String, backwards: bool, done: impl FnOnce(bool, u32, u32) + Send + 'static) -> Result<(), String> {
     let label = w.label().to_string();
     core(w, move |v| unsafe {
-        let Ok(f) = v.cast::<ICoreWebView2_28>().and_then(|v| v.Find()) else {
-            done(false, 0, 0);
-            return;
+        let f = match v.cast::<ICoreWebView2_28>().and_then(|v| v.Find()) {
+            Ok(f) => f,
+            Err(e) => {
+                crate::crumbs::note("find", &format!("no WebView2 find: {e}"));
+                done(false, 0, 0);
+                return;
+            }
         };
         if text.is_empty() {
             let _ = f.Stop();
@@ -457,12 +461,17 @@ pub fn find(w: &tauri::Webview, text: String, backwards: bool, done: impl FnOnce
             return;
         }
         let Ok(env) = v.cast::<ICoreWebView2_2>().and_then(|v| v.Environment()).and_then(|e| e.cast::<ICoreWebView2Environment15>()) else {
+            crate::crumbs::note("find", "no WebView2 environment 15");
             done(false, 0, 0);
             return;
         };
-        let Ok(opts) = env.CreateFindOptions() else {
-            done(false, 0, 0);
-            return;
+        let opts = match env.CreateFindOptions() {
+            Ok(o) => o,
+            Err(e) => {
+                crate::crumbs::note("find", &format!("no find options: {e}"));
+                done(false, 0, 0);
+                return;
+            }
         };
         let _ = opts.SetFindTerm(&HSTRING::from(text.as_str()));
         let _ = opts.SetSuppressDefaultFindDialog(true);
@@ -470,7 +479,10 @@ pub fn find(w: &tauri::Webview, text: String, backwards: bool, done: impl FnOnce
         let f2 = f.clone();
         let _ = f.Start(
             &opts,
-            &webview2_com::FindStartCompletedHandler::create(Box::new(move |_| {
+            &webview2_com::FindStartCompletedHandler::create(Box::new(move |r| {
+                if let Err(e) = &r {
+                    crate::crumbs::note("find", &format!("start failed: {e}"));
+                }
                 let mut n = 0i32;
                 let mut i = -1i32;
                 let _ = f2.MatchCount(&mut n);
