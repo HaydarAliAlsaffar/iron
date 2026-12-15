@@ -1734,9 +1734,21 @@ fn page_text(app: &AppHandle, label: &str) -> Result<String, String> {
     }
     rx.recv_timeout(TEXT_WAIT).map_err(|_| NO_TEXT.into())
 }
-#[cfg(not(target_os = "macos"))]
-fn page_text(_: &AppHandle, _: &str) -> Result<String, String> {
-    Err("Not available on Windows yet.".into()) // shortcut: 2c adds the Windows text walk and a job object
+#[cfg(windows)]
+fn page_text(app: &AppHandle, label: &str) -> Result<String, String> {
+    let (tx, rx) = mpsc::channel();
+    let l = label.to_string();
+    app.run_on_main_thread(move || {
+        crate::winview::page_text(&l, move |r| {
+            let _ = tx.send(r);
+        });
+    })
+    .map_err(|_| NO_TEXT)?;
+    match rx.recv_timeout(TEXT_WAIT) {
+        Ok(Ok(t)) => Ok(t.chars().take(30_000).collect()),
+        Ok(Err(_)) => Err(NO_PAGE.into()),
+        Err(_) => Err(NO_TEXT.into()),
+    }
 }
 
 /// Selftest overrides: a stand-in `claude` and a short time limit.

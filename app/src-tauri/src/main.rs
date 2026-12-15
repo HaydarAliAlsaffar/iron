@@ -56,6 +56,9 @@ mod selftest;
 mod fake_chrome;
 mod overlay;
 mod plat;
+mod shotmask;
+#[cfg(windows)]
+mod winshot;
 mod session;
 mod shield;
 mod siteinfo;

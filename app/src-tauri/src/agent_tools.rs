@@ -1911,9 +1911,35 @@ fn run_job(
     wait_answer(&rx, seen, gen)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn run_script(_: &AppHandle, _: &Bound, _: u32, _: &'static str, _: Value, _: Option<u64>, _: u64) -> Result<(u64, String), &'static str> {
-    Err(NO_WINDOWS) // shortcut: 2c adds the Windows page script
+/// Windows: agent.js in Iron's private world through WebView2's DevTools calls (winview.rs). The page
+/// number is the tab's commit count from `b`; `same_page` checks the answer again as on the Mac.
+#[cfg(windows)]
+fn run_script(app: &AppHandle, b: &Bound, tab: u32, op: &'static str, mut args: Value, _want_nav: Option<u64>, seen: u64) -> Result<(u64, String), &'static str> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let label = format!("tab-{tab}");
+    if let (Some(a), Value::Object(extra)) = (args.as_object_mut(), secret_args()) {
+        a.extend(extra);
+    }
+    hold(&HOLD_BEFORE_MS);
+    let (app2, b, gen, conn) = (app.clone(), b.clone(), b.gen, conn_of(seen));
+    app.run_on_main_thread(move || {
+        let tx2 = tx.clone();
+        let done = crate::hidden::admit(gen, || {
+            crate::hidden::admit_hold();
+            if still(&app2, tab, &b, seen, conn) {
+                crate::winview::agent_run(&label, b.nav, op, &args, move |r| {
+                    let _ = tx2.send(r);
+                });
+            } else {
+                let _ = tx2.send(Err(STALE.into()));
+            }
+        });
+        if done.is_none() {
+            let _ = tx.send(Err(STALE.into()));
+        }
+    })
+    .map_err(|_| NOT_READY)?;
+    wait_answer(&rx, seen, gen)
 }
 
 /// How long a hidden page's load, network and DOM must all be quiet before it counts as settled.
@@ -2115,9 +2141,28 @@ fn take_picture(app: &AppHandle, b: &Bound, tab: u32, crop: Option<[f64; 4]>, sc
     wait_answer(&rx, seen, gen)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn take_picture(_: &AppHandle, _: &Bound, _: u32, _: Option<[f64; 4]>, _: f64, _: u64) -> Result<(Vec<u8>, [f64; 2], f64), &'static str> {
-    Err(NO_WINDOWS) // shortcut: 2c adds the Windows screenshot
+/// Windows: winshot.rs, through WebView2's DevTools picture and Windows Imaging.
+#[cfg(windows)]
+fn take_picture(app: &AppHandle, b: &Bound, tab: u32, crop: Option<[f64; 4]>, scale: f64, seen: u64) -> Result<(Vec<u8>, [f64; 2], f64), &'static str> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let label = format!("tab-{tab}");
+    let (app2, b, gen, conn) = (app.clone(), b.clone(), b.gen, conn_of(seen));
+    hold(&HOLD_BEFORE_MS);
+    app.run_on_main_thread(move || {
+        let tx2 = tx.clone();
+        let done = crate::hidden::admit(gen, || {
+            if still(&app2, tab, &b, seen, conn) {
+                crate::winshot::snapshot(&label, b.nav, &secret_args(), crate::shotmask::Frame { crop, scale }, tx2);
+            } else {
+                let _ = tx2.send(Err(STALE.into()));
+            }
+        });
+        if done.is_none() {
+            let _ = tx.send(Err(STALE.into()));
+        }
+    })
+    .map_err(|_| NOT_READY)?;
+    wait_answer(&rx, seen, gen)
 }
 
 /// zoom: a region past the edge of the latest screenshot.

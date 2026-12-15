@@ -32,6 +32,8 @@ struct Tab {
     pending: Option<String>,
     /// The window the page sits in (a real click or key press inside it is a gesture).
     host: isize,
+    /// Iron's private script world on the current page (a DevTools context id). Cleared at each commit.
+    world: Option<i64>,
 }
 
 thread_local! {
@@ -73,7 +75,7 @@ pub fn attach(app: &AppHandle, label: &str) {
             let mut host = windows::Win32::Foundation::HWND::default();
             let _ = controller.ParentWindow(&mut host);
             TABS.with(|t| {
-                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize });
+                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize, world: None });
             });
         }
     });
@@ -223,6 +225,7 @@ pub fn committed(label: &str, top: Option<&str>) {
     TABS.with(|m| {
         if let Some(t) = m.borrow_mut().get_mut(label) {
             t.pending = None;
+            t.world = None;
             let before = t.map.len();
             match top {
                 Some(h) => {
@@ -700,4 +703,133 @@ fn aimed_at_page(app: &AppHandle, hit: isize) -> bool {
     let Some(host) = TABS.with(|t| t.borrow().get(&format!("tab-{id}")).map(|t| t.host)) else { return false };
     // SAFETY: plain window query.
     host != 0 && (host == hit || unsafe { IsChild(HWND(host as *mut _), HWND(hit as *mut _)) }.as_bool())
+}
+
+// ---- Agent scripts in a private world (the Windows side of mac/channel.rs `agent_run`) ----
+// WebView2's ExecuteScript runs in the page's own world, where the page could see and change Iron's
+// state. So agent.js runs through the DevTools protocol in an isolated world, "iron-bridge", that the
+// page cannot reach, as on the Mac. One world per page, made on first use.
+
+/// The agent script, shared with the Mac.
+const AGENT_JS: &str = include_str!("mac/agent.js");
+/// Longest answer taken from agent.js (as on the Mac).
+const MAX_AGENT: usize = 262_144;
+
+/// One DevTools call on the view. `done` gets the JSON answer or an error.
+fn devtools(v: &ICoreWebView2, method: &str, params: &serde_json::Value, done: impl FnOnce(Result<serde_json::Value, String>) + 'static) {
+    let p = params.to_string();
+    // SAFETY: main thread (callers run there); the strings live across the call.
+    unsafe {
+        let r = v.CallDevToolsProtocolMethod(
+            &HSTRING::from(method),
+            &HSTRING::from(p),
+            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                done(match hr {
+                    Ok(()) => serde_json::from_str(&json).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.message().to_string()),
+                });
+                Ok(())
+            })),
+        );
+        if let Err(e) = r {
+            crate::crumbs::note("agent", &format!("devtools call refused: {e}"));
+        }
+    }
+}
+
+/// Run `js` (an expression) in tab `label`'s private world on its current page. Main thread.
+/// `done` gets the string the script returns.
+pub fn agent_eval(label: &str, js: String, done: impl FnOnce(Result<String, String>) + 'static) {
+    let Some((view, world)) = TABS.with(|m| m.borrow().get(label).map(|t| (t.view.clone(), t.world))) else {
+        return done(Err("no view".into()));
+    };
+    let label = label.to_string();
+    let run = move |v: ICoreWebView2, ctx: i64, done: Box<dyn FnOnce(Result<String, String>)>| {
+        let params = serde_json::json!({ "expression": js, "contextId": ctx, "returnByValue": true, "awaitPromise": true, "userGesture": false });
+        devtools(&v, "Runtime.evaluate", &params, move |r| {
+            done(r.and_then(|a| {
+                if let Some(e) = a.get("exceptionDetails") {
+                    return Err(e.get("exception").and_then(|x| x.get("description")).and_then(|d| d.as_str()).unwrap_or("script error").chars().take(300).collect());
+                }
+                match a.pointer("/result/value") {
+                    Some(serde_json::Value::String(s)) if s.len() > MAX_AGENT => Err("too long".into()),
+                    Some(serde_json::Value::String(s)) => Ok(s.clone()),
+                    _ => Ok(String::new()),
+                }
+            }))
+        });
+    };
+    if let Some(ctx) = world {
+        return run(view, ctx, Box::new(done));
+    }
+    // A new page: make its world. The top frame's id comes from the frame tree.
+    let v2 = view.clone();
+    devtools(&view, "Page.getFrameTree", &serde_json::json!({}), move |r| {
+        let frame = match r.ok().and_then(|t| t.pointer("/frameTree/frame/id").and_then(|i| i.as_str()).map(str::to_string)) {
+            Some(f) => f,
+            None => return done(Err("no page frame".into())),
+        };
+        let v3 = v2.clone();
+        devtools(&v2, "Page.createIsolatedWorld", &serde_json::json!({ "frameId": frame, "worldName": "iron-bridge", "grantUniveralAccess": false }), move |r| {
+            let Some(ctx) = r.ok().and_then(|a| a.get("executionContextId").and_then(|c| c.as_i64())) else {
+                return done(Err("no private world".into()));
+            };
+            TABS.with(|m| {
+                if let Some(t) = m.borrow_mut().get_mut(&label) {
+                    t.world = Some(ctx);
+                }
+            });
+            run(v3, ctx, Box::new(done));
+        });
+    });
+}
+
+/// agent.js `op` with `args` on page `nav` of tab `label`. Main thread. Same answer shape as the Mac's.
+pub fn agent_run(label: &str, nav: u32, op: &str, args: &serde_json::Value, done: impl FnOnce(Result<(u64, String), String>) + 'static) {
+    let js = agent_script(nav, op, args);
+    agent_eval(label, js, move |r| done(r.map(|t| (nav as u64, t))));
+}
+
+/// The page text walk (mac/channel.js "text"), in the private world. Main thread.
+pub fn page_text(label: &str, done: impl FnOnce(Result<String, String>) + 'static) {
+    const JS: &str = include_str!("mac/channel.js");
+    agent_eval(label, format!("{JS}(0,\"text\")"), done);
+}
+
+/// agent.js called with page `nav`, `op` and `args`.
+pub fn agent_script(nav: u32, op: &str, args: &serde_json::Value) -> String {
+    format!("{AGENT_JS}({nav},{},{args})", serde_json::to_string(op).unwrap_or_default())
+}
+
+/// A DevTools call on tab `label`'s view. Main thread.
+pub fn devtools_on(label: &str, method: &str, params: &serde_json::Value, done: impl FnOnce(Result<serde_json::Value, String>) + 'static) {
+    match TABS.with(|m| m.borrow().get(label).map(|t| t.view.clone())) {
+        Some(v) => devtools(&v, method, params, done),
+        None => done(Err("no view".into())),
+    }
+}
+
+/// Standard base64 to bytes (DevTools sends pictures this way). None if it is not base64.
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let b = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(b.len() * 3 / 4);
+    for chunk in b.chunks(4) {
+        let mut n = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= val(c)? << (18 - 6 * i);
+        }
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..chunk.len()]);
+    }
+    Some(out)
 }
