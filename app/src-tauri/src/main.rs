@@ -67,6 +67,8 @@ mod wincap;
 mod wingif;
 #[cfg(windows)]
 mod winbrave;
+#[cfg(windows)]
+mod claudeweb;
 mod session;
 mod shield;
 mod siteinfo;
@@ -198,6 +200,22 @@ async fn window_button(webview: Webview, action: String, x: f64, y: f64) -> Resu
         _ => return Err("unknown window button".into()),
     };
     r.map_err(|e| e.to_string())
+}
+
+/// Windows: show or hide the caller's window's claude.ai sidebar at its place (claudeweb.rs).
+#[tauri::command]
+async fn claude_web(webview: Webview, show: bool, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    #[cfg(windows)]
+    {
+        let slot = ipc_guard::caller_slot(&webview)?.slot;
+        claudeweb::place(webview.app_handle(), slot, show, x, y, w, h)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (show, x, y, w, h);
+        Err("Not available on this system.".into())
+    }
 }
 
 #[tauri::command]
@@ -1420,6 +1438,13 @@ fn main() {
         if a.len() == 3 && a[1] == "--mcp-bridge" {
             std::process::exit(win::mcp_bridge(std::path::Path::new(&a[2])));
         }
+        // No socket named (the Claude desktop app's entry, claudeweb.rs): this copy's own socket.
+        if a.len() == 2 && a[1] == "--mcp-bridge" {
+            std::process::exit(match win::own_socket() {
+                Some(p) => win::mcp_bridge(&p),
+                None => 1,
+            });
+        }
     }
     // A selftest build started under the name `claude` is the selftest's stand-in for Claude Code.
     #[cfg(feature = "selftest")]
@@ -1453,7 +1478,7 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
-            list_tabs, window_button, chrome_events, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
+            list_tabs, window_button, claude_web, chrome_events, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
             copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, address_list, address_save, address_delete, address_import_me, address_reset, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, claude_projects, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,

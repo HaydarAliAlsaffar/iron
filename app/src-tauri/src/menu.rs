@@ -234,6 +234,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &MenuItem::with_id(app, crate::agent::MENU_STOP, "Stop Claude", true, None::<&str>)?,
         ],
     )?;
+    // Windows: regular Claude (the desktop app) acts in Iron through Iron's MCP. Only Ali's click.
+    #[cfg(windows)]
+    {
+        agent.append(&sep()?)?;
+        agent.append(&MenuItem::with_id(app, crate::claudeweb::DESKTOP_MENU, "Connect Claude Desktop App", true, None::<&str>)?)?;
+    }
     #[cfg(target_os = "macos")]
     {
         agent.append(&sep()?)?;
@@ -807,6 +813,11 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     if id == crate::grants::FULL_MENU {
         let want = check_item(app, id).and_then(|c| c.is_checked().ok()).unwrap_or(false);
         drop(full_click(app, want));
+        return true;
+    }
+    #[cfg(windows)]
+    if id == crate::claudeweb::DESKTOP_MENU {
+        crate::claudeweb::connect_desktop(app);
         return true;
     }
     #[cfg(windows)]

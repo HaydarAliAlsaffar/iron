@@ -531,6 +531,16 @@ pub fn sock_dir(data: &Path) -> std::path::PathBuf {
     d
 }
 
+/// This copy's agent socket, found without Tauri (the bridge runs before any app starts): the data
+/// folder is %APPDATA%\<identifier>, and the identifier follows the exe's name ("Iron Dev" is the
+/// test copy, app.iron.dev; anything else is daily Iron, app.iron.browser).
+pub fn own_socket() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let id = if exe.file_stem()?.to_string_lossy().eq_ignore_ascii_case("Iron Dev") { "app.iron.dev" } else { "app.iron.browser" };
+    let data = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join(id);
+    Some(sock_dir(&data).join("agent.sock"))
+}
+
 /// The peer check's details, for the log.
 pub fn peer_why(s: &UnixStream) -> String {
     s.peer_debug()

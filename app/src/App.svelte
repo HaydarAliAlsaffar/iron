@@ -39,10 +39,10 @@
   let bookmarks: Bookmark[] = $state([]);
   // Sidebar: hidden by default. `pane` is the list it shows.
   let sidebar = $state(false);
-  let pane = $state<'bookmarks' | 'history' | 'claude' | 'sync' | 'clear' | 'settings'>('bookmarks');
+  let pane = $state<'bookmarks' | 'history' | 'claude' | 'claudeweb' | 'sync' | 'clear' | 'settings'>('bookmarks');
   // Claude (its toolbar button) and "Sync needs a check" (File > Sync) have no tab in the switch;
   // closing the sidebar ends them.
-  const solo = $derived(pane === 'claude' || pane === 'sync' || pane === 'clear' || pane === 'settings');
+  const solo = $derived(pane === 'claude' || pane === 'claudeweb' || pane === 'sync' || pane === 'clear' || pane === 'settings');
   $effect(() => {
     if (!sidebar && solo) pane = 'bookmarks';
   });
@@ -122,6 +122,8 @@
   const SLIM = 28; // one slim bar under the tab bar
   const BMBAR = 28; // the bookmarks bar, between the toolbar and the slim bars
   const SIDEBAR_W = 240;
+  // Windows: the Claude sidebar is claude.ai itself (Rust's claudeweb.rs), which needs more room.
+  const CLAUDE_WEB_W = 420;
   const POP_TOP = 79; // popover starts just under the address field (38 + 6 + 32 + 3)
   // Short animations; off when the system asks for less motion (CSS is handled in app.css).
   // Motion tokens (transitions.dev scale): opens are slower than closes, tab add/remove is symmetric.
@@ -597,7 +599,31 @@
     bmEdit = null;
     await call('bookmark_rename', { id, url, title });
   }
-  const leftInset = $derived(sidebar ? SIDEBAR_W : 0);
+  const sideW = $derived(WIN && pane === 'claudeweb' ? CLAUDE_WEB_W : SIDEBAR_W);
+  const leftInset = $derived(sidebar ? sideW : 0);
+  // Windows: Rust docks the claude.ai view over this box, and hides it when the box goes.
+  let cwBox = $state<HTMLElement>();
+  $effect(() => {
+    const el = sidebar && pane === 'claudeweb' ? cwBox : undefined;
+    if (!WIN) return;
+    if (!el) {
+      call('claude_web', { show: false, x: 0, y: 0, w: 0, h: 0 });
+      return;
+    }
+    let timer = 0;
+    const put = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) call('claude_web', { show: true, x: r.left, y: r.top, w: r.width, h: r.height });
+    };
+    const ro = new ResizeObserver(put);
+    ro.observe(el);
+    // After the slide-in ends, place it where the box came to rest.
+    timer = window.setTimeout(put, 260);
+    return () => {
+      ro.disconnect();
+      clearTimeout(timer);
+    };
+  });
   const popH = $derived(suggestions.length || webAsk ? (suggestions.length + (webAsk ? 1 : 0)) * ROW + POP_PAD : 0);
   // Room for the suggestion list (the page is pushed down; popovers float and need none).
   // Whole pixels: set_overlay takes a u32.
@@ -1090,7 +1116,7 @@
     {/if}
     <div class="cap">
       <button class="ib" title="Sidebar" aria-label="Sidebar" aria-pressed={sidebar} onclick={() => (sidebar = !sidebar)}>{@render icon('M4 3h8a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM6 3v10')}</button>
-      <button class="ib" title="Ask Claude" aria-label="Ask Claude" aria-pressed={sidebar && pane === 'claude'} onclick={() => openPane('claude')}>{@render icon('M8 2l1.4 4.6L14 8l-4.6 1.4L8 14l-1.4-4.6L2 8l4.6-1.4z')}</button>
+      <button class="ib" title="Ask Claude" aria-label="Ask Claude" aria-pressed={sidebar && (pane === 'claude' || pane === 'claudeweb')} onclick={() => openPane(WIN ? 'claudeweb' : 'claude')}>{@render icon('M8 2l1.4 4.6L14 8l-4.6 1.4L8 14l-1.4-4.6L2 8l4.6-1.4z')}</button>
       <button class="ib dl" title="Downloads" aria-label={dlProg.length ? `Downloads, ${dlProg.length} running` : 'Downloads'} aria-haspopup="dialog" aria-expanded={popKind === 'downloads'} bind:this={dlBtn} onclick={() => (userPop = userPop === 'downloads' ? null : 'downloads')}
         >{@render icon('M8 2v8M5 7l3 3 3-3M3 13h10')}{#if dlProg.length}<svg class="ring" class:spin={dlFrac === null} width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"
             ><circle cx="13" cy="13" r="11" pathLength="100" stroke-dasharray={`${dlFrac === null ? 25 : Math.max(2, dlFrac * 100)} 100`} /></svg
@@ -1166,9 +1192,9 @@
 </div>
 
 {#if sidebar}
-  <aside in:fly={{ x: -SIDEBAR_W, duration: T(220), easing: quintOut }} out:fly={{ x: -SIDEBAR_W, duration: T(180), easing: quintOut }} style:top="{topInset}px" style:width="{SIDEBAR_W}px">
+  <aside in:fly={{ x: -sideW, duration: T(220), easing: quintOut }} out:fly={{ x: -sideW, duration: T(180), easing: quintOut }} style:top="{topInset}px" style:width="{sideW}px">
     {#if solo}
-      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : pane === 'clear' ? 'Clear Browsing Data' : pane === 'settings' ? 'Settings' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
+      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : pane === 'clear' ? 'Clear Browsing Data' : pane === 'settings' ? 'Settings' : pane === 'claudeweb' ? 'Claude' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
     {:else}
     <div class="seg" role="tablist" aria-label="Sidebar">
       <button role="tab" aria-selected={pane === 'bookmarks'} class:on={pane === 'bookmarks'} onclick={() => (pane = 'bookmarks')}>Bookmarks</button>
@@ -1185,6 +1211,8 @@
       <SettingsView />
     {:else if pane === 'sync'}
       <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
+    {:else if pane === 'claudeweb'}
+      <div class="cw" bind:this={cwBox}></div>
     {:else if pane === 'claude' && owner !== null && chats[owner]}
       <ClaudePanel tab={current ? snap.active : null} {free} {owner} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} onswitch={showTask} />
     {/if}
@@ -1337,6 +1365,7 @@
   aside { position: absolute; left: 0; bottom: 0; padding: 8px; background: var(--win); border-right: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 6px; }
   .head { display: flex; align-items: center; justify-content: space-between; flex: none; height: 28px; padding: 0 0 0 8px; font-weight: 500; }
   .head .ib { width: 28px; height: 28px; }
+  .cw { flex: 1; min-height: 0; margin: 0 -8px -8px; }
   .seg { display: flex; padding: 2px; border-radius: 8px; background: var(--field); flex: none; }
   .seg button { flex: 1; height: 24px; font-size: 12px; border-radius: 6px; }
   .seg button.on { background: var(--tab-active); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15); }

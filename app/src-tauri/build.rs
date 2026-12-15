@@ -4,6 +4,7 @@
 const COMMANDS: &[&str] = &[
     "list_tabs",
     "window_button",
+    "claude_web",
     "chrome_events",
     "new_tab",
     "reopen_closed_tab",
