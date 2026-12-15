@@ -428,12 +428,21 @@ pub fn ensure_motw(path: &Path) -> Result<bool, String> {
     if has_motw(path) { Ok(false) } else { Err("the Mark of the Web did not stick".into()) }
 }
 
+/// `path` without the `\\?\` prefix that canonicalize adds: the shell calls refuse it.
+fn plain(path: &Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}").into(),
+        None => s.strip_prefix(r"\\?\").map(Into::into).unwrap_or_else(|| path.to_path_buf()),
+    }
+}
+
 /// Open the file with its default app. Windows checks the Mark of the Web (SmartScreen) first.
 pub fn shell_open(path: &Path) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let p = wide(path);
+    let p = wide(&plain(path));
     let verb = wide(Path::new("open"));
     // SAFETY: both strings end in a zero and live across the call.
     let r = unsafe { ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(p.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
@@ -444,7 +453,7 @@ pub fn shell_open(path: &Path) -> Result<(), String> {
 pub fn reveal(path: &Path) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
-    let p = wide(path);
+    let p = wide(&plain(path));
     // SAFETY: the path ends in a zero; the item list is freed after use.
     unsafe {
         let item = ILCreateFromPathW(PCWSTR(p.as_ptr()));
@@ -462,7 +471,7 @@ pub fn trash(path: &Path) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
     // The list of names ends in two zeros.
-    let mut from = wide(path);
+    let mut from = wide(&plain(path));
     from.push(0);
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
