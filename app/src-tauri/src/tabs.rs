@@ -810,7 +810,7 @@ pub fn local_page(url: &Url) -> Option<std::path::PathBuf> {
         return None;
     }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+    let home = crate::plat::home_os().and_then(|h| std::fs::canonicalize(h).ok());
     let ok = path.to_str().is_some() && matches!(ext.as_str(), "html" | "htm" | "xhtml") && !broad_folder(path.parent()?, home.as_deref()) && std::fs::metadata(&path).ok()?.is_file();
     ok.then_some(path)
 }
@@ -963,7 +963,7 @@ pub fn fill_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool {
 /// thread calls it right before the fill script goes to WebKit).
 pub fn seal_if_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool {
     let mut sealed = Vec::new();
-    let mut scripted = Vec::new();
+    let mut scripted: Vec<String> = Vec::new();
     let same = with(app, |i| {
         let same = spot_of(i, spot.id, busy).as_ref() == Ok(spot);
         if same {
@@ -5118,7 +5118,7 @@ mod tests {
         use super::broad_folder;
         use std::path::Path;
         // Real folders on this Mac: identity checks need them to exist.
-        let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+        let home = std::fs::canonicalize(crate::plat::home_os().unwrap()).unwrap();
         let h = Some(home.as_path());
         let hs = home.to_str().unwrap();
         let firm = format!("/System/Volumes/Data{hs}");

@@ -288,7 +288,7 @@ fn turn_on(app: &AppHandle) {
     if ON.load(Ordering::SeqCst) {
         return;
     }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = PathBuf::from(crate::plat::home_os().unwrap_or_default());
     let cloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
     let at = [cloud.join("Iron Sync"), cloud.clone(), home.clone()].into_iter().find(|p| p.is_dir()).unwrap_or(home);
     #[cfg(target_os = "macos")]

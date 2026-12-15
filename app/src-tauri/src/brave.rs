@@ -770,7 +770,7 @@ fn brave_root() -> Option<PathBuf> {
     if let Some(h) = test_hooks() {
         return Some(h.root);
     }
-    Some(Path::new(&std::env::var_os("HOME")?).join(BRAVE_DIR))
+    Some(Path::new(&crate::plat::home_os()?).join(BRAVE_DIR))
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);

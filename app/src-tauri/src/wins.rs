@@ -10,7 +10,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionResponse, WebviewBuilder};
 use tauri::window::WindowBuilder;
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, TitleBarStyle, WebviewUrl, Webview, Window};
+#[cfg(target_os = "macos")]
+use tauri::TitleBarStyle;
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, Webview, Window};
 
 use crate::ipc_guard::{self, MAX_WINDOWS};
 
@@ -179,10 +181,13 @@ pub fn build(app: &AppHandle, slot: u8, visible: bool, focus: bool, frame: Optio
         .title("Iron")
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 400.0)
-        .title_bar_style(TitleBarStyle::Overlay)
-        .hidden_title(true)
         .visible(visible)
         .focused(focus);
+    // macOS: the traffic lights over the chrome. Windows keeps its own title bar for now.
+    #[cfg(target_os = "macos")]
+    {
+        wb = wb.title_bar_style(TitleBarStyle::Overlay).hidden_title(true);
+    }
     if let Some(((x, y), (w, h))) = frame {
         wb = wb.position(x, y).inner_size(w, h);
     }

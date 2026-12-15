@@ -96,13 +96,10 @@ pub const PIP_PAGE: &str = "pip_page";
 #[cfg(target_os = "macos")]
 const CLEAR_SITE: &str = "clear_site";
 /// View > Sleep Background Tabs (sleep.rs). Off by default.
-#[cfg(target_os = "macos")]
 pub const SLEEP_TABS: &str = "sleep_tabs";
 /// View > Ask Where to Save Each File (downloads.rs). On by default.
-#[cfg(target_os = "macos")]
 pub const ASK_SAVE: &str = "ask_save";
 /// View > Search Suggestions (websuggest.rs). On by default.
-#[cfg(target_os = "macos")]
 pub const WEB_SUGGEST: &str = "web_suggest";
 /// The Edit menu's password items.
 const PW_FILL: &str = "pw_fill";
@@ -118,10 +115,8 @@ const SHOT_PAGE: &str = "page_screenshot";
 /// File > Create QR Code (a web page only; the chrome shows the popover).
 const QR_PAGE: &str = "qr_page";
 /// View > Translate Page: asks the chrome to open the Claude sidebar and send the fixed translate question for this tab.
-#[cfg(target_os = "macos")]
 pub const TRANSLATE_PAGE: &str = "translate_page";
 /// History > Site Permissions (permissions.rs): one item per site with a stored camera or microphone choice. Filled by `sync_site_perms`.
-#[cfg(target_os = "macos")]
 const SITEPERM_MENU: &str = "siteperm_menu";
 pub const SITEPERM_REMOVE: &str = "siteperm_rm:";
 /// The File menu's user script items (userscripts.rs).
@@ -208,10 +203,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     }
     let view = submenu(app, "View", &["reload", "reload_hard", "stop", "zoom_in", "zoom_out", "zoom_reset", "sidebar", "downloads", "downloads_alt", "view_source", "inspect", "reader"])?;
     view.append(&CheckMenuItem::with_id(app, BMBAR, "Always Show Bookmarks Bar", true, crate::bmbar::is_on(), Some("CmdOrCtrl+Shift+B"))?)?;
-    // shortcut: Mac only, add WebView2 when Phase 2c starts
-    if cfg!(target_os = "macos") {
+    {
         view.append(&sep()?)?;
         // toggleFullScreen: with Ctrl+Cmd+F (muda's own key for it). Zoom and full screen stay two things.
+        #[cfg(target_os = "macos")]
         view.append(&PredefinedMenuItem::fullscreen(app, Some("Enter Full Screen"))?)?;
         // Disabled until a web page is shown (`sync_clear_site` turns it on and off).
         view.append(&MenuItem::with_id(app, TRANSLATE_PAGE, "Translate Page with Claude", false, None::<&str>)?)?;
@@ -516,7 +511,6 @@ pub fn sync_clear_site(app: &AppHandle, snap: &crate::tabs::Snapshot) {
 }
 
 /// Fill History > Site Permissions: one item per site with stored choices; a click resets that site.
-#[cfg(target_os = "macos")]
 pub fn sync_site_perms(app: &AppHandle) {
     let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(SITEPERM_MENU)?.as_submenu().cloned())) else { return };
     let fill = || -> tauri::Result<()> {
@@ -564,7 +558,6 @@ pub fn sync_dark(app: &AppHandle) {
 }
 
 /// Put the Ask Where to Save check mark in step with the saved choice.
-#[cfg(target_os = "macos")]
 pub fn sync_ask(app: &AppHandle) {
     if let Some(c) = check_item(app, ASK_SAVE) {
         let _ = c.set_checked(crate::downloads::ask_on());
@@ -573,7 +566,6 @@ pub fn sync_ask(app: &AppHandle) {
 }
 
 /// Put the Search Suggestions check mark in step with the saved choice.
-#[cfg(target_os = "macos")]
 pub fn sync_suggest(app: &AppHandle) {
     if let Some(c) = check_item(app, WEB_SUGGEST) {
         let _ = c.set_checked(crate::websuggest::is_on());
@@ -582,7 +574,6 @@ pub fn sync_suggest(app: &AppHandle) {
 }
 
 /// Put the Sleep Background Tabs check mark in step with the saved choice (read after the menu was built).
-#[cfg(target_os = "macos")]
 pub fn sync_sleep(app: &AppHandle) {
     if let Some(c) = check_item(app, SLEEP_TABS) {
         let _ = c.set_checked(crate::sleep::is_on());

@@ -308,14 +308,28 @@ pub fn day_bounds(at_ms: i64) -> Option<(i64, i64)> {
     // SAFETY: `tm` is plain data that localtime_r and mktime fill in; the pointers are valid for each call.
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
         if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        #[cfg(windows)]
+        if libc::localtime_s(&mut tm, &t) != 0 {
             return None;
         }
         let midnight = |add_days: i32| {
             let mut m = tm;
             (m.tm_hour, m.tm_min, m.tm_sec, m.tm_isdst) = (0, 0, 0, -1);
             m.tm_mday += add_days;
+            #[cfg(unix)]
             let r = libc::mktime(&mut m);
+            // The C runtime's 64-bit mktime (Windows' libc crate has no `mktime`).
+            #[cfg(windows)]
+            let r = {
+                extern "C" {
+                    fn _mktime64(t: *mut libc::tm) -> i64;
+                }
+                _mktime64(&mut m)
+            };
             (r != -1).then_some(r as i64 * 1000)
         };
         let (start, end) = (midnight(0)?, midnight(1)?);

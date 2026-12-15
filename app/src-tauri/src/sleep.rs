@@ -83,6 +83,6 @@ fn spawn_timer(app: &AppHandle) {
             return;
         }
         // Under a macOS memory warning every idle-or-not background tab that may sleep does.
-        crate::tabs::sleep_round(&app, idle(), crate::mac::memory_pressure());
+        crate::tabs::sleep_round(&app, idle(), crate::plat::memory_pressure());
     });
 }

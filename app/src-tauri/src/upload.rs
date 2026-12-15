@@ -276,7 +276,7 @@ pub fn on_menu(app: &AppHandle, id: &str) {
 
 /// The resolved home folder, None if it cannot be found (then every folder counts as broad).
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok())
+    crate::plat::home_os().and_then(|h| std::fs::canonicalize(h).ok())
 }
 
 /// Too broad to approve: /, the home folder or a folder above it (also by the data volume's path),

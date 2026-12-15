@@ -1,0 +1,384 @@
+//! Windows-only helpers: the agent's local socket (AF_UNIX through Winsock, Windows 10 1803 and
+//! later), the peer checks that go with it, Claude's process tree (a job object), and the user name.
+//!
+//! Who can connect to the agent socket on Windows: the socket file lives in Iron's data folder under
+//! %LOCALAPPDATA%, which only this user (and SYSTEM and Administrators) can open, and every
+//! connection's peer process must run as this same user (its token's SID, read through the peer pid
+//! that SIO_AF_UNIX_GETPEERPID gives). Web pages cannot reach an AF_UNIX socket at all.
+
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
+use windows::Win32::Networking::WinSock as ws;
+use windows::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+// ---- the socket ----
+
+fn startup() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let mut data = ws::WSADATA::default();
+        // SAFETY: a valid out struct; version 2.2.
+        let _ = unsafe { ws::WSAStartup(0x0202, &mut data) };
+    });
+}
+
+fn last_err() -> io::Error {
+    // SAFETY: a plain call that reads this thread's last Winsock error.
+    io::Error::from_raw_os_error(unsafe { ws::WSAGetLastError() }.0)
+}
+
+/// One socket, closed when its last handle goes (as a Unix fd and its dups).
+struct Sock(ws::SOCKET);
+
+impl Drop for Sock {
+    fn drop(&mut self) {
+        // SAFETY: this handle owns the socket; nothing uses it after the last Arc goes.
+        unsafe { ws::closesocket(self.0) };
+    }
+}
+
+fn addr(path: &Path) -> io::Result<(ws::SOCKADDR_UN, i32)> {
+    let s = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path is not UTF-8"))?;
+    let mut a = ws::SOCKADDR_UN { sun_family: ws::ADDRESS_FAMILY(ws::AF_UNIX), sun_path: [0; 108] };
+    if s.len() >= a.sun_path.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path too long"));
+    }
+    for (d, b) in a.sun_path.iter_mut().zip(s.bytes()) {
+        *d = b as i8;
+    }
+    Ok((a, std::mem::size_of::<ws::SOCKADDR_UN>() as i32))
+}
+
+fn new_sock() -> io::Result<Sock> {
+    startup();
+    // SAFETY: plain arguments; the result is checked.
+    let s = unsafe { ws::socket(ws::AF_UNIX as i32, ws::SOCK_STREAM, 0) }.map_err(|_| last_err())?;
+    Ok(Sock(s))
+}
+
+fn check(r: i32) -> io::Result<()> {
+    if r == ws::SOCKET_ERROR {
+        Err(last_err())
+    } else {
+        Ok(())
+    }
+}
+
+fn set_nb(s: ws::SOCKET, on: bool) -> io::Result<()> {
+    let mut v: u32 = on as u32;
+    // SAFETY: a live socket and a valid argument.
+    check(unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut v) })
+}
+
+/// A listening AF_UNIX socket.
+pub struct UnixListener(Sock);
+
+impl UnixListener {
+    pub fn bind(path: &Path) -> io::Result<UnixListener> {
+        let s = new_sock()?;
+        let (a, len) = addr(path)?;
+        // SAFETY: a live socket and a filled address of the given length.
+        check(unsafe { ws::bind(s.0, (&a as *const ws::SOCKADDR_UN).cast(), len) })?;
+        // SAFETY: a live, bound socket.
+        check(unsafe { ws::listen(s.0, 8) })?;
+        Ok(UnixListener(s))
+    }
+
+    pub fn accept(&self) -> io::Result<(UnixStream, ())> {
+        // SAFETY: a live listening socket; no address is asked for.
+        let s = unsafe { ws::accept(self.0 .0, None, None) }.map_err(|_| last_err())?;
+        Ok((UnixStream(Arc::new(Sock(s))), ()))
+    }
+
+    pub fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        set_nb(self.0 .0, on)
+    }
+}
+
+/// A connected AF_UNIX socket. `try_clone` hands out another handle to the same socket.
+#[derive(Clone)]
+pub struct UnixStream(Arc<Sock>);
+
+impl UnixStream {
+    pub fn connect(path: &Path) -> io::Result<UnixStream> {
+        let s = new_sock()?;
+        let (a, len) = addr(path)?;
+        // SAFETY: a live socket and a filled address of the given length.
+        check(unsafe { ws::connect(s.0, (&a as *const ws::SOCKADDR_UN).cast(), len) })?;
+        Ok(UnixStream(Arc::new(s)))
+    }
+
+    fn raw(&self) -> ws::SOCKET {
+        self.0 .0
+    }
+
+    pub fn try_clone(&self) -> io::Result<UnixStream> {
+        Ok(self.clone())
+    }
+
+    pub fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        set_nb(self.raw(), on)
+    }
+
+    fn timeout(&self, opt: i32, t: Option<Duration>) -> io::Result<()> {
+        let ms: u32 = t.map_or(0, |d| d.as_millis().clamp(1, u32::MAX as u128) as u32);
+        // SAFETY: a live socket and a 4-byte DWORD value, as SO_RCVTIMEO and SO_SNDTIMEO take.
+        check(unsafe { ws::setsockopt(self.raw(), ws::SOL_SOCKET, opt, Some(&ms.to_ne_bytes())) })
+    }
+
+    pub fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        self.timeout(ws::SO_RCVTIMEO, t)
+    }
+
+    pub fn set_write_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        self.timeout(ws::SO_SNDTIMEO, t)
+    }
+
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        let h = match how {
+            Shutdown::Read => ws::SD_RECEIVE,
+            Shutdown::Write => ws::SD_SEND,
+            Shutdown::Both => ws::SD_BOTH,
+        };
+        // SAFETY: a live socket.
+        check(unsafe { ws::shutdown(self.raw(), h) })
+    }
+
+    /// The pid of the process at the other end.
+    pub fn peer_pid(&self) -> Option<u32> {
+        let mut pid: u32 = 0;
+        let mut got: u32 = 0;
+        // SAFETY: a live socket; the out buffer is a u32, as SIO_AF_UNIX_GETPEERPID fills.
+        let r = unsafe { ws::WSAIoctl(self.raw(), ws::SIO_AF_UNIX_GETPEERPID, None, 0, Some((&mut pid as *mut u32).cast()), 4, &mut got, None, None) };
+        (r == 0 && got == 4 && pid > 0).then_some(pid)
+    }
+
+    /// Has the other end hung up? A readable socket whose peek reads 0 bytes is closed.
+    pub fn hung_up(&self) -> bool {
+        let mut p = ws::WSAPOLLFD { fd: self.raw(), events: ws::POLLRDNORM, revents: ws::WSAPOLL_EVENT_FLAGS(0) };
+        // SAFETY: one valid pollfd; a zero timeout never blocks.
+        let n = unsafe { ws::WSAPoll(&mut p, 1, 0) };
+        if n < 0 {
+            return true;
+        }
+        if n == 0 {
+            return false;
+        }
+        if p.revents.0 & (ws::POLLHUP.0 | ws::POLLERR.0 | ws::POLLNVAL.0) != 0 {
+            return true;
+        }
+        let mut b = [0u8; 1];
+        // SAFETY: a live socket, a 1-byte buffer; MSG_PEEK leaves the byte in place.
+        let r = unsafe { ws::recv(self.raw(), &mut b, ws::MSG_PEEK) };
+        r == 0
+    }
+}
+
+fn io_read(s: ws::SOCKET, buf: &mut [u8]) -> io::Result<usize> {
+    let n = buf.len().min(i32::MAX as usize);
+    // SAFETY: a live socket and a buffer of at least `n` bytes.
+    let r = unsafe { ws::recv(s, &mut buf[..n], ws::SEND_RECV_FLAGS(0)) };
+    if r < 0 {
+        Err(last_err())
+    } else {
+        Ok(r as usize)
+    }
+}
+
+fn io_write(s: ws::SOCKET, buf: &[u8]) -> io::Result<usize> {
+    let n = buf.len().min(i32::MAX as usize);
+    // SAFETY: a live socket and a buffer of at least `n` bytes.
+    let r = unsafe { ws::send(s, &buf[..n], ws::SEND_RECV_FLAGS(0)) };
+    if r < 0 {
+        Err(last_err())
+    } else {
+        Ok(r as usize)
+    }
+}
+
+impl Read for UnixStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        io_read(self.raw(), buf)
+    }
+}
+impl Read for &UnixStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        io_read(self.raw(), buf)
+    }
+}
+impl Write for UnixStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        io_write(self.raw(), buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Write for &UnixStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        io_write(self.raw(), buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// ---- processes and users ----
+
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: we own this handle.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+// SAFETY: a kernel handle may be used and closed from any thread.
+unsafe impl Send for Handle {}
+
+fn open(pid: u32, access: windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
+    // SAFETY: plain arguments; the handle is checked and closed by Handle.
+    unsafe { OpenProcess(access, false, pid) }.ok().map(Handle)
+}
+
+/// The SID bytes of the user a process token runs as.
+fn token_user(proc_: HANDLE) -> Option<Vec<u8>> {
+    let mut tok = HANDLE::default();
+    // SAFETY: a live process handle and an out handle.
+    unsafe { OpenProcessToken(proc_, TOKEN_QUERY, &mut tok) }.ok()?;
+    let tok = Handle(tok);
+    let mut need = 0u32;
+    // SAFETY: a size query (no buffer); it fails with the size we need.
+    let _ = unsafe { GetTokenInformation(tok.0, TokenUser, None, 0, &mut need) };
+    if need == 0 || need > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u8; need as usize];
+    // SAFETY: a buffer of exactly the size asked for.
+    unsafe { GetTokenInformation(tok.0, TokenUser, Some(buf.as_mut_ptr().cast()), need, &mut need) }.ok()?;
+    Some(buf)
+}
+
+/// Does process `pid` run as the same user as Iron?
+pub fn same_user(pid: u32) -> bool {
+    let Some(p) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+    // SAFETY: the pseudo handle of our own process needs no closing.
+    let (Some(a), Some(b)) = (token_user(p.0), token_user(unsafe { GetCurrentProcess() })) else { return false };
+    // SAFETY: both buffers hold a TOKEN_USER written by GetTokenInformation; its Sid points inside them.
+    unsafe {
+        let ta = &*(a.as_ptr() as *const TOKEN_USER);
+        let tb = &*(b.as_ptr() as *const TOKEN_USER);
+        EqualSid(ta.User.Sid, tb.User.Sid).is_ok()
+    }
+}
+
+/// Is process `pid` still running?
+pub fn alive(pid: u32) -> bool {
+    let Some(p) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+    let mut code = 0u32;
+    // SAFETY: a live handle and an out value.
+    unsafe { GetExitCodeProcess(p.0, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32
+}
+
+/// This user's login name (GetUserNameW).
+pub fn user_name() -> Option<String> {
+    let mut buf = [0u16; 257];
+    let mut len = buf.len() as u32;
+    // SAFETY: a buffer and its length in characters.
+    unsafe { windows::Win32::System::WindowsProgramming::GetUserNameW(Some(PWSTR(buf.as_mut_ptr())), &mut len) }.ok()?;
+    let n = (len as usize).saturating_sub(1).min(buf.len());
+    OsString::from_wide(&buf[..n]).into_string().ok()
+}
+
+/// Job objects of the children Iron started, by the child's pid. Every process the child starts
+/// stays in its job, so one kill ends the whole tree (Windows has no process groups to kill).
+static JOBS: Mutex<Vec<(u32, Handle)>> = Mutex::new(Vec::new());
+
+/// Put child `pid` (just spawned) in a new job object that kills its whole tree when closed.
+pub fn adopt(pid: u32) -> bool {
+    // SAFETY: a new unnamed job; checked below.
+    let Ok(job) = (unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }) else { return false };
+    let job = Handle(job);
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: a live job and a struct of the size passed.
+    let _ = unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) };
+    let Some(p) = open(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE) else { return false };
+    // SAFETY: two live handles.
+    if unsafe { AssignProcessToJobObject(job.0, p.0) }.is_err() {
+        return false;
+    }
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).push((pid, job));
+    true
+}
+
+/// Kill child `pid` and everything it started (its job). Closing the job also kills it.
+pub fn kill_tree(pid: u32) {
+    let job = {
+        let mut g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().position(|(p, _)| *p == pid).map(|i| g.remove(i).1)
+    };
+    match job {
+        // SAFETY: a live job handle we own.
+        Some(j) => {
+            let _ = unsafe { TerminateJobObject(j.0, 1) };
+        }
+        None => {
+            if let Some(p) = open(pid, PROCESS_TERMINATE) {
+                // SAFETY: a live process handle.
+                let _ = unsafe { windows::Win32::System::Threading::TerminateProcess(p.0, 1) };
+            }
+        }
+    }
+}
+
+/// Is process `pid` in the job of Iron's child `leader` (that is, started by it or under it)?
+pub fn in_tree(leader: u32, pid: u32) -> bool {
+    let g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, job)) = g.iter().find(|(p, _)| *p == leader) else { return false };
+    let Some(p) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+    let mut r = windows::core::BOOL(0);
+    // SAFETY: two live handles and an out value.
+    unsafe { IsProcessInJob(p.0, Some(job.0), &mut r) }.is_ok() && r.as_bool()
+}
+
+/// A path as a NUL-terminated wide string.
+pub fn wide(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// `iron.exe --mcp-bridge <socket>`: Claude Code's MCP stdio, piped to Iron's agent socket (the
+/// Windows stand-in for macOS's `/usr/bin/nc -U <socket>`). Returns the exit code.
+pub fn mcp_bridge(sock: &Path) -> i32 {
+    let Ok(s) = UnixStream::connect(sock) else { return 1 };
+    let Ok(mut up) = s.try_clone() else { return 1 };
+    let t = std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let _ = io::copy(&mut stdin, &mut up);
+        let _ = up.shutdown(Shutdown::Write);
+    });
+    let mut down = s;
+    let mut out = io::stdout().lock();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match down.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.write_all(&buf[..n]).and_then(|()| out.flush()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(t);
+    0
+}

@@ -17,15 +17,22 @@
 // Stop (the kill switch) never waits: it shuts every socket down, which wakes any thread blocked on
 // it, and removes the socket file. No thread is ever joined.
 //
-// shortcut: Unix only (std's UnixListener). Windows needs a named pipe when Phase 2c starts.
+// Windows: the same AF_UNIX socket through Winsock (win.rs), bridged by `iron.exe --mcp-bridge`, with
+// the peer checked by its process's user (win::same_user) and, for the sidebar, by Claude's job object.
 use crate::bucket::Bucket;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
+#[cfg(windows)]
+use crate::win::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -243,6 +250,7 @@ fn fail(what: &str, e: impl std::fmt::Display) -> Fail {
     Fail(START_FAILED, format!("{what}: {e}"))
 }
 
+#[cfg(unix)]
 extern "C" {
     fn getuid() -> u32;
     fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32;
@@ -252,19 +260,29 @@ extern "C" {
 }
 
 /// macOS <poll.h>: struct pollfd and its flags.
+#[cfg(unix)]
 #[repr(C)]
 struct PollFd {
     fd: i32,
     events: i16,
     revents: i16,
 }
+#[cfg(unix)]
 const POLLIN: i16 = 0x1;
+#[cfg(unix)]
 const POLLERR: i16 = 0x8;
+#[cfg(unix)]
 const POLLHUP: i16 = 0x10;
+#[cfg(unix)]
 const POLLNVAL: i16 = 0x20;
 
 /// Has the client at the other end of `s` hung up? macOS poll says POLLHUP once the peer closed or
 /// shut its side down, even with bytes still waiting (probed 26/11/26), so a pending line never hides it.
+#[cfg(windows)]
+fn hung_up(s: &UnixStream) -> bool {
+    s.hung_up()
+}
+#[cfg(unix)]
 fn hung_up(s: &UnixStream) -> bool {
     let mut p = PollFd { fd: s.as_raw_fd(), events: POLLIN, revents: 0 };
     // SAFETY: one valid pollfd for a socket this handle owns; a zero timeout never blocks.
@@ -334,10 +352,28 @@ pub fn watch_conn(gone: fn(u64)) -> bool {
 }
 
 /// macOS <sys/un.h>: SOL_LOCAL and LOCAL_PEERPID.
+#[cfg(unix)]
 const SOL_LOCAL: i32 = 0;
+#[cfg(unix)]
 const LOCAL_PEERPID: i32 = 0x002;
 
 /// The process group of the program at the other end of `s` (macOS LOCAL_PEERPID, then getpgid).
+#[cfg(windows)]
+fn peer_group(s: &UnixStream) -> Option<i32> {
+    s.peer_pid().and_then(|p| i32::try_from(p).ok())
+}
+/// Is `peer` (from `peer_group`) in the sidebar job's group led by `leader`? macOS: the same process
+/// group. Windows: the peer is in the job object of Claude's process (win.rs).
+fn in_group(peer: Option<i32>, leader: Option<i32>) -> bool {
+    match (peer, leader) {
+        #[cfg(unix)]
+        (Some(p), Some(l)) => p == l,
+        #[cfg(windows)]
+        (Some(p), Some(l)) => crate::win::in_tree(l as u32, p as u32),
+        _ => false,
+    }
+}
+#[cfg(unix)]
 fn peer_group(s: &UnixStream) -> Option<i32> {
     let mut pid: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as u32;
@@ -351,11 +387,17 @@ fn peer_group(s: &UnixStream) -> Option<i32> {
     (g > 0).then_some(g)
 }
 
+#[cfg(unix)]
 fn my_uid() -> u32 {
     // SAFETY: getuid takes nothing and cannot fail.
     unsafe { getuid() }
 }
 
+#[cfg(windows)]
+fn peer_is_me(s: &UnixStream) -> bool {
+    s.peer_pid().is_some_and(crate::win::same_user)
+}
+#[cfg(unix)]
 fn peer_is_me(s: &UnixStream) -> bool {
     let (mut uid, mut gid) = (u32::MAX, u32::MAX);
     // SAFETY: a live socket fd, and two live out values of the right size (uid_t and gid_t are u32).
@@ -364,7 +406,11 @@ fn peer_is_me(s: &UnixStream) -> bool {
 }
 
 fn check_path(path: &Path) -> Result<(), String> {
-    if path.as_os_str().as_bytes().len() > MAX_PATH {
+    #[cfg(unix)]
+    let len = path.as_os_str().as_bytes().len();
+    #[cfg(windows)]
+    let len = path.to_str().map_or(usize::MAX, str::len);
+    if len > MAX_PATH {
         return Err(PATH_TOO_LONG.into());
     }
     Ok(())
@@ -373,7 +419,44 @@ fn check_path(path: &Path) -> Result<(), String> {
 /// None: nothing there. Some(true): a socket owned by us. Some(false): anything else.
 fn ours_socket(path: &Path) -> Option<bool> {
     let m = std::fs::symlink_metadata(path).ok()?;
-    Some(m.file_type().is_socket() && m.uid() == my_uid())
+    #[cfg(unix)]
+    return Some(m.file_type().is_socket() && m.uid() == my_uid());
+    // Windows: an AF_UNIX socket file is a reparse point in Iron's own private data folder. Nothing
+    // that is a folder counts.
+    #[cfg(windows)]
+    return Some(!m.is_dir());
+}
+
+/// What tells our socket file from one put in its place later: device and inode on macOS, the
+/// creation time on Windows.
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    return (m.dev(), m.ino());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (m.creation_time(), 0)
+    }
+}
+
+/// A folder only we may use: macOS 0700 and ours. Windows: a folder under the user's own profile
+/// (its default access list already keeps other users out).
+fn private_dir(m: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    return m.is_dir() && m.uid() == my_uid() && m.mode() & 0o077 == 0;
+    #[cfg(windows)]
+    return m.is_dir();
+}
+
+/// Make the socket file owner-only (macOS 0600). Windows: it keeps the private folder's access list.
+fn owner_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// A socket left by a crash is removed only if lstat shows it is ours. Anything else in its place
@@ -434,7 +517,7 @@ pub fn start_if(dir: &Path, seen: u64) -> Result<(), String> {
 
 /// Remove the socket at `path` only if it is still the one with this device and inode.
 fn remove_if_same(path: &Path, file: (u64, u64)) {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == file) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| ours_socket(path) == Some(true) && file_id(&m) == file) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -453,15 +536,15 @@ fn start_one(dir: &Path, seen: u64) -> Result<(), Fail> {
     let path = dir.join(SOCKET);
     check_path(&path).map_err(|say| Fail(PATH_TOO_LONG, format!("{say} ({} bytes)", path.as_os_str().len())))?;
     let m = std::fs::symlink_metadata(dir).map_err(|e| fail("data folder", e))?;
-    if !m.is_dir() || m.uid() != my_uid() || m.mode() & 0o077 != 0 {
+    if !private_dir(&m) {
         return Err(fail("start", "the data folder is not private"));
     }
     clear_stale(&path)?;
     let l = UnixListener::bind(&path).map_err(|e| fail("bind", e))?;
     let stop = Arc::new(AtomicBool::new(false));
-    let setup = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+    let setup = owner_only(&path)
         .and_then(|()| std::fs::symlink_metadata(&path))
-        .and_then(|m| l.set_nonblocking(true).map(|()| (m.dev(), m.ino())))
+        .and_then(|m| l.set_nonblocking(true).map(|()| file_id(&m)))
         .and_then(|file| {
             let (stop, run) = (stop.clone(), Running::new());
             std::thread::Builder::new()
@@ -767,7 +850,7 @@ fn open_side(dir: &Path, path: &Path, job: u64) -> Result<PathBuf, Fail> {
         return Err(fail("sidebar", "bad job number"));
     }
     let m = std::fs::symlink_metadata(dir).map_err(|e| fail("job folder", e))?;
-    if !m.is_dir() || m.uid() != my_uid() || m.mode() & 0o077 != 0 {
+    if !private_dir(&m) {
         return Err(fail("sidebar", "the job folder is not private"));
     }
     if side().is_some() {
@@ -778,9 +861,9 @@ fn open_side(dir: &Path, path: &Path, job: u64) -> Result<PathBuf, Fail> {
         return Err(fail("sidebar", "something is already in the socket's place"));
     }
     let l = UnixListener::bind(path).map_err(|e| fail("bind", e))?;
-    let file = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    let file = owner_only(path)
         .and_then(|()| std::fs::symlink_metadata(path))
-        .and_then(|m| l.set_nonblocking(true).map(|()| (m.dev(), m.ino())));
+        .and_then(|m| l.set_nonblocking(true).map(|()| file_id(&m)));
     let file = match file {
         Ok(f) => f,
         Err(e) => {
@@ -880,7 +963,7 @@ fn admit_side(s: UnixStream, stop: &Arc<AtomicBool>) {
         let Some(sd) = g.as_mut().filter(|sd| Arc::ptr_eq(&sd.stop, stop) && !stop.load(Ordering::SeqCst)) else { return };
         // Only Claude Code's own nc (a process in the job's group), and only its first connection:
         // once one is taken the slot is closed for good. Another program's try does not use it up.
-        if sd.leader.is_none() || group != sd.leader {
+        if !in_group(group, sd.leader) {
             None
         } else {
             let room = !sd.used && has_room(sd.conns.iter().map(|c| c.kind), Kind::Sidebar);

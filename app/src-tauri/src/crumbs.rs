@@ -23,12 +23,21 @@ fn file() -> Option<PathBuf> {
     if std::env::args().any(|a| a == "--selftest" || a == "--probe" || a == "--crash-probe") {
         return Some(std::env::temp_dir().join(format!("iron-selftest-{}.log", std::process::id())));
     }
-    let home = std::env::var_os("HOME")?;
-    let dir = PathBuf::from(home).join("Library/Logs/Iron");
-    {
+    #[cfg(unix)]
+    let dir = {
+        let home = crate::plat::home_os()?;
+        let dir = PathBuf::from(home).join("Library/Logs/Iron");
         use std::os::unix::fs::DirBuilderExt;
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
-    }
+        dir
+    };
+    // Windows: %LOCALAPPDATA%\Iron\Logs. The user profile is private to the user by default.
+    #[cfg(windows)]
+    let dir = {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Iron").join("Logs");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    };
     // A symlinked log folder is not used.
     std::fs::symlink_metadata(&dir).ok().filter(|m| m.is_dir())?;
     Some(dir.join("iron.log"))
@@ -60,13 +69,23 @@ pub fn note(area: &str, msg: &str) {
 fn write_line(line: &str) {
     eprint!("{line}");
     let Some(path) = file() else { return };
-    use std::os::unix::fs::OpenOptionsExt;
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > CAP) {
         let _ = std::fs::rename(&path, path.with_extension("log.1"));
     }
     // O_NOFOLLOW | O_NONBLOCK (0x0100 | 0x0004 on macOS): no writing through a planted symlink, and a
     // FIFO at the log path cannot hang the open. Then fstat: anything but a regular file is skipped.
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(0x0104).open(&path) else { return };
+    #[cfg(unix)]
+    let Ok(mut f) = ({
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(0x0104).open(&path)
+    }) else { return };
+    // Windows: FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000) opens a planted link itself, never its
+    // target; the fstat below then skips it (not a regular file).
+    #[cfg(windows)]
+    let Ok(mut f) = ({
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().create(true).append(true).custom_flags(0x0020_0000).open(&path)
+    }) else { return };
     if f.metadata().is_ok_and(|m| m.file_type().is_file()) {
         let _ = f.write_all(line.as_bytes());
     }

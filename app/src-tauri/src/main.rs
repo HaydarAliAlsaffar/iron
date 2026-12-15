@@ -55,6 +55,7 @@ mod selftest;
 #[cfg(all(feature = "selftest", target_os = "macos"))]
 mod fake_chrome;
 mod overlay;
+mod plat;
 mod session;
 mod shield;
 mod siteinfo;
@@ -72,6 +73,8 @@ mod upload;
 #[cfg(target_os = "macos")]
 mod userscripts;
 mod watchdog;
+#[cfg(windows)]
+mod win;
 mod wins;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1366,6 +1369,14 @@ fn downloads_dir(app: &tauri::AppHandle, data: &std::path::Path, hidden: bool) -
 }
 
 fn main() {
+    // Windows: Claude Code's MCP bridge to Iron's agent socket (the stand-in for macOS's nc).
+    #[cfg(windows)]
+    {
+        let a: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if a.len() == 3 && a[1] == "--mcp-bridge" {
+            std::process::exit(win::mcp_bridge(std::path::Path::new(&a[2])));
+        }
+    }
     // A selftest build started under the name `claude` is the selftest's stand-in for Claude Code.
     #[cfg(feature = "selftest")]
     if selftest::fake_claude() {
@@ -1395,7 +1406,7 @@ fn main() {
     let hidden = selftest || probe || urlprobe || shots;
 
     #[allow(unused_mut)]
-    let mut app = tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
             list_tabs, chrome_events, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
@@ -1405,9 +1416,12 @@ fn main() {
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply
         ])
-        .menu(menu::build)
-        // A tab's WebContent process died: the tab shows "This page stopped" with Reload.
-        .on_web_content_process_terminate(|w| tabs::crashed(w.app_handle(), w.label()))
+        .menu(menu::build);
+    // A tab's WebContent process died: the tab shows "This page stopped" with Reload. Windows: the
+    // WebView2 ProcessFailed event (tabs.rs) does the same.
+    #[cfg(target_os = "macos")]
+    let app = app.on_web_content_process_terminate(|w| tabs::crashed(w.app_handle(), w.label()));
+    let mut app = app
         .on_menu_event(menu::on_event)
         .on_window_event(|w, e| {
             // Every window event names its slot (wins.rs); a window Iron did not build is ignored.
