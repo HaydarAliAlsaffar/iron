@@ -422,9 +422,20 @@ fn encode(frames: &[(Arc<[u8]>, Instant, u64)]) -> Result<Vec<u8>, &'static str>
     Ok(gif)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn encode(frames: &[(Arc<[u8]>, Instant, u64)]) -> Result<Vec<u8>, &'static str> {
+    let at: Vec<Instant> = frames.iter().map(|f| f.1).collect();
+    let input: Vec<(&[u8], f64)> = frames.iter().zip(delays(&at)).map(|(f, d)| (&*f.0, d)).collect();
+    let gif = crate::wingif::encode(&input).map_err(|_| GIF_FAILED)?;
+    if gif.len() > MAX_GIF_BYTES {
+        return Err(GIF_TOO_BIG);
+    }
+    Ok(gif)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn encode(_: &[(Arc<[u8]>, Instant, u64)]) -> Result<Vec<u8>, &'static str> {
-    Err(NO_WINDOWS) // shortcut: 2c adds a Windows encoder (WIC)
+    Err(NO_WINDOWS)
 }
 
 /// The selftest's Downloads folder (never Ali's real one).

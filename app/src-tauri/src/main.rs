@@ -63,6 +63,8 @@ mod winshot;
 mod wininput;
 #[cfg(windows)]
 mod wincap;
+#[cfg(windows)]
+mod wingif;
 mod session;
 mod shield;
 mod siteinfo;
