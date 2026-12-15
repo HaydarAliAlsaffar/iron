@@ -4882,13 +4882,14 @@ fn js_error_reply(r: &Ready, notes: &[String], text: &str, red: &crate::agent_de
     reply
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn javascript(app: &AppHandle, seen: u64, tab: u32, code: &str) -> Result<Reply, &'static str> {
     let chars = code.chars().count();
     let r = dev_ready(app, tab, seen)?;
     if sealed(app, tab) {
         return Err(JS_SEALED);
     }
+    #[cfg(target_os = "macos")]
     if !crate::mac::channel::quiet_call_ok() && !dev_control("gesture") {
         return Err(JS_NO_QUIET);
     }
@@ -5043,11 +5044,47 @@ fn page_run(app: &AppHandle, r: &Ready, tab: u32, body: String, chan: u64, seen:
     }
 }
 
+/// `page_run` on Windows: the same last checks and hand-off, then the body through WebView2's
+/// DevTools (winview.rs `page_call`, no user gesture). `chan` is the page the checks were bound to.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn page_run(app: &AppHandle, r: &Ready, tab: u32, body: String, _chan: u64, seen: u64, limit: Duration, run: bool) -> Result<Result<String, String>, &'static str> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (app2, b, gen, conn, label) = (app.clone(), r.bound.clone(), r.bound.gen, conn_of(seen), format!("tab-{tab}"));
+    hold(&HOLD_BEFORE_MS);
+    app.run_on_main_thread(move || {
+        let tx2 = tx.clone();
+        let sent = agent::send_if_live(seen, gen, || {
+            if !tabs::may_act(&app2, tab, seen) || !still(&app2, tab, &b, seen, conn) || sealed(&app2, tab) {
+                return false;
+            }
+            tabs::arm_guard(&app2, tab, None);
+            tabs::drop_gesture(&app2, tab);
+            crate::winview::page_call(&label, &body, run, tx2);
+            true
+        });
+        if sent != Some(true) {
+            let _ = tx.send(Err(STALE.into()));
+        }
+    })
+    .map_err(|_| NOT_READY)?;
+    match wait_raw(&rx, seen, gen, limit) {
+        Err(TIMED_OUT) => Err(JS_TIMED_OUT),
+        Err(PAGE_CHANGED) if sealed(app, tab) => Err(JS_SEALED),
+        r => r,
+    }
+}
+
 /// The recorder's entries for tab `tab` (`kind` 0 console, 1 requests), with the task's redactor.
 /// Fix H1: never in a sealed tab (a script may have logged the filled password), checked before the
 /// recorder could start and again on the main thread.
 #[cfg(target_os = "macos")]
-fn dev_read(app: &AppHandle, seen: u64, tab: u32, kind: usize, clear: bool) -> Result<(Ready, crate::mac::channel::CapRead, crate::agent_dev::Redactor), &'static str> {
+use crate::mac::channel::CapRead;
+#[cfg(windows)]
+use crate::wincap::CapRead;
+
+#[cfg(any(target_os = "macos", windows))]
+fn dev_read(app: &AppHandle, seen: u64, tab: u32, kind: usize, clear: bool) -> Result<(Ready, CapRead, crate::agent_dev::Redactor), &'static str> {
     let r = dev_ready(app, tab, seen)?;
     if sealed(app, tab) {
         return Err(JS_SEALED);
@@ -5061,7 +5098,13 @@ fn dev_read(app: &AppHandle, seen: u64, tab: u32, kind: usize, clear: bool) -> R
             if sealed(&app2, tab) {
                 let _ = tx2.send(Err(JS_SEALED.into()));
             } else if still(&app2, tab, &b, seen, conn) {
+                #[cfg(target_os = "macos")]
                 crate::mac::channel::cap_read(&label, &url, kind, clear, chan, tx2);
+                #[cfg(windows)]
+                {
+                    let _ = chan;
+                    crate::wincap::cap_read(&label, &url, kind, clear, tx2);
+                }
             } else {
                 let _ = tx2.send(Err(STALE.into()));
             }
@@ -5107,7 +5150,7 @@ fn dev_reply(r: &Ready, mut notes: Vec<String>, lines: Vec<String>, what: &str, 
     Reply::plain(&r.host, &crate::agent_dev::shape(&notes, "The list", &body)).from(r.t.store)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn read_console(app: &AppHandle, seen: u64, a: &DevRead) -> Result<Reply, &'static str> {
     let (r, got, red) = dev_read(app, seen, a.tab, 0, a.clear)?;
     if got.started {
@@ -5137,7 +5180,7 @@ fn read_console(app: &AppHandle, seen: u64, a: &DevRead) -> Result<Reply, &'stat
     Ok(dev_reply(&r, Vec::new(), lines, "messages", a.limit, got.dropped, hidden))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn read_network(app: &AppHandle, seen: u64, a: &DevRead) -> Result<Reply, &'static str> {
     let (r, got, red) = dev_read(app, seen, a.tab, 1, a.clear)?;
     if got.started {
@@ -5165,17 +5208,17 @@ fn read_network(app: &AppHandle, seen: u64, a: &DevRead) -> Result<Reply, &'stat
     Ok(dev_reply(&r, vec![NOT_RECORDED.to_string()], lines, "requests", a.limit, got.dropped, hidden))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn javascript(_: &AppHandle, _: u64, _: u32, _: &str) -> Result<Reply, &'static str> {
     Err(NO_WINDOWS) // shortcut: 2c adds WebView2's ExecuteScriptAsync and DevTools capture
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn read_console(_: &AppHandle, _: u64, _: &DevRead) -> Result<Reply, &'static str> {
     Err(NO_WINDOWS)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn read_network(_: &AppHandle, _: u64, _: &DevRead) -> Result<Reply, &'static str> {
     Err(NO_WINDOWS)
 }

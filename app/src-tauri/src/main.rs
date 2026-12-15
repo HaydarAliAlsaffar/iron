@@ -61,6 +61,8 @@ mod shotmask;
 mod winshot;
 #[cfg(windows)]
 mod wininput;
+#[cfg(windows)]
+mod wincap;
 mod session;
 mod shield;
 mod siteinfo;

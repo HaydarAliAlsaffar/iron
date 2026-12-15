@@ -1014,6 +1014,10 @@ pub fn after_seal(sealed: &[(u32, String)]) {
     if !crate::agent_tools::dev_control("sealcap") {
         sealed.iter().for_each(|(id, _)| crate::mac::channel::cap_stop(&label(*id)));
     }
+    #[cfg(windows)]
+    if !crate::agent_tools::dev_control("sealcap") {
+        sealed.iter().for_each(|(id, _)| crate::wincap::stop(&label(*id)));
+    }
 }
 
 /// Seal tab `id` as a fill in its popup family would, without a fill (selftest: a shared tab sealed
@@ -1505,7 +1509,21 @@ fn stop_capture(app: &AppHandle, ids: Vec<u32>) {
             }
         });
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    if !ids.is_empty() {
+        let (keep, reload) = (crate::agent_tools::dev_control("keepcap"), !crate::agent_tools::dev_control("noreload"));
+        let _ = app.run_on_main_thread(move || {
+            for id in &ids {
+                if !keep {
+                    crate::wincap::stop(&label(*id));
+                }
+                if reload {
+                    crate::winview::end_scripts(&label(*id));
+                }
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (app, ids);
 }
 

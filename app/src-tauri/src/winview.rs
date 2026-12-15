@@ -261,6 +261,7 @@ pub fn clear_all() {
 /// The tab is gone.
 pub fn forget(label: &str) {
     set_loading(label, false);
+    crate::wincap::gone(label);
     TABS.with(|m| {
         m.borrow_mut().remove(label);
     });
@@ -759,6 +760,62 @@ fn devtools(v: &ICoreWebView2, method: &str, params: &serde_json::Value, done: i
         if let Err(e) = r {
             crate::crumbs::note("agent", &format!("devtools call refused: {e}"));
         }
+    }
+}
+
+/// javascript_tool: run `body` as an async function body in the PAGE's own world (main frame), with
+/// no user gesture, as mac/channel.rs `page_call`. Ok(Err) is the page's error text. A commit while
+/// it runs makes the answer stale. Main thread.
+pub fn page_call(label: &str, body: &str, run: bool, reply: std::sync::mpsc::Sender<Result<Result<String, String>, String>>) {
+    let Some((view, commits)) = TABS.with(|m| m.borrow().get(label).map(|t| (t.view.clone(), t.commits))) else {
+        let _ = reply.send(Err("no view".into()));
+        return;
+    };
+    if run {
+        crate::wincap::mark_scripted(label);
+    }
+    let l = label.to_string();
+    // No contextId: the main frame's own page world.
+    let params = serde_json::json!({ "expression": format!("(async () => {{\n{body}\n}})()"), "returnByValue": true, "awaitPromise": true, "userGesture": false });
+    devtools(&view, "Runtime.evaluate", &params, move |r| {
+        let answer = r.map(|a| {
+            if let Some(e) = a.get("exceptionDetails") {
+                let text = e.pointer("/exception/description").and_then(|d| d.as_str()).or_else(|| e.get("text").and_then(|d| d.as_str())).unwrap_or("script error");
+                return Err(text.chars().take(2000).collect::<String>());
+            }
+            match a.pointer("/result/value") {
+                Some(serde_json::Value::String(s)) => Ok(s.clone()),
+                _ => Ok(String::new()),
+            }
+        });
+        let answer = match answer {
+            Ok(Ok(s)) if s.len() > MAX_AGENT => Err("too long".to_string()),
+            a => a,
+        };
+        let now = TABS.with(|m| m.try_borrow().ok().and_then(|m| m.get(&l).map(|t| t.commits)));
+        let _ = reply.send(if now == Some(commits) { answer } else { Err("stale".into()) });
+    });
+}
+
+/// The tab's view, for wincap.rs. Main thread.
+pub fn view_of(label: &str) -> Option<ICoreWebView2> {
+    TABS.with(|m| m.borrow().get(label).map(|t| t.view.clone()))
+}
+
+/// One DevTools call on a view (wincap.rs).
+pub fn devtools_view(v: &ICoreWebView2, method: &str, params: &serde_json::Value, done: impl FnOnce(Result<serde_json::Value, String>) + 'static) {
+    devtools(v, method, params, done);
+}
+
+/// Stop: a tab whose page ran a Claude script loads again, so nothing it left running outlives the
+/// task (as mac/channel.rs `end_scripts`). Main thread.
+pub fn end_scripts(label: &str) {
+    if !crate::wincap::is_scripted(label) {
+        return;
+    }
+    if let Some(v) = view_of(label) {
+        // SAFETY: main thread COM call.
+        let _ = unsafe { v.Reload() };
     }
 }
 

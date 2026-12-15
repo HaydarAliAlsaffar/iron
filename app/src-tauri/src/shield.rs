@@ -453,8 +453,11 @@ pub fn committed(app: &AppHandle, label: &str, url: &str) {
     crate::watchdog::committed(label);
     #[cfg(windows)]
     {
-        let (label, host) = (label.to_string(), host.clone());
-        let _ = app.run_on_main_thread(move || crate::winview::committed(&label, host.as_deref()));
+        let (label, host, url) = (label.to_string(), host.clone(), url.to_string());
+        let _ = app.run_on_main_thread(move || {
+            crate::winview::committed(&label, host.as_deref());
+            crate::wincap::commit(&label, &url);
+        });
     }
     #[cfg(target_os = "macos")]
     on_main(app, {
