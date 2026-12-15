@@ -1303,7 +1303,22 @@ The same Rust core and Svelte UI run on Windows 11 in WebView2. Mac-only parts s
 - Title bar: the window has no system frame (`decorations(false)`, with shadow). App.svelte adds the
   minimize, maximize and close buttons (46 x 38, close turns red) and a "⋮" button that opens Iron's menu as
   a popup (`window_button`). A double click on the tab strip maximizes.
-- Not on Windows yet: the agent's clicks and typing (`act`, `keys`), upload_file, javascript_tool and the
-  console and network readers, resize_window, the GIF encoder, hidden pages and borrowed sign-ins,
-  Passwords (Apple's extension), Import from Brave, dark pages, tab sleep, profiles other than the first,
-  cancel of a running download, and Iron's own error page (WebView2 shows its own).
+- Agent clicks and typing: the Mac code in agent_tools.rs (`act`, `keys`, the checks before and after)
+  is shared. Only the last step differs: wininput.rs sends WebView2 DevTools input (Input.dispatchMouseEvent,
+  Input.dispatchKeyEvent, Input.insertText), the same trusted events a real mouse and keyboard make.
+  WebView2 drops input to a hidden view, so a background tab is shown below every other view while
+  Claude acts on it, and hidden again 3 seconds after its last input (winview.rs `shown_for_input`).
+- javascript_tool: the code runs in the page's own world through DevTools Runtime.evaluate, with no
+  user gesture (winview.rs `page_call`). The same checks, questions and secret hiding as on the Mac. A
+  page that ran a Claude script loads again at Stop (`end_scripts`).
+- wincap.rs: read_console_messages and read_network_requests. The Mac puts a small recorder script in
+  the page; on Windows the same facts come from WebView2's DevTools events (console calls, errors,
+  request start and end), so nothing goes into the page. Headers, cookies and bodies are never read.
+- Back and forward for Claude: DevTools navigation history, and the exact entry Claude was shown
+  (Page.navigateToHistoryEntry). resize_window uses the same frame rules as the Mac (plat.rs `fit`).
+- wingif.rs: gif_creator export. WIC decodes each screenshot, scales it to 800 px at most and picks
+  256 colors; the GIF file (loop block, delays, LZW data) is written by hand. No new library.
+- Not on Windows yet: upload_file (needs the Upload folders setting and a folder picker), hidden pages
+  and borrowed sign-ins, Passwords (see SPIKES.md "Windows passwords"), Import from Brave (blocked, see
+  SPIKES.md), dark pages, tab sleep, profiles other than the first, cancel of a running download, and
+  Iron's own error page (WebView2 shows its own).

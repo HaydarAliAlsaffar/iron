@@ -290,3 +290,20 @@ Plan: DevVault `Projects/Browser/plans/2026-12-03-multi-window.md` (P0). Run: `I
 - **(d) SKIP.** `dragend` screenX/screenY after a drop outside the window needs a real mouse drag session. A synthetic DragEvent only echoes the numbers the test gives it. Not measured. Known risk (from memory of WebKit, unverified): `dragend` coordinates can be 0 when dropped outside the view. P2b should not rely on it: read `NSEvent.mouseLocation` on the main thread when the chrome reports `dragend` (a small command), and hand check the real drag.
 - **(e) PASS.** Same 3 tabs, one window vs two (chrome-2 loads the real Svelte UI, win-2 hidden): Iron RSS 117 MB -> 119 MB with the window up -> 107 MB after it was destroyed, so about +7 MB in Iron; one new WebKit WebContent process of 33.7 MB (found by pid diff; it is gone again after the destroy); about +40 MB total for the second window. One window costs nothing. My pass line was 100 MB. RSS drifts by 10 MB or more at idle, so treat +40 MB as plus or minus 15.
 Go for P1. Not covered by this spike: a tab built directly in win-2 (same ACL rule, only the reparented route was run), `overlay` reparent between windows with the real popover, two visible windows (key/main behaviour), tab layout after a move (the spike never called `tabs::layout`).
+
+## Windows: Import from Brave and Passwords (15/12/26, Ali's PC)
+- Import from Brave (cookies): **blocked.** Brave 1.101 (Chromium 159) on the PC keeps all 996 cookies as
+  "v20" values: app-bound encryption, where only brave.exe (through Brave's elevation service) can unlock
+  the key. Iron cannot read them without breaking that lock, which is what cookie-stealing malware does, so
+  Iron will not. A hidden Brave on Ali's real profile cannot hand them over either: Chromium refuses remote
+  debugging on the default profile folder since version 136. Fallbacks for Ali to pick: (a) skip it and sign
+  in once per site in Iron; (b) import Brave's bookmarks and history instead (plain files, no lock);
+  (c) a small Iron helper extension inside Ali's own Brave that sends the cookies to Iron when he clicks it.
+- Passwords: **plumbing works, not built.** Chrome and Edge are not installed on the PC (Edge was removed), so
+  the Mac design (a hidden Chrome running Apple's iCloud Passwords extension) would use a hidden Brave with
+  its own empty profile. Checked: Brave starts with --remote-debugging-pipe from a temp profile, answers
+  Browser.getVersion and has Extensions.loadUnpacked. Missing on the PC: iCloud for Windows 13.4 has its
+  helper (iCloudPasswordsExtensionHelper.exe, host com.apple.passwordmanager) but no browser registration,
+  because Passwords is not turned on in iCloud for Windows. Next steps: Ali turns on Passwords in iCloud;
+  Iron registers Apple's host for its hidden Brave (a per-user registry key, needs Ali's yes); port
+  mac/apw.rs's pipe and lifetime code to Windows handles; pair with a code from Ali.
