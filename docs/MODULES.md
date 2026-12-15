@@ -1262,3 +1262,48 @@ Purchases, sends, secret and code fields, forms Iron cannot read whole, targets 
 - menu.rs: the item sits under Let Claude Visit Any Site, which shows checked and greyed out while this is on. `direct` sends the click to `full_click` on a thread of its own: on needs `mac::auth::touch_id_full` ("let Claude act without asking") and counts only if no later click came (`FULL_CLICKS`, one lock for the count and the change); off goes at once in the handler and needs nothing; `agent::kill` (Stop, the agent switch off) calls it too. Then the marks, the `free-changed` event and `settings-changed`.
 - settings.rs: `get_settings` has `free` (read only; `set_setting("free")` is "Unknown setting."). App.svelte shows the pill "Acting without asking"; ClaudePanel's first line and the read-only Settings row say "Purchases and sends Iron can spot still ask."
 - Selftest: IRON_ONLY_FREE (selftest_free.rs, 14 lines, fixture /agentfree and /agfreeacl). `agent_tools::BEFORE_SEND` (selftest only) runs once between the look and the send. Controls: IRON_FREE_CONTROL=off1, off2, freepay, freesecret, freesend, off6, off7, navall, openbuy, norecheck, off12, and IRON_DEV_CONTROL=jsnoask; each fails only its own line.
+
+## Windows port (15/12/26, branch windows-port)
+The same Rust core and Svelte UI run on Windows 11 in WebView2. Mac-only parts stay behind
+`cfg(target_os = "macos")`; the Windows parts are in four new files and small `cfg(windows)` blocks.
+
+- plat.rs: the home folder (`USERPROFILE` on Windows) and memory pressure (Windows: memory load 90% or more).
+- win.rs: the Windows helpers. An AF_UNIX socket made with Winsock (`UnixListener`, `UnixStream`), with
+  the peer's process id (`SIO_AF_UNIX_GETPEERPID`; Windows fills the id but may report 0 bytes, so only the
+  id is checked) and a same-user check (the two processes' token SIDs). Job objects: Claude Code and every
+  process it starts sit in one job, so one kill ends them all. `iron.exe --mcp-bridge <socket>` pipes
+  Claude Code's MCP stdio to the socket (the Windows stand-in for `/usr/bin/nc -U`). For downloads: a file
+  identity (file index and volume serial, read from an open handle), the Mark of the Web (a
+  `Zone.Identifier` stream with zone 3, which Windows SmartScreen checks before a file runs), Open (the
+  default app), Show in folder (File Explorer with the file selected) and the Recycle Bin (never a plain
+  delete). Socket files are read and deleted by name, because no program can open an AF_UNIX socket file.
+- Socket folders: on Ali's PC an AF_UNIX socket file under AppData (Roaming or Local, but not Local\Temp)
+  can never be deleted again (error 1920, also with `del` and fsutil). So the agent socket lives in
+  `%TEMP%\Iron\<hash of the data folder>` and Claude job sockets in `%TEMP%\Iron\Jobs`. Four test files
+  stay behind in AppData (see HANDOFF).
+- winview.rs: everything WebView2 per tab. Network blocking (WebResourceRequested: every request asks the
+  adblock engine; the top page's own address is never blocked), cosmetic filters and scriptlets (one
+  dispatcher script added at document start, rebuilt when a tab's entries change), crash events, loading
+  state, back and forward, stop, print, Iron's keyboard shortcuts (AcceleratorKeyPressed, so they work
+  while a page has focus), find in page, and the agent scripts. Find: WebView2's own Find API needs a newer
+  runtime than Ali's (138), so Iron falls back to a small page script that marks matches with the CSS
+  Custom Highlight API (no change to the page's text) and scrolls to the current one.
+- Real input: low-level mouse and key hooks on their own thread (the Windows side of mac.rs's event
+  monitor). Only when an Iron window is in front. A left release or middle release aimed at the active page
+  (the page's window or inside it), or a first key press while the page has focus, is a gesture (downloads
+  need one). A press on the page closes an open popover. Left press and release on the chrome go to
+  confirm.rs `mouse`, so the "Let Claude use this site?" bar takes only a real click. Key codes are never kept.
+- Agent scripts: agent.js and the text walk (mac/channel.js) run through WebView2's DevTools calls in an
+  isolated world named "iron-bridge" that the page cannot see (Page.createIsolatedWorld, then
+  Runtime.evaluate). One world per page; a commit clears it.
+- winshot.rs: the agent's screenshot. DevTools Page.captureScreenshot gives a PNG; Windows Imaging (WIC,
+  part of Windows, no new library) scales it, paints the secret fields black (shotmask.rs, shared with the
+  Mac) and packs a JPEG of at most 1 MB. Like the Mac, the secret boxes are read before and after; if they
+  moved there is no picture.
+- Title bar: the window has no system frame (`decorations(false)`, with shadow). App.svelte adds the
+  minimize, maximize and close buttons (46 x 38, close turns red) and a "⋮" button that opens Iron's menu as
+  a popup (`window_button`). A double click on the tab strip maximizes.
+- Not on Windows yet: the agent's clicks and typing (`act`, `keys`), upload_file, javascript_tool and the
+  console and network readers, resize_window, the GIF encoder, hidden pages and borrowed sign-ins,
+  Passwords (Apple's extension), Import from Brave, dark pages, tab sleep, profiles other than the first,
+  cancel of a running download, and Iron's own error page (WebView2 shows its own).

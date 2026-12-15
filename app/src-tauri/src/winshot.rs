@@ -57,7 +57,8 @@ pub fn snapshot(label: &str, nav: u32, args: &serde_json::Value, frame: Frame, r
         let params = serde_json::json!({
             "format": "png",
             "clip": { "x": clip[0], "y": clip[1], "width": clip[2], "height": clip[3], "scale": 1 },
-            "fromSurface": true,
+            // Not from the screen surface: a background tab is not drawn there, and the picture would never come.
+            "fromSurface": false,
             "captureBeyondViewport": false,
         });
         let l2 = label.clone();
