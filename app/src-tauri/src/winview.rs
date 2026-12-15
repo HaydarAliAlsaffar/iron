@@ -214,7 +214,13 @@ thread_local! {
 /// Dark Pages on or off for every tab (dark.rs `apply`), as on the Mac: top frame only, at document
 /// start, so open pages change at their next load. Main thread.
 pub fn set_dark(js: Option<String>) {
-    DARK.with(|d| *d.borrow_mut() = js.map(|j| format!("(function(){{if(window!==window.top)return;\n{j}\n}})();")));
+    // Top frame only, and once per document: a new tab's first page can start before the script is
+    // registered, so `install_dark` also runs it once on that page (the mark stops a second run).
+    DARK.with(|d| {
+        *d.borrow_mut() = js.map(|j| {
+            format!("(function(){{if(window!==window.top)return;var k=Symbol.for('iron-dark');if(document[k])return;Object.defineProperty(document,k,{{value:1}});\n{j}\n}})();")
+        })
+    });
     TABS.with(|m| {
         for (l, t) in m.borrow_mut().iter_mut() {
             install_dark(l, t);
@@ -231,9 +237,9 @@ fn install_dark(label: &str, t: &mut Tab) {
             let _ = t.view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old));
         }
         let Some(js) = DARK.with(|d| d.borrow().clone()) else { return };
-        let (l, view) = (label.to_string(), t.view.clone());
+        let (l, view, first) = (label.to_string(), t.view.clone(), gen == 1);
         let _ = t.view.AddScriptToExecuteOnDocumentCreated(
-            &HSTRING::from(js),
+            &HSTRING::from(js.clone()),
             &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |r, id| {
                 if r.is_err() {
                     return Ok(());
@@ -247,6 +253,9 @@ fn install_dark(label: &str, t: &mut Tab) {
                 });
                 if stale {
                     let _ = view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                } else if first {
+                    // The tab's first page may have been made before the script was registered.
+                    let _ = view.ExecuteScript(&HSTRING::from(js.as_str()), None);
                 }
                 Ok(())
             })),

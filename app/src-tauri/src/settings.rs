@@ -36,7 +36,7 @@ pub fn get() -> Settings {
     let mac = cfg!(target_os = "macos");
     Settings {
         dark: crate::dark::is_on(),
-        sleep: mac.then(crate::sleep::is_on),
+        sleep: (mac || cfg!(windows)).then(crate::sleep::is_on),
         ask: mac.then(crate::downloads::ask_on),
         suggest: mac.then(crate::websuggest::state_name),
         bmbar: crate::bmbar::is_on(),
@@ -60,7 +60,6 @@ pub fn set(app: &AppHandle, name: &str, on: bool) -> Result<(), String> {
             crate::menu::sync_dark(app);
             Ok(())
         }
-        #[cfg(target_os = "macos")]
         "sleep" => {
             crate::sleep::set(app, on)?;
             crate::menu::sync_sleep(app);

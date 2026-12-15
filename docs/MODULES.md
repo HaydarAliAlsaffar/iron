@@ -1322,6 +1322,19 @@ The same Rust core and Svelte UI run on Windows 11 in WebView2. Mac-only parts s
   new folder "Imported from Brave" with Brave's folders under it; its last 90 days of history come from a
   copy of its History database (history.rs `import_visits`, a visit already here is skipped). Sign-ins do
   not come over: Brave locks its cookies to brave.exe on Windows (SPIKES.md).
+- claudeweb.rs: the Claude sidebar on Windows is the real claude.ai chat on Ali's own sign-in, not
+  Claude Code. It is one more child webview per window ("claudeweb-<slot>"), placed in the sidebar box
+  by App.svelte (`claude_web` command). Only claude.ai, claude.com, anthropic.com and the Google, Apple
+  and Cloudflare sign-in pages load inside it; any other link opens as a normal Iron tab. It gets no
+  camera, microphone or other permission. claude.ai has no way for a web page to act on another tab, so
+  for Claude acting on pages Iron offers Agent > Connect Claude Desktop App: it adds Iron's MCP server
+  (`Iron.exe --mcp-bridge`, which finds Iron's own socket) to the Claude app's config file, keeping
+  every other key. The Claude app then has Iron's tools while Let Claude Control Iron is on.
+- Dark Pages (Windows): the same dark.js as the Mac, added to each tab at document start in the top
+  frame only (winview.rs `set_dark`, `install_dark`). Off by default; a change shows after a reload.
+- Sleep Background Tabs (Windows): after the same idle time and checks as the Mac (not playing sound,
+  no download, not pinned to Claude), a hidden tab is suspended with WebView2's TrySuspend. It wakes by
+  itself when shown again.
 - Not on Windows yet: upload_file (needs the Upload folders setting and a folder picker), hidden pages
-  and borrowed sign-ins, Passwords (see SPIKES.md "Windows passwords"), Brave sign-ins, dark pages, tab sleep, profiles other than the first, cancel of a running download, and
-  Iron's own error page (WebView2 shows its own).
+  and borrowed sign-ins, Passwords (see SPIKES.md "Windows passwords"), Brave sign-ins, profiles other
+  than the first, cancel of a running download, and Iron's own error page (WebView2 shows its own).
