@@ -32,6 +32,8 @@ struct Tab {
     pending: Option<String>,
     /// The window the page sits in (a real click or key press inside it is a gesture).
     host: isize,
+    /// The view's controller (shows a background tab for a moment for the agent's picture).
+    controller: ICoreWebView2Controller,
     /// Iron's private script world on the current page (a DevTools context id). Cleared at each commit.
     world: Option<i64>,
 }
@@ -75,7 +77,7 @@ pub fn attach(app: &AppHandle, label: &str) {
             let mut host = windows::Win32::Foundation::HWND::default();
             let _ = controller.ParentWindow(&mut host);
             TABS.with(|t| {
-                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize, world: None });
+                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize, world: None, controller: controller.clone() });
             });
         }
     });
@@ -852,4 +854,45 @@ pub fn unbase64(s: &str) -> Option<Vec<u8>> {
         out.extend_from_slice(&bytes[1..chunk.len()]);
     }
     Some(out)
+}
+
+/// Show a background tab's view for a moment, below every other view (so Ali never sees it), so
+/// WebView2 draws a frame for the agent's picture. Returns true if it was hidden (then `hide_again`
+/// must run after the picture). Main thread.
+pub fn show_for_picture(label: &str) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW};
+    TABS.with(|m| {
+        let m = m.borrow();
+        let Some(t) = m.get(label) else { return false };
+        let host = HWND(t.host as *mut _);
+        // SAFETY: plain window and controller calls on the main thread.
+        unsafe {
+            if t.host == 0 || IsWindowVisible(host).as_bool() {
+                return false;
+            }
+            let _ = SetWindowPos(host, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = t.controller.SetIsVisible(true);
+        }
+        true
+    })
+}
+
+/// Hide the view `show_for_picture` showed. Main thread.
+pub fn hide_again(label: &str) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    // Ali switched to this tab meanwhile: it stays shown.
+    if INPUT_APP.get().and_then(crate::tabs::active_id).is_some_and(|id| format!("tab-{id}") == label) {
+        return;
+    }
+    TABS.with(|m| {
+        if let Some(t) = m.borrow().get(label) {
+            // SAFETY: plain window and controller calls on the main thread.
+            unsafe {
+                let _ = t.controller.SetIsVisible(false);
+                let _ = ShowWindow(HWND(t.host as *mut _), SW_HIDE);
+            }
+        }
+    });
 }

@@ -57,12 +57,16 @@ pub fn snapshot(label: &str, nav: u32, args: &serde_json::Value, frame: Frame, r
         let params = serde_json::json!({
             "format": "png",
             "clip": { "x": clip[0], "y": clip[1], "width": clip[2], "height": clip[3], "scale": 1 },
-            // Not from the screen surface: a background tab is not drawn there, and the picture would never come.
-            "fromSurface": false,
+            "fromSurface": true,
             "captureBeyondViewport": false,
         });
         let l2 = label.clone();
+        // A background tab is not drawn: show it below everything for the picture, then hide it again.
+        let shown = crate::winview::show_for_picture(&label);
         crate::winview::devtools_on(&label, "Page.captureScreenshot", &params, move |r| {
+            if shown {
+                crate::winview::hide_again(&l2);
+            }
             let png = match r.ok().and_then(|a| a.get("data").and_then(|d| d.as_str()).and_then(|d| crate::winview::unbase64(d))) {
                 Some(p) => p,
                 None => return drop(reply.send(Err("no picture".into()))),
