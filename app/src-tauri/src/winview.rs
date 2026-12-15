@@ -637,6 +637,9 @@ unsafe extern "system" fn mouse_hook(code: i32, w: windows::Win32::Foundation::W
         // SAFETY: for mouse messages lParam points to an MSLLHOOKSTRUCT.
         let pt = (*(l.0 as *const MSLLHOOKSTRUCT)).pt;
         let hit = WindowFromPoint(pt);
+        if m == WM_LBUTTONDOWN || m == WM_LBUTTONUP {
+            chrome_mouse(m == WM_LBUTTONDOWN, hit.0 as isize, (pt.x, pt.y));
+        }
         if up {
             gesture_at(hit.0 as isize);
         } else {
@@ -677,6 +680,23 @@ fn gesture_at(hit: isize) {
         if aimed_at_page(&a, hit) {
             crate::downloads::record_gesture(&a, event, crate::wins::key());
         }
+    });
+}
+
+/// Hook thread: a left press or release, for the agent's question bar (confirm.rs `mouse`), which
+/// takes only a real click on its buttons. The point goes in the front window's CSS pixels (the
+/// chrome view fills the window); a click on the page is not on the chrome.
+fn chrome_mouse(down: bool, hit: isize, (x, y): (i32, i32)) {
+    let Some(app) = INPUT_APP.get() else { return };
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let slot = crate::wins::key();
+        let at = (!aimed_at_page(&a, hit)).then(|| crate::wins::window(&a, slot)).flatten().and_then(|w| {
+            let o = w.inner_position().ok()?;
+            let f = w.scale_factor().ok()?;
+            Some((slot, ((f64::from(x) - f64::from(o.x)) / f, (f64::from(y) - f64::from(o.y)) / f)))
+        });
+        crate::confirm::mouse(down, at);
     });
 }
 
