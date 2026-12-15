@@ -4716,10 +4716,24 @@ pub fn find_counted(app: &AppHandle, c: crate::ipc_guard::Caller, text: &str, ba
     }
     let w = page_view_in(app, c)?;
     let (tx, rx) = std::sync::mpsc::channel();
+    let empty = text.is_empty();
     crate::winview::find(&w, text, backwards, move |found, index, total| {
         let _ = tx.send(FindOut { found, index, total });
     })?;
-    rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "find timed out".to_string())
+    let mut out = rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "find timed out".to_string())?;
+    // WebView2 counts the matches a moment after a new find starts: look again a few times.
+    for _ in 0..6 {
+        if empty || out.total > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::winview::find_status(&w, move |found, index, total| {
+            let _ = tx.send(FindOut { found, index, total });
+        })?;
+        out = rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "find timed out".to_string())?;
+    }
+    Ok(out)
 }
 
 /// The shown page's selected text as one line, at most MAX_FIND characters (Cmd+E). It becomes the

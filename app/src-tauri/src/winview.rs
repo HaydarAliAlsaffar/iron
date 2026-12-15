@@ -496,3 +496,26 @@ pub fn selection(w: &tauri::Webview, done: impl FnOnce(String) + Send + 'static)
         );
     })
 }
+
+/// The find's match count and current match now (WebView2 counts after Start answers). Updates the
+/// tab's find state. `done(found, index, total)`.
+pub fn find_status(w: &tauri::Webview, done: impl FnOnce(bool, u32, u32) + Send + 'static) -> Result<(), String> {
+    let label = w.label().to_string();
+    core(w, move |v| unsafe {
+        let Ok(f) = v.cast::<ICoreWebView2_28>().and_then(|v| v.Find()) else {
+            done(false, 0, 0);
+            return;
+        };
+        let (mut n, mut i) = (0i32, -1i32);
+        let _ = f.MatchCount(&mut n);
+        let _ = f.ActiveMatchIndex(&mut i);
+        let n = n.max(0) as u32;
+        let i = if n == 0 { 0 } else if i < 0 { 1 } else { (i as u32 + 1).min(n) };
+        FIND.with(|m| {
+            if let Some(s) = m.borrow_mut().get_mut(&label) {
+                (s.1, s.2) = (i.max(1), n);
+            }
+        });
+        done(n > 0, i, n);
+    })
+}
