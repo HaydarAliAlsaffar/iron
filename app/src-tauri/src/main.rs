@@ -1631,7 +1631,7 @@ fn main() {
             tabs::layout(app.handle())?;
             #[cfg(target_os = "macos")]
             menu::sync_profiles(app.handle());
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             menu::sync_uploads(app.handle());
             #[cfg(target_os = "macos")]
             menu::sync_always(app.handle());

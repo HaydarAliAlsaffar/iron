@@ -32,7 +32,10 @@ pub const OUTSIDE: &str = "No such file inside a folder the user approved for up
 pub const DOTS: &str = "The path must not have . or .. parts.";
 pub const TOO_BIG: &str = "That file is larger than 200 MB.";
 pub const CANT_READ: &str = "Iron could not open that file.";
+#[cfg(not(windows))]
 pub const NOT_ABSOLUTE: &str = "The path must be a full path starting with /.";
+#[cfg(windows)]
+pub const NOT_ABSOLUTE: &str = "The path must be a full path starting with a drive, like C:\\.";
 pub const CHANGED: &str = "The file changed after the user was asked, so Iron did not upload it.";
 pub const TOO_BROAD: &str = "That folder is too broad (the home folder, a folder above it, a disk or Iron's own data).";
 pub const ON_DATA_VOL: &str = "Pick the folder by its usual path, not through /System/Volumes/Data.";
@@ -163,20 +166,52 @@ fn dev_ino(p: &Path) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(p).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()))
 }
 
-#[cfg(not(unix))]
+/// Windows: (volume serial, file index) of the folder itself, never through a link or junction.
+#[cfg(windows)]
+fn dev_ino(p: &Path) -> Option<(u64, u64)> {
+    let f = crate::win::open_no_follow(p).ok()?;
+    let m = f.metadata().ok()?;
+    (m.is_dir() && !reparse(&m)).then(|| fid(&f)).flatten()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn dev_ino(_: &Path) -> Option<(u64, u64)> {
-    None // shortcut: upload_file is Mac only; Windows needs its own folder identity
+    None
+}
+
+/// A link, junction or other reparse point (Windows). Never followed and never used.
+#[cfg(windows)]
+fn reparse(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+}
+
+/// A resolved path. On Windows without the \\?\ prefix canonicalize adds to a disk path, so it
+/// reads like the paths Ali and Claude type (C:\Users\...). Other forms (a network share) keep it.
+pub fn canon(p: &Path) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    #[cfg(windows)]
+    {
+        let s = c.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+                return Ok(PathBuf::from(rest));
+            }
+        }
+    }
+    Ok(c)
 }
 
 /// Iron's data root (every profile's data is under it), resolved.
 pub fn data_root(app: &AppHandle) -> PathBuf {
     let raw = crate::profiles::running().map(|r| r.root.clone()).unwrap_or_else(|| app.state::<crate::db::DataDir>().0.clone());
-    std::fs::canonicalize(&raw).unwrap_or(raw)
+    canon(&raw).unwrap_or(raw)
 }
 
 /// Add a folder Ali picked. It is resolved first; a folder that is too broad is refused.
 pub fn add(app: &AppHandle, picked: &Path) -> Result<PathBuf, &'static str> {
-    let dir = std::fs::canonicalize(picked).map_err(|_| CANT_READ)?;
+    let dir = canon(picked).map_err(|_| CANT_READ)?;
     if dir.starts_with(DATA_VOL) {
         return Err(ON_DATA_VOL);
     }
@@ -210,7 +245,7 @@ pub fn remove(app: &AppHandle, dir: &Path) {
 /// A folder or file as Ali reads it: the home folder as ~.
 pub fn shown(dir: &Path) -> String {
     match home().and_then(|h| dir.strip_prefix(&h).ok().map(Path::to_path_buf)) {
-        Some(rest) => format!("~/{}", rest.to_string_lossy()),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy()),
         None => dir.to_string_lossy().into_owned(),
     }
 }
@@ -247,14 +282,45 @@ pub fn size_text(n: u64) -> String {
 }
 
 /// Agent > Upload Folders clicks. Only Ali's clicks reach here (no tool or command can).
+const PICK_TEXT: &str = "Choose a folder Claude may upload files from. Iron asks you before each upload unless you turn on Upload Without Asking for it.";
+
 #[cfg(target_os = "macos")]
+fn pick(app: &AppHandle, at: &Path) -> Option<PathBuf> {
+    crate::mac::cookies::choose_folder(app, at, PICK_TEXT)
+}
+
+#[cfg(target_os = "macos")]
+fn refuse(app: &AppHandle, why: &str) {
+    drop(crate::mac::cookies::alert(app, "Iron cannot use that folder", why, &[]));
+}
+
+/// The window in front (or any Iron window), to hold the picker and the alert.
+#[cfg(windows)]
+fn owner(app: &AppHandle) -> Option<isize> {
+    let ws = app.webview_windows();
+    let w = ws.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| ws.values().next())?;
+    w.hwnd().ok().map(|h| h.0 as isize)
+}
+
+#[cfg(windows)]
+fn pick(app: &AppHandle, at: &Path) -> Option<PathBuf> {
+    crate::win::choose_folder(owner(app), at, PICK_TEXT)
+}
+
+#[cfg(windows)]
+fn refuse(app: &AppHandle, why: &str) {
+    crate::win::alert(owner(app), "Iron cannot use that folder", why);
+}
+
+/// Agent > Upload Folders clicks. On a thread of its own (the picker and the alert wait for Ali).
+#[cfg(any(target_os = "macos", windows))]
 pub fn on_menu(app: &AppHandle, id: &str) {
     if id == crate::menu::UPLOAD_ADD {
         let at = home().unwrap_or_else(|| PathBuf::from("/"));
-        let Some(picked) = crate::mac::cookies::choose_folder(app, &at, "Choose a folder Claude may upload files from. Iron asks you before each upload unless you turn on Upload Without Asking for it.") else { return };
+        let Some(picked) = pick(app, &at) else { return };
         match add(app, &picked) {
             Ok(_) => crate::agent_tools::note("added an upload folder", "", ""),
-            Err(why) => drop(crate::mac::cookies::alert(app, "Iron cannot use that folder", why, &[])),
+            Err(why) => refuse(app, why),
         }
     } else if let Some(dir) = id.strip_prefix(crate::menu::UPLOAD_REMOVE) {
         // Only a folder still on the list: the id came from the menu, which may be older than the list.
@@ -276,7 +342,7 @@ pub fn on_menu(app: &AppHandle, id: &str) {
 
 /// The resolved home folder, None if it cannot be found (then every folder counts as broad).
 fn home() -> Option<PathBuf> {
-    crate::plat::home_os().and_then(|h| std::fs::canonicalize(h).ok())
+    crate::plat::home_os().and_then(|h| canon(Path::new(&h)).ok())
 }
 
 /// Too broad to approve: /, the home folder or a folder above it (also by the data volume's path),
@@ -286,6 +352,7 @@ pub fn broad(dir: &Path, home: Option<&Path>, data: &Path) -> bool {
     let on_data = Path::new(DATA_VOL).join(home.strip_prefix("/").unwrap_or(home));
     let volumes = Path::new("/Volumes");
     dir == Path::new("/")
+        || dir.parent().is_none()
         || home.starts_with(dir)
         || on_data.starts_with(dir)
         || data.starts_with(dir)
@@ -319,10 +386,15 @@ pub fn open_by(path: &str, roots: &[Saved], data: &Path, max: u64, strict: Stric
     if path.len() > MAX_PATH || path.contains('\0') {
         return Err(OUTSIDE);
     }
+    #[cfg(not(windows))]
     if !path.starts_with('/') {
         return Err(NOT_ABSOLUTE);
     }
-    if strict.text && path.split('/').any(|p| p == "." || p == "..") {
+    // Windows: a disk path only (C:\...), with the drive letter in capitals like the saved folders.
+    // No other colon (that would name a hidden data stream), no \\?\, device or network form.
+    #[cfg(windows)]
+    let path = &win_path(path)?;
+    if strict.text && path.split(['/', '\\']).any(|p| p == "." || p == "..") {
         return Err(DOTS);
     }
     let p = Path::new(path);
@@ -345,6 +417,19 @@ pub fn open_by(path: &str, roots: &[Saved], data: &Path, max: u64, strict: Stric
         return Ok(Checked { folder, outer_auto, chain, file, name, path: p.to_path_buf(), size: meta.len(), modified_ms });
     }
     Err(OUTSIDE)
+}
+
+/// A path Claude named, as a Windows disk path: "X:\" then the rest, with no other colon. Pure.
+#[cfg(windows)]
+fn win_path(path: &str) -> Result<String, &'static str> {
+    let b = path.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !(b[2] == b'\\' || b[2] == b'/') {
+        return Err(NOT_ABSOLUTE);
+    }
+    if path[2..].contains(':') {
+        return Err(OUTSIDE);
+    }
+    Ok(format!("{}{}", path[..1].to_ascii_uppercase(), &path[1..]))
 }
 
 /// The device and inode of each folder above `dir` (a saved, resolved path), outermost first, up to
@@ -372,7 +457,7 @@ fn on_chain(chain: &[(u64, u64)], roots: &[Saved], start: &Saved) -> (Saved, boo
 fn open_root(s: &Saved) -> Option<File> {
     let f = open_at(None, s.dir.as_os_str(), O_DIR, true)?;
     let m = f.metadata().ok()?;
-    (m.is_dir() && id_of(&m) == (s.dev, s.ino)).then_some(f)
+    (m.is_dir() && fid(&f) == Some((s.dev, s.ino))).then_some(f)
 }
 
 /// Walk `rel` from the open folder `root`: each middle part a folder, the last a regular file of at
@@ -389,7 +474,7 @@ fn walk(root: &File, rel: &Path, max: u64, strict: Strict) -> Result<(File, std:
             return Err(OUTSIDE);
         }
         let next = open_at(Some(held.as_ref().unwrap_or(root)), part, O_DIR, strict.nofollow).ok_or(OUTSIDE)?;
-        opened.push(id_of(&next.metadata().map_err(|_| OUTSIDE)?));
+        opened.push(fid(&next).ok_or(OUTSIDE)?);
         held = Some(next);
     }
     let file = open_at(Some(held.as_ref().unwrap_or(root)), last, O_FILE, strict.nofollow).ok_or(OUTSIDE)?;
@@ -409,9 +494,9 @@ const O_DIR: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
 #[cfg(target_os = "macos")]
 const O_FILE: i32 = libc::O_RDONLY | libc::O_NONBLOCK;
 #[cfg(not(target_os = "macos"))]
-const O_DIR: i32 = 0;
+const O_DIR: i32 = 1;
 #[cfg(not(target_os = "macos"))]
-const O_FILE: i32 = 0;
+const O_FILE: i32 = 2;
 
 /// open (no `dir`) or openat, with O_NOFOLLOW (unless `nofollow` is false) and O_CLOEXEC.
 #[cfg(target_os = "macos")]
@@ -430,20 +515,70 @@ fn open_at(dir: Option<&File>, name: &std::ffi::OsStr, flags: i32, nofollow: boo
     (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows has no openat in its plain API, so each step opens "<the held folder's real path>\<name>":
+/// - Every folder is held open without delete sharing, so it cannot be renamed, moved or removed
+///   while the walk holds it, and neither can a folder above it (NTFS refuses to rename a folder with
+///   an open handle under it).
+/// - The real path of the held folder comes from its handle (GetFinalPathNameByHandle), never from
+///   the text Claude sent, and the open uses the \\?\ form, so Windows changes nothing in the name
+///   (no dropped trailing dots, no CON or NUL devices).
+/// - Links and junctions are opened as themselves (FILE_FLAG_OPEN_REPARSE_POINT) and then refused,
+///   unless `nofollow` is false (a selftest control).
+/// - After the open, the new item's real parent must be the held folder (same volume and index).
+#[cfg(windows)]
+fn open_at(dir: Option<&File>, name: &std::ffi::OsStr, flags: i32, nofollow: bool) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let path = match dir {
+        None => PathBuf::from(name),
+        Some(d) => {
+            let n = name.to_str()?;
+            if n.is_empty() || n.contains(['\\', '/', ':', '\0']) {
+                return None;
+            }
+            crate::win::final_path(d)?.join(n)
+        }
+    };
+    let mut flags_w = FILE_FLAG_BACKUP_SEMANTICS.0;
+    if nofollow {
+        flags_w |= FILE_FLAG_OPEN_REPARSE_POINT.0;
+    }
+    let f = std::fs::OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).custom_flags(flags_w).open(crate::win::verbatim(&path)).ok()?;
+    let m = f.metadata().ok()?;
+    if (nofollow && reparse(&m)) || (flags == O_DIR && !m.is_dir()) || (flags == O_FILE && m.is_dir()) {
+        return None;
+    }
+    if let Some(d) = dir {
+        let real = crate::win::final_path(&f)?;
+        let parent = std::fs::OpenOptions::new().read(true).custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0).open(real.parent()?).ok()?;
+        if fid(&parent)? != fid(d)? {
+            return None;
+        }
+    }
+    Some(f)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn open_at(_: Option<&File>, _: &std::ffi::OsStr, _: i32, _: bool) -> Option<File> {
-    None // shortcut: upload_file is Mac only; Windows needs its own handle walk
+    None
 }
 
+/// The identity of an open file or folder: (device, inode) on the Mac, (volume serial, file index)
+/// on Windows.
 #[cfg(unix)]
-fn id_of(m: &std::fs::Metadata) -> (u64, u64) {
+fn fid(f: &File) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    (m.dev(), m.ino())
+    f.metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
-#[cfg(not(unix))]
-fn id_of(_: &std::fs::Metadata) -> (u64, u64) {
-    (u64::MAX, u64::MAX)
+#[cfg(windows)]
+fn fid(f: &File) -> Option<(u64, u64)> {
+    crate::win::file_id(f).map(|(index, serial)| (serial, index))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fid(_: &File) -> Option<(u64, u64)> {
+    None
 }
 
 /// SHA-256 of the checked file and how many bytes it has, read from the start of the open file, at

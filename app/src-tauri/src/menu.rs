@@ -246,6 +246,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         agent.append(&Submenu::with_id(app, UPLOAD_MENU, "Upload Folders", true)?)?;
         agent.append(&Submenu::with_id(app, ALWAYS_MENU, "Always Allowed Sites", true)?)?;
     }
+    #[cfg(windows)]
+    agent.append(&Submenu::with_id(app, UPLOAD_MENU, "Upload Folders", true)?)?;
     // The WINDOW_SUBMENU_ID makes Tauri tell AppKit this is the Window menu, so macOS adds Fill, Center,
     // Move & Resize, Tile and the list of open windows by itself. Zoom is performZoom: (same as the green button).
     let window = Submenu::with_id_and_items(
@@ -625,7 +627,7 @@ pub fn sync_profiles(app: &AppHandle) {
 /// Fill Agent > Upload Folders: the approved folders (shown only), Add Upload Folder, Upload Without
 /// Asking with a check item per folder (off for a new folder), and Remove Upload Folder with one item
 /// per folder.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub fn sync_uploads(app: &AppHandle) {
     let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(UPLOAD_MENU)?.as_submenu().cloned())) else { return };
     let fill = || -> tauri::Result<()> {
@@ -869,7 +871,7 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
         return true;
     }
     // Agent > Upload Folders: an open panel and alerts that wait for Ali, so a thread of its own.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if id == UPLOAD_ADD || id.starts_with(UPLOAD_REMOVE) || id.starts_with(UPLOAD_AUTO) {
         let (app, id) = (app.clone(), id.to_string());
         std::thread::spawn(move || crate::upload::on_menu(&app, &id));

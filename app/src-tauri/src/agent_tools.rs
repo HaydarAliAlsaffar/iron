@@ -755,7 +755,7 @@ pub fn list() -> Value {
         },
         {
             "name": "upload_file",
-            "description": "Put a file from the user's Mac into a file field (<input type=file>) by its ref from read_page (file fields show file_field=true, hidden ones too). `path` is the file's full path; it must be inside a folder the user approved for uploads, at most 200 MB. Paths are not resolved. Symlinks are refused. Start the path with the folder exactly as listed in Agent > Upload Folders. Iron asks the user first, unless the user set that folder to upload without asking; on some pages it always asks.",
+            "description": "Put a file from the user's computer into a file field (<input type=file>) by its ref from read_page (file fields show file_field=true, hidden ones too). `path` is the file's full path; it must be inside a folder the user approved for uploads, at most 200 MB. Paths are not resolved. Symlinks are refused. Start the path with the folder exactly as listed in Agent > Upload Folders. Iron asks the user first, unless the user set that folder to upload without asking; on some pages it always asks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3768,7 +3768,7 @@ fn wait_secs(seen: u64, secs: f64) -> Result<Reply, &'static str> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn upload_file(_: &AppHandle, _: u64, _: &Upload) -> Result<Reply, &'static str> {
     Err(NO_WINDOWS)
 }
@@ -3797,7 +3797,7 @@ fn upload_asks(verdict: Verdict, always: bool, page: &Url, sealed: bool, filled:
 /// (never the native picker, never the page's world). An upload without a question shows a short
 /// note in the window. One log line per call: the name and size, never the folder; a refusal gives
 /// the fixed reason.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn upload_file(app: &AppHandle, seen: u64, a: &Upload) -> Result<Reply, &'static str> {
     // (page, "name (size bytes)", the note for an upload with no question once handed off) for the
     // log and the window, filled in as they become known.
@@ -3822,7 +3822,7 @@ fn upload_file(app: &AppHandle, seen: u64, a: &Upload) -> Result<Reply, &'static
 }
 
 /// Ok: the tab and the page number.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn upload_send(app: &AppHandle, seen: u64, a: &Upload, log: &mut (String, String, Option<String>)) -> Result<(Ready, u64), &'static str> {
     use crate::upload;
     // The tab first: a call on a tab it may not use learns nothing about the disk.
@@ -3902,7 +3902,7 @@ fn upload_send(app: &AppHandle, seen: u64, a: &Upload, log: &mut (String, String
     let (sent, handed) = upload_pieces(app, seen, a, &r, nav, key, &f, &bytes, &p, auto.then_some(&page));
     // Always free the pieces (Stop, an error or a new page included); the answer above says whether
     // the field took the file, whatever this cleanup does.
-    free_upload(app, a.tab, key);
+    free_upload(app, a.tab, r.bound.nav, key);
     // Page words (the field's name) cleaned like the bar's; the folder never shown.
     if auto && handed {
         log.2 = Some(format!("Claude uploaded {} to {} on {}", clean(&f.name, 60), upload_field(&p), clean(&r.host, 80)));
@@ -3924,7 +3924,7 @@ fn upload_every(app: &AppHandle, page: &Url, verdict: Verdict, tab: u32, seen: u
 /// (`auto`: its page) checks again there that it still may: every folder the walk opened still on,
 /// the site's grant and the tab (`upload_every`). No tool may hand anything to a typed or stuck tab.
 /// Also says whether the file was handed to the page.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 fn upload_pieces(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key: u64, f: &crate::upload::Checked, bytes: &[u8], p: &Probe, auto: Option<&Url>) -> (Result<(), &'static str>, bool) {
     let handed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3932,7 +3932,7 @@ fn upload_pieces(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, ke
     (sent, handed.load(std::sync::atomic::Ordering::SeqCst))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 fn upload_hand(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key: u64, f: &crate::upload::Checked, bytes: &[u8], p: &Probe, auto: Option<&Url>, handed: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), &'static str> {
     use crate::upload;
@@ -3951,7 +3951,7 @@ fn upload_hand(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key:
     if let (Some(o), Value::Object(extra)) = (fire.as_object_mut(), secret_args()) {
         o.extend(extra);
     }
-    let (tx, rx) = std::sync::mpsc::channel::<crate::mac::channel::AgentAnswer>();
+    let (tx, rx) = std::sync::mpsc::channel::<AgentAnswer>();
     let (app2, tab, gen, b, conn, label) = (app.clone(), a.tab, r.bound.gen, r.bound.clone(), conn_of(seen), format!("tab-{}", a.tab));
     let (auto, chain, handed) = (auto.cloned(), f.chain.clone(), handed.clone());
     app.run_on_main_thread(move || {
@@ -3963,7 +3963,7 @@ fn upload_hand(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key:
             if !still(&app2, tab, &b, seen, conn) {
                 return STALE;
             }
-            if let Some(why) = crate::mac::channel::blocked(&label) {
+            if let Some(why) = tab_blocked(&label) {
                 return why;
             }
             // Read now, under the Stop lock and the hidden-store gate (selftest control `nosendcheck`:
@@ -3973,13 +3973,16 @@ fn upload_hand(app: &AppHandle, seen: u64, a: &Upload, r: &Ready, nav: u64, key:
             // The page's address as the view shows it now: a pushState to /checkout since the first
             // check counts (selftest control `oldurl`: the address from the start of the call).
             if let Some(page) = auto.as_ref().filter(|_| !act_control("nosendcheck")) {
-                let now = if act_control("oldurl") { Some(page.clone()) } else { crate::mac::channel::view_url(&label).and_then(|u| Url::parse(&u).ok()) };
+                let now = if act_control("oldurl") { Some(page.clone()) } else { view_url_now(&label).and_then(|u| Url::parse(&u).ok()) };
                 if !now.is_some_and(|now| upload::still_auto(&app2, &chain) && !upload_every(&app2, &now, Verdict::Act, tab, seen)) {
                     return "recheck";
                 }
             }
             handed.store(true, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(target_os = "macos")]
             crate::mac::channel::agent_run_then(&label, "fire", &fire, Some(nav), tx2, |_, n, t| Ok((n, t)));
+            #[cfg(windows)]
+            crate::winview::agent_run_then(&label, b.nav, "fire", &fire, Some(nav), tx2, |_, n, t| Ok((n, t)));
             "sent"
         });
         match s {
@@ -4025,13 +4028,42 @@ fn upload_label(path: &str, size: u64, p: &Probe) -> String {
 /// upload_file's end: drop the file's pieces from Iron's world on whatever page the tab shows now
 /// (a page that moved on also drops them when Iron next runs there, and closing the tab frees all).
 /// Not gated on Stop or the share, since it only frees Iron's own memory.
-#[cfg(target_os = "macos")]
-fn free_upload(app: &AppHandle, tab: u32, key: u64) {
+#[cfg(any(target_os = "macos", windows))]
+fn free_upload(app: &AppHandle, tab: u32, nav: u32, key: u64) {
     let (tx, rx) = std::sync::mpsc::channel();
     let label = format!("tab-{tab}");
-    if app.run_on_main_thread(move || crate::mac::channel::agent_run_then(&label, "upclear", &json!({"key": key}), None, tx, |_, n, t| Ok((n, t)))).is_ok() {
+    #[cfg(target_os = "macos")]
+    let sent = app.run_on_main_thread(move || crate::mac::channel::agent_run_then(&label, "upclear", &json!({"key": key}), None, tx, |_, n, t| Ok((n, t))));
+    #[cfg(target_os = "macos")]
+    let _ = nav;
+    // Windows: the page the pieces went to (a page that moved on dropped them already).
+    #[cfg(windows)]
+    let sent = app.run_on_main_thread(move || crate::winview::agent_run_then(&label, nav, "upclear", &json!({"key": key}), None, tx, |_, n, t| Ok((n, t))));
+    if sent.is_ok() {
         let _ = rx.recv_timeout(Duration::from_secs(5));
     }
+}
+
+/// Why no tool may use this tab now, if so (mac/channel.rs `blocked`). Windows has no such state yet:
+/// Iron does not run Claude scripts after Ali types a secret there, and fresh loads are not tracked.
+#[cfg(any(target_os = "macos", windows))]
+fn tab_blocked(label: &str) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    return crate::mac::channel::blocked(label);
+    #[cfg(windows)]
+    {
+        let _ = label;
+        None
+    }
+}
+
+/// The address the tab's view shows now (it follows pushState). Main thread.
+#[cfg(any(target_os = "macos", windows))]
+fn view_url_now(label: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return crate::mac::channel::view_url(label);
+    #[cfg(windows)]
+    return crate::winview::view_url(label);
 }
 
 /// tabs_close: a tab Claude opened (never one Ali shared), never the window's last tab. A sidebar job

@@ -526,6 +526,16 @@ pub fn print(w: &tauri::Webview) -> Result<(), String> {
     })
 }
 
+/// The full address the tab's view shows now (Source follows pushState, as WKWebView's URL does).
+/// Main thread (None elsewhere, or for a tab not hooked).
+pub fn view_url(label: &str) -> Option<String> {
+    let view = TABS.with(|m| m.try_borrow().ok()?.get(label).map(|t| t.view.clone()))?;
+    let mut p = PWSTR::null();
+    // SAFETY: main thread; a plain property read on a live view.
+    unsafe { view.Source(&mut p) }.ok()?;
+    Some(take(p))
+}
+
 /// Tabs whose page is loading (NavigationStarting until NavigationCompleted), for tabs.rs's load watch.
 static LOADING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 

@@ -545,3 +545,83 @@ pub fn own_socket() -> Option<std::path::PathBuf> {
 pub fn peer_why(s: &UnixStream) -> String {
     s.peer_debug()
 }
+
+// ---- Upload folders: real paths of open handles, the folder picker, a plain alert ----
+
+/// The real path of an open file or folder, from its handle (links already resolved by Windows),
+/// as a plain disk path when it is one (C:\...), else as Windows gives it.
+pub fn final_path(f: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: the handle is open for the call; the buffer is ours.
+        let n = unsafe { GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut buf, FILE_NAME_NORMALIZED) } as usize;
+        if n == 0 || n > 32_768 {
+            return None;
+        }
+        if n < buf.len() {
+            let s = OsString::from_wide(&buf[..n]);
+            let s = s.to_string_lossy();
+            let b = s.as_bytes();
+            let plain = s.strip_prefix(r"\\?\").filter(|r| r.len() >= 3 && r.as_bytes()[1] == b':' && r.as_bytes()[2] == b'\\');
+            return Some(std::path::PathBuf::from(plain.unwrap_or(if b.is_empty() { return None } else { &s })));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+/// A disk path in the \\?\ form, so Windows takes every name as it is (no dropped trailing dots or
+/// spaces, no CON or NUL device). Other paths are left as they are.
+pub fn verbatim(p: &Path) -> std::path::PathBuf {
+    let s = p.as_os_str().to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        let mut v = OsString::from(r"\\?\");
+        v.push(p.as_os_str());
+        v.into()
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// The Windows folder picker, opened at `at`, over `owner`. None if Ali cancels. Any thread: it
+/// sets up COM for itself (single-threaded, as the picker needs).
+pub fn choose_folder(owner: Option<isize>, at: &Path, title: &str) -> Option<std::path::PathBuf> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+    // SAFETY: COM calls on this thread after its own init; every string is owned for the call.
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let r = (|| -> Option<std::path::PathBuf> {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let o = d.GetOptions().ok()?;
+            d.SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
+            let _ = d.SetTitle(&HSTRING::from(title));
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(at.as_os_str()), None) {
+                let _ = d.SetFolder(&item);
+            }
+            d.Show(owner.map(|h| HWND(h as *mut _))).ok()?;
+            let item = d.GetResult().ok()?;
+            let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = OsString::from_wide(p.as_wide());
+            CoTaskMemFree(Some(p.0 as *const _));
+            Some(path.into())
+        })();
+        if init {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
+/// A plain alert with an OK button over `owner`. Waits for Ali.
+pub fn alert(owner: Option<isize>, title: &str, text: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+    // SAFETY: owned strings for the call.
+    unsafe { MessageBoxW(owner.map(|h| HWND(h as *mut _)), &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONWARNING) };
+}
