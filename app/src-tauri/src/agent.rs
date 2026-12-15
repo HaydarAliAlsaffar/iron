@@ -704,6 +704,9 @@ fn admit(s: UnixStream, stop: &Arc<AtomicBool>) {
         return;
     }
     if !peer_is_me(&s) {
+        #[cfg(windows)]
+        log(format!("refused a connection from another user ({})", crate::win::peer_why(&s)));
+        #[cfg(not(windows))]
         log("refused a connection from another user".into());
         return;
     }

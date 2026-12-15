@@ -155,6 +155,17 @@ impl UnixStream {
     }
 
     /// The pid of the process at the other end.
+    /// Why the peer check failed, for the log: the ioctl's answer and the user check.
+    pub fn peer_debug(&self) -> String {
+        let mut pid: u32 = 0;
+        let mut got: u32 = 0;
+        // SAFETY: as in peer_pid.
+        let r = unsafe { ws::WSAIoctl(self.raw(), ws::SIO_AF_UNIX_GETPEERPID, None, 0, Some((&mut pid as *mut u32).cast()), 4, &mut got, None, None) };
+        let e = if r != 0 { last_err().to_string() } else { String::new() };
+        let opened = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).is_some();
+        format!("ioctl {r} {e} got {got} pid {pid} opened {opened} same {}", pid > 0 && same_user(pid))
+    }
+
     pub fn peer_pid(&self) -> Option<u32> {
         let mut pid: u32 = 0;
         let mut got: u32 = 0;
@@ -516,4 +527,9 @@ pub fn sock_dir(data: &Path) -> std::path::PathBuf {
     let d = std::env::temp_dir().join("Iron").join(format!("{h:016x}"));
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+/// The peer check's details, for the log.
+pub fn peer_why(s: &UnixStream) -> String {
+    s.peer_debug()
 }
