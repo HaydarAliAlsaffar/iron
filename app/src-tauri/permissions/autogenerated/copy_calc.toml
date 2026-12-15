@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-copy-calc"
+description = "Enables the copy_calc command without any pre-configured scope."
+commands.allow = ["copy_calc"]
+
+[[permission]]
+identifier = "deny-copy-calc"
+description = "Denies the copy_calc command without any pre-configured scope."
+commands.deny = ["copy_calc"]

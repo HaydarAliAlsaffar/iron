@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bookmark-card-rename"
+description = "Enables the bookmark_card_rename command without any pre-configured scope."
+commands.allow = ["bookmark_card_rename"]
+
+[[permission]]
+identifier = "deny-bookmark-card-rename"
+description = "Denies the bookmark_card_rename command without any pre-configured scope."
+commands.deny = ["bookmark_card_rename"]

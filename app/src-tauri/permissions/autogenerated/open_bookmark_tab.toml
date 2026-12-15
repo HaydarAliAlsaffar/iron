@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-bookmark-tab"
+description = "Enables the open_bookmark_tab command without any pre-configured scope."
+commands.allow = ["open_bookmark_tab"]
+
+[[permission]]
+identifier = "deny-open-bookmark-tab"
+description = "Denies the open_bookmark_tab command without any pre-configured scope."
+commands.deny = ["open_bookmark_tab"]

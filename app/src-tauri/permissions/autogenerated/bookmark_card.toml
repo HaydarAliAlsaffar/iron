@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bookmark-card"
+description = "Enables the bookmark_card command without any pre-configured scope."
+commands.allow = ["bookmark_card"]
+
+[[permission]]
+identifier = "deny-bookmark-card"
+description = "Denies the bookmark_card command without any pre-configured scope."
+commands.deny = ["bookmark_card"]

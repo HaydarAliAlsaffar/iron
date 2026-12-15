@@ -440,11 +440,8 @@ pub fn find(w: &tauri::Webview, text: String, backwards: bool, done: impl FnOnce
     core(w, move |v| unsafe {
         let f = match v.cast::<ICoreWebView2_28>().and_then(|v| v.Find()) {
             Ok(f) => f,
-            Err(e) => {
-                crate::crumbs::note("find", &format!("no WebView2 find: {e}"));
-                done(false, 0, 0);
-                return;
-            }
+            // Older WebView2 runtimes have no Find API: find with a page script.
+            Err(_) => return script_find(&v, label, text, backwards, done),
         };
         if text.is_empty() {
             let _ = f.Stop();
@@ -515,7 +512,9 @@ pub fn find_status(w: &tauri::Webview, done: impl FnOnce(bool, u32, u32) + Send 
     let label = w.label().to_string();
     core(w, move |v| unsafe {
         let Ok(f) = v.cast::<ICoreWebView2_28>().and_then(|v| v.Find()) else {
-            done(false, 0, 0);
+            // Script find: its count is known at once.
+            let (i, n) = FIND.with(|m| m.borrow().get(&label).map(|s| (s.1, s.2))).unwrap_or((0, 0));
+            done(n > 0, if n > 0 { i } else { 0 }, n);
             return;
         };
         let (mut n, mut i) = (0i32, -1i32);
@@ -530,4 +529,52 @@ pub fn find_status(w: &tauri::Webview, done: impl FnOnce(bool, u32, u32) + Send 
         });
         done(n > 0, i, n);
     })
+}
+
+/// The find script. It marks matches with the CSS Custom Highlight API, so it does not change the
+/// page's text nodes. Returns [current (1-based), total]. TERM and WANT are filled in.
+const FIND_JS: &str = r#"(()=>{const t=TERM.toLowerCase(),want=WANT,H=window.CSS&&CSS.highlights;
+if(H){H.delete('iron-find');H.delete('iron-find-cur')}
+if(!t||!H||!window.Highlight)return[0,0];
+if(!document.getElementById('iron-find-style')){const st=document.createElement('style');st.id='iron-find-style';
+st.textContent='::highlight(iron-find){background:#ffe36e;color:#000}::highlight(iron-find-cur){background:#ff9632;color:#000}';
+(document.head||document.documentElement).appendChild(st)}
+const w=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT,{acceptNode:n=>{const p=n.parentElement;
+return !p||/^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|TEMPLATE)$/.test(p.tagName)?2:1}});
+const rs=[];let n;while((n=w.nextNode())&&rs.length<5000){const s=n.data.toLowerCase();let i=s.indexOf(t);
+while(i>=0&&rs.length<5000){const r=new Range();r.setStart(n,i);r.setEnd(n,i+t.length);if(r.getClientRects().length)rs.push(r);i=s.indexOf(t,i+t.length)}}
+const N=rs.length;if(!N)return[0,0];const k=((want-1)%N+N)%N;
+H.set('iron-find',new Highlight(...rs));const c=new Highlight(rs[k]);c.priority=1;H.set('iron-find-cur',c);
+const b=rs[k].getBoundingClientRect(),e=rs[k].startContainer.parentElement;
+if(b.top<0||b.bottom>innerHeight||b.left<0||b.right>innerWidth)e&&e.scrollIntoView({block:'center',inline:'nearest'});
+return[k+1,N]})()"#;
+
+/// Find with a page script, for runtimes without WebView2's Find API. Same contract as `find`.
+fn script_find(v: &ICoreWebView2, label: String, text: String, backwards: bool, done: impl FnOnce(bool, u32, u32) + Send + 'static) {
+    let prev = FIND.with(|m| m.borrow().get(&label).filter(|s| s.0 == text && s.2 > 0).map(|s| s.1));
+    let want: i64 = match prev {
+        Some(i) if backwards => i as i64 - 1,
+        Some(i) => i as i64 + 1,
+        None => 1,
+    };
+    let term = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into());
+    let js = FIND_JS.replacen("TERM", &term, 1).replacen("WANT", &want.to_string(), 1);
+    unsafe {
+        let _ = v.ExecuteScript(
+            &HSTRING::from(js),
+            &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |_, json| {
+                let (i, n) = serde_json::from_str::<(u32, u32)>(&json).unwrap_or((0, 0));
+                FIND.with(|m| {
+                    let mut m = m.borrow_mut();
+                    if text.is_empty() {
+                        m.remove(&label);
+                    } else {
+                        m.insert(label, (text, i, n));
+                    }
+                });
+                done(n > 0, i, n);
+                Ok(())
+            })),
+        );
+    }
 }
