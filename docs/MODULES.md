@@ -1335,6 +1335,12 @@ The same Rust core and Svelte UI run on Windows 11 in WebView2. Mac-only parts s
 - Sleep Background Tabs (Windows): after the same idle time and checks as the Mac (not playing sound,
   no download, not pinned to Claude), a hidden tab is suspended with WebView2's TrySuspend. It wakes by
   itself when shown again.
-- Not on Windows yet: upload_file (needs the Upload folders setting and a folder picker), hidden pages
-  and borrowed sign-ins, Passwords (see SPIKES.md "Windows passwords"), Brave sign-ins, profiles other
+- upload_file and Agent > Upload Folders (Windows): the same rules as the Mac (upload.rs). A folder's
+  identity is its volume serial and file index. Windows has no openat, so the walk holds each folder
+  open without delete sharing (it cannot be renamed, moved or removed while held, and neither can a
+  folder above it), opens the next part by the held folder's real path (from its handle) in the
+  \\?\ form so Windows changes no name, never follows a link or junction, and checks the new part's
+  real parent is the held folder. Claude's path must be a disk path (C:\...) with no other colon (a
+  colon after it names a hidden data stream). The picker and the alert are the Windows dialogs.
+- Not on Windows yet: hidden pages and borrowed sign-ins, Passwords (see SPIKES.md "Windows passwords"), Brave sign-ins, profiles other
   than the first, cancel of a running download, and Iron's own error page (WebView2 shows its own).
