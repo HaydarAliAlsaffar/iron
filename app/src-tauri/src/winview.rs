@@ -902,6 +902,45 @@ pub fn hide_again(label: &str) {
 
 // ---- The agent's view of a tab (agent_tools.rs `PageView` on Windows) ----
 
+thread_local! {
+    /// Background tabs shown for the agent's input: label to a count that each input bumps.
+    static INPUT_SHOWN: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+}
+
+/// WebView2 drops input to a hidden view, so a background tab is shown below everything while the
+/// agent acts on it, and hidden again 3 seconds after its last input. Main thread.
+fn shown_for_input(label: &str) {
+    let fresh = show_for_picture(label);
+    let n = INPUT_SHOWN.with(|m| {
+        let mut m = m.borrow_mut();
+        if !fresh && !m.contains_key(label) {
+            return None;
+        }
+        let e = m.entry(label.to_string()).or_insert(0);
+        *e += 1;
+        Some(*e)
+    });
+    let (Some(n), Some(app)) = (n, INPUT_APP.get().cloned()) else { return };
+    let l = label.to_string();
+    let _ = std::thread::Builder::new().name("iron-input-hide".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _ = app.run_on_main_thread(move || {
+            let last = INPUT_SHOWN.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.get(&l) == Some(&n) {
+                    m.remove(&l);
+                    true
+                } else {
+                    false
+                }
+            });
+            if last {
+                hide_again(&l);
+            }
+        });
+    });
+}
+
 /// A tab's view as the agent's input and checks see it. Made on the main thread for one call.
 pub struct PageView {
     view: ICoreWebView2,
@@ -911,6 +950,9 @@ pub struct PageView {
 impl PageView {
     /// One DevTools call whose answer nobody waits for (input events: they run in order).
     pub fn send(&self, method: &str, params: serde_json::Value) {
+        if method.starts_with("Input.") {
+            shown_for_input(&self.label);
+        }
         devtools(&self.view, method, &params, |r| {
             if let Err(e) = r {
                 crate::crumbs::note("agent", &format!("input call failed: {e}"));
