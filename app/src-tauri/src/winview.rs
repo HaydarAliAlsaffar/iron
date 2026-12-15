@@ -30,6 +30,8 @@ struct Tab {
     gen: u64,
     /// The address the top frame is navigating to (NavigationStarting), so its own request is never blocked.
     pending: Option<String>,
+    /// The window the page sits in (a real click or key press inside it is a gesture).
+    host: isize,
 }
 
 thread_local! {
@@ -68,8 +70,10 @@ pub fn attach(app: &AppHandle, label: &str) {
             let Ok(view) = controller.CoreWebView2() else { return };
             let Ok(env) = pw.environment().cast::<ICoreWebView2Environment>() else { return };
             hook(&app, &label, &view, env);
+            let mut host = windows::Win32::Foundation::HWND::default();
+            let _ = controller.ParentWindow(&mut host);
             TABS.with(|t| {
-                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None });
+                t.borrow_mut().insert(label.clone(), Tab { view, map: BTreeMap::new(), script: None, gen: 0, pending: None, host: host.0 as isize });
             });
         }
     });
@@ -577,4 +581,123 @@ fn script_find(v: &ICoreWebView2, label: String, text: String, backwards: bool, 
             })),
         );
     }
+}
+
+// ---- Real input (the Windows side of mac.rs's event monitor) ----
+// Low-level mouse and key hooks on their own thread see real input before it reaches a window. Page
+// script cannot make these events. Only button releases and first key downs (no repeats) count, and
+// only when Iron's window is in front; the main thread then checks the event was aimed at the active
+// page. Key codes are never kept.
+
+static INPUT_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+static INPUT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Start watching real clicks and key presses. Once, at start.
+pub fn watch_input(app: &AppHandle) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, SetWindowsHookExW, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL};
+    if INPUT_APP.set(app.clone()).is_err() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("iron-input".into())
+        .spawn(|| unsafe {
+            // SAFETY: the hooks belong to this thread, which pumps messages for them until Iron exits.
+            let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0);
+            let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), None, 0);
+            if m.is_err() || k.is_err() {
+                crate::crumbs::note("input", "a Windows input hook failed; downloads need Iron's own menu");
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        })
+        .ok();
+}
+
+/// Iron's own window is in front.
+fn ours_in_front() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain window queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        (pid == std::process::id()).then_some(fg)
+    }
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, WindowFromPoint, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN};
+    let m = w.0 as u32;
+    let up = m == WM_LBUTTONUP || m == WM_MBUTTONUP;
+    let down = m == WM_LBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_RBUTTONDOWN;
+    if code >= 0 && (up || down) && ours_in_front().is_some() {
+        // SAFETY: for mouse messages lParam points to an MSLLHOOKSTRUCT.
+        let pt = (*(l.0 as *const MSLLHOOKSTRUCT)).pt;
+        let hit = WindowFromPoint(pt);
+        if up {
+            gesture_at(hit.0 as isize);
+        } else {
+            pressed_at(hit.0 as isize);
+        }
+    }
+    CallNextHookEx(None, code, w, l)
+}
+
+unsafe extern "system" fn key_hook(code: i32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP};
+    thread_local! { static DOWN: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default(); }
+    if code >= 0 {
+        // SAFETY: for key messages lParam points to a KBDLLHOOKSTRUCT.
+        let vk = (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+        let m = w.0 as u32;
+        if m == WM_KEYUP || m == WM_SYSKEYUP {
+            DOWN.with(|d| d.borrow_mut().remove(&vk));
+        } else if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && DOWN.with(|d| d.borrow_mut().insert(vk)) {
+            if let Some(fg) = ours_in_front() {
+                // The focused window of the front thread (the page's input window lives in another process).
+                let tid = GetWindowThreadProcessId(fg, None);
+                let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                let focus = if GetGUIThreadInfo(tid, &mut gi).is_ok() { gi.hwndFocus } else { Default::default() };
+                gesture_at(focus.0 as isize);
+            }
+        }
+    }
+    CallNextHookEx(None, code, w, l)
+}
+
+/// Hook thread: hand the event to the main thread. Must return fast (Windows drops slow hooks).
+fn gesture_at(hit: isize) {
+    let Some(app) = INPUT_APP.get() else { return };
+    let event = INPUT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if aimed_at_page(&a, hit) {
+            crate::downloads::record_gesture(&a, event, crate::wins::key());
+        }
+    });
+}
+
+/// Hook thread: a press went down; a press on the page closes an open popover (as on the Mac).
+fn pressed_at(hit: isize) {
+    let Some(app) = INPUT_APP.get() else { return };
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if aimed_at_page(&a, hit) {
+            let gen = crate::overlay::generation();
+            std::thread::spawn(move || crate::overlay::page_pressed(&a, gen));
+        }
+    });
+}
+
+/// Main thread: `hit` is the active page's window or inside it.
+fn aimed_at_page(app: &AppHandle, hit: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsChild;
+    if hit == 0 {
+        return false;
+    }
+    let Some(id) = crate::tabs::active_id(app) else { return false };
+    let Some(host) = TABS.with(|t| t.borrow().get(&format!("tab-{id}")).map(|t| t.host)) else { return false };
+    // SAFETY: plain window query.
+    host != 0 && (host == hit || unsafe { IsChild(HWND(host as *mut _), HWND(hit as *mut _)) }.as_bool())
 }

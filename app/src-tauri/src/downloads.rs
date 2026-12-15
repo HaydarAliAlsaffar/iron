@@ -581,6 +581,8 @@ pub fn recover(app: &AppHandle) {
         });
         // Each chrome's view is recorded by wins.rs `build` once it exists (mac.rs set_chrome_view).
     }
+    #[cfg(windows)]
+    crate::winview::watch_input(app);
     let Some((dir, staging)) = &app.state::<Downloads>().dirs else { return };
     // No staging wipe any more: only a Cancel in a row deletes a file (see `recover_files`).
     if let Err(e) = app.state::<crate::db::Db>().run(|c| recover_files(c, dir, staging)) {
