@@ -91,9 +91,9 @@ pub(super) fn resize_window(app: &AppHandle, seen: u64, a: &Resize) -> Result<Re
 
 /// The frame wanted, fitted to the window's own screen: (x, y, outer width, outer height) in pixels.
 /// `deco` is the outer size minus the inner size. Pure, for the unit tests.
-#[cfg(target_os = "macos")]
-pub fn fit_frame(pos: (i32, i32), want: (f64, f64), deco: (u32, u32), scale: f64, screen: crate::mac::window::Frame) -> Option<crate::mac::window::Frame> {
-    use crate::mac::window::{fit, Frame};
+#[cfg(any(target_os = "macos", windows))]
+pub fn fit_frame(pos: (i32, i32), want: (f64, f64), deco: (u32, u32), scale: f64, screen: crate::plat::Frame) -> Option<crate::plat::Frame> {
+    use crate::plat::{fit, Frame};
     let px = |v: f64, d: u32| ((v * scale).round().clamp(1.0, f64::from(u32::MAX / 2)) as u32).saturating_add(d);
     let f = Frame { x: pos.0, y: pos.1, w: px(want.0, deco.0), h: px(want.1, deco.1) };
     fit(f, &[screen], (px(MIN_W, deco.0), px(MIN_H, deco.1))).map(|(f, _)| f)
@@ -102,7 +102,7 @@ pub fn fit_frame(pos: (i32, i32), want: (f64, f64), deco: (u32, u32), scale: f64
 /// Resize on the main thread, under the Stop gate (`agent::send_if_live`): the caller's tab check
 /// (fix round 2: it may have been unshared or handed to another owner since), the full-screen check,
 /// the change and the read-back in one step. The real inner size after, in points.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn set_window_size(app: &AppHandle, seen: u64, tab: u32, w: f64, h: f64) -> Result<(f64, f64), &'static str> {
     let (tx, rx) = std::sync::mpsc::channel();
     let app2 = app.clone();
@@ -121,7 +121,7 @@ fn set_window_size(app: &AppHandle, seen: u64, tab: u32, w: f64, h: f64) -> Resu
             let mon = win.current_monitor().ok().flatten().ok_or(NO_SCREEN)?;
             let (pos, outer, inner) = (win.outer_position().map_err(|_| NO_SCREEN)?, win.outer_size().map_err(|_| NO_SCREEN)?, win.inner_size().map_err(|_| NO_SCREEN)?);
             let a = mon.work_area();
-            let screen = crate::mac::window::Frame { x: a.position.x, y: a.position.y, w: a.size.width, h: a.size.height };
+            let screen = crate::plat::Frame { x: a.position.x, y: a.position.y, w: a.size.width, h: a.size.height };
             let deco = (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height));
             let k = mon.scale_factor();
             let f = fit_frame((pos.x, pos.y), (w, h), deco, k, screen).ok_or(NO_SCREEN)?;
@@ -145,7 +145,7 @@ fn set_window_size(app: &AppHandle, seen: u64, tab: u32, w: f64, h: f64) -> Resu
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn set_window_size(_: &AppHandle, _: u64, _: u32, _: f64, _: f64) -> Result<(f64, f64), &'static str> {
     Err(NO_WINDOWS) // shortcut: 2c adds Windows
 }

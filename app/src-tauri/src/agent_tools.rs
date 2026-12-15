@@ -3306,7 +3306,7 @@ fn act(_: &AppHandle, _: u64, _: &ActArgs) -> Result<Reply, &'static str> {
 fn keys(_: &AppHandle, _: u64, _: u32, _: &[Press]) -> Result<Reply, &'static str> {
     Err(NO_WINDOWS)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn go_history(_: &AppHandle, _: u64, _: u32, _: bool) -> Result<Reply, &'static str> {
     Err(NO_WINDOWS)
 }
@@ -3534,12 +3534,18 @@ fn landed(app: &AppHandle, r: &Ready, tab: u32, nav: u64, what: &str, want: u64,
 /// address: a blocked site is refused, a new site or one set to ask asks, and so does a purchase,
 /// send or delete address. Then the 2 s navigation stop runs, which also stops a form sent again;
 /// Continue lets that one address through.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn go_history(app: &AppHandle, seen: u64, tab: u32, back: bool) -> Result<Reply, &'static str> {
     let r = ready(app, tab, seen)?;
     let what = if back { "back" } else { "forward" };
     // SAFETY: main thread (the completion of an evaluateJavaScript call), a live view.
+    #[cfg(target_os = "macos")]
     let (nav, item) = run_job(app, &r.bound, tab, "state", json!({"els": false}), None, seen, move |view, nav, _| Ok((nav, unsafe { history_item(view, back) }.unwrap_or_default())))?;
+    #[cfg(windows)]
+    let (nav, item) = {
+        let (nav, _) = run_job(app, &r.bound, tab, "state", json!({"els": false}), None, seen, |_, nav, _| Ok((nav, String::new())))?;
+        (nav, history_of(app, tab, back).map(|h| h.1).unwrap_or_default())
+    };
     if item.is_empty() {
         return Err(if back { NO_BACK } else { NO_FORWARD });
     }
@@ -3638,6 +3644,60 @@ unsafe fn history_item(view: &objc2_web_kit::WKWebView, back: bool) -> Option<St
     let list = view.backForwardList();
     let item = if back { list.backItem() } else { list.forwardItem() }?;
     item.URL().absoluteString().map(|u| u.to_string())
+}
+
+/// The back or forward entry of tab `tab` (WebView2's DevTools history): its id and address.
+/// None: there is none, or no answer in 5 s. Not on the main thread.
+#[cfg(windows)]
+fn history_of(app: &AppHandle, tab: u32, back: bool) -> Option<(i64, String)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let label = format!("tab-{tab}");
+    app.run_on_main_thread(move || {
+        crate::winview::devtools_on(&label, "Page.getNavigationHistory", &json!({}), move |r| {
+            let got = r.ok().and_then(|h| {
+                let i = h.get("currentIndex")?.as_i64()? + if back { -1 } else { 1 };
+                let e = h.get("entries")?.as_array()?.get(usize::try_from(i).ok()?)?;
+                Some((e.get("id")?.as_i64()?, e.get("url")?.as_str()?.to_string()))
+            });
+            let _ = tx.send(got);
+        });
+    })
+    .ok()?;
+    rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+}
+
+/// go_history's step on Windows, as on the Mac: the entry must still be `item`, then the navigation
+/// stop (with `pass`) and that exact entry (Page.navigateToHistoryEntry), then the settle.
+#[cfg(windows)]
+fn go_item(app: &AppHandle, r: &Ready, seen: u64, tab: u32, back: bool, item: &str, pass: Option<String>) -> Result<Settled, &'static str> {
+    let (app2, gen) = (app.clone(), r.bound.gen);
+    let off = act_control("noback") || skip_go();
+    let Some((id, url)) = history_of(app, tab, back) else {
+        return Err(if back { NO_BACK } else { NO_FORWARD });
+    };
+    if url != item {
+        return Err(MOVED);
+    }
+    let (nav, out) = run_job(app, &r.bound, tab, "state", json!({"els": false}), None, seen, move |view, nav, _| {
+        let sent = agent::send_if_live(seen, gen, || {
+            if !tabs::may_act(&app2, tab, seen) {
+                return "unshared";
+            }
+            tabs::arm_guard(&app2, tab, pass);
+            if !off {
+                view.send("Page.navigateToHistoryEntry", json!({"entryId": id}));
+            }
+            "done"
+        });
+        Ok((nav, sent.unwrap_or(if agent::stopped(seen) { "stopped" } else { "gone" }).to_string()))
+    })?;
+    match out.as_str() {
+        "done" => {}
+        "unshared" => return Err(NOT_SHARED),
+        "stopped" => return Err(confirm::STOPPED),
+        _ => return Err(GONE),
+    }
+    settle_act(app, r, tab, nav, seen)
 }
 
 /// go_history's step: the item must still be `item`, then the navigation stop (with `pass`) and

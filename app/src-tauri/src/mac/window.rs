@@ -2,7 +2,6 @@
 // Settings, and the window frame that comes back at the next start.
 use objc2_app_kit::NSWindow;
 use objc2_foundation::{ns_string, NSUserDefaults};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -327,34 +326,7 @@ pub fn reopen(app: &AppHandle) {
 
 // ---- Window frame ----
 
-/// A rectangle in physical pixels.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Frame {
-    pub x: i32,
-    pub y: i32,
-    pub w: u32,
-    pub h: u32,
-}
-
-impl Frame {
-    fn overlap(&self, o: &Frame) -> i64 {
-        let w = (self.x as i64 + self.w as i64).min(o.x as i64 + o.w as i64) - (self.x as i64).max(o.x as i64);
-        let h = (self.y as i64 + self.h as i64).min(o.y as i64 + o.h as i64) - (self.y as i64).max(o.y as i64);
-        if w > 0 && h > 0 { w * h } else { 0 }
-    }
-}
-
-/// Put a saved frame on a screen that exists now: the screen it overlaps most (the first screen if it
-/// overlaps none), shrunk to fit and moved inside. Returns the frame and the index of that screen.
-/// `None` when there is no screen at all (the caller keeps its default size).
-pub fn fit(f: Frame, screens: &[Frame], min: (u32, u32)) -> Option<(Frame, usize)> {
-    let (i, s) = screens.iter().enumerate().filter(|(_, s)| s.w > 0 && s.h > 0).max_by_key(|(i, s)| (f.overlap(s), -(*i as i64)))?;
-    let w = f.w.clamp(min.0.min(s.w), s.w);
-    let h = f.h.clamp(min.1.min(s.h), s.h);
-    let x = (f.x as i64).clamp(s.x as i64, s.x as i64 + (s.w - w) as i64) as i32;
-    let y = (f.y as i64).clamp(s.y as i64, s.y as i64 + (s.h - h) as i64) as i32;
-    Some((Frame { x, y, w, h }, i))
-}
+pub use crate::plat::{fit, Frame};
 
 const FILE: &str = "window.json";
 const MAX_FILE: u64 = 1024;
