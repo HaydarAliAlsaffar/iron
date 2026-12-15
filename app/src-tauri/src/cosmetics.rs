@@ -1,11 +1,25 @@
 // Scriptlets and hide rules for Full sites. adblock-rust's engine reads the same lists as the
-// network rules, plus uBlock Origin's scriptlets (resources/ubo-1.77.0-scriptlets.json, made by
+// network rules, plus uBlock Origin's scriptlets (resources/ubo-scriptlets.json, made by
 // scripts/gen-scriptlets.sh). Given a frame's URL it returns the JavaScript that frame should run.
+// YouTube frames also get Iron's own ad fallback (yt_ads.js). Nothing here is Mac-only, so the
+// Windows build uses the same code.
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::resources::{PermissionMask, Resource};
 use adblock::Engine;
 
-const RESOURCES: &str = include_str!("../resources/ubo-1.77.0-scriptlets.json");
+const RESOURCES: &str = include_str!("../resources/ubo-scriptlets.json");
+const YT_ADS: &str = include_str!("yt_ads.js");
+
+/// Hosts whose frames get Iron's YouTube ad fallback: youtube.com and its subdomains (www, m,
+/// music) and the no-cookie embed host.
+fn is_youtube(url: &str) -> bool {
+    let Ok(u) = tauri::Url::parse(url) else { return false };
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(h) = u.host_str().map(str::to_ascii_lowercase) else { return false };
+    ["youtube.com", "youtube-nocookie.com"].iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
 
 /// Build the engine from list texts. Lists marked `trusted` (fetched from uBlock Origin's own list
 /// site, see filters::trusted_source) may use the trusted scriptlets. Everything else may not. Slow with real
@@ -48,7 +62,8 @@ pub fn frame_js(engine: &Engine, url: &str) -> Option<Frame> {
     let r = engine.url_cosmetic_resources(url);
     let mut selectors: Vec<&String> = r.hide_selectors.iter().collect();
     selectors.sort();
-    if selectors.is_empty() && r.injected_script.is_empty() {
+    let youtube = is_youtube(url);
+    if selectors.is_empty() && r.injected_script.is_empty() && !youtube {
         return None;
     }
     let css = selectors.iter().map(|s| format!("{s} {{ display: none !important; }}")).collect::<Vec<_>>().join("\n");
@@ -61,8 +76,14 @@ pub fn frame_js(engine: &Engine, url: &str) -> Option<Frame> {
         )
     };
     // uBO's scriptlets read `scriptletGlobals`, which uBO's own wrapper declares. The resources do not.
-    let js = format!("{style}var scriptletGlobals = {{}};\n{}", r.injected_script);
-    Some(Frame { js, hides: selectors.len(), scriptlets: !r.injected_script.is_empty() })
+    let mut js = format!("{style}var scriptletGlobals = {{}};\n{}", r.injected_script);
+    if youtube {
+        // Its own try block, so an error in a scriptlet above cannot stop it, and the other way round.
+        js.push_str("\ntry {\n");
+        js.push_str(YT_ADS);
+        js.push_str("\n} catch (e) {}\n");
+    }
+    Some(Frame { js, hides: selectors.len(), scriptlets: !r.injected_script.is_empty() || youtube })
 }
 
 #[cfg(test)]
@@ -109,6 +130,39 @@ mod tests {
         let plain = build_engine(&[false], &[list.into()], "").unwrap();
         let js = frame_js(&plain, "https://example.com/").unwrap().js;
         assert!(!js.contains("\nreplaceNodeText(") && js.contains("\nremoveNodeText("), "{js}");
+    }
+
+    #[test]
+    fn youtube_frames_get_the_ad_fallback() {
+        let e = engine("example.com##.advert\n");
+        for yes in ["https://www.youtube.com/watch?v=x", "https://m.youtube.com/", "https://music.youtube.com/watch?v=x", "https://www.youtube-nocookie.com/embed/x", "https://youtube.com/"] {
+            let f = frame_js(&e, yes).unwrap_or_else(|| panic!("{yes}"));
+            assert!(f.js.contains("__ironYtAds") && f.scriptlets, "{yes}");
+        }
+        for no in ["https://example.com/", "https://notyoutube.com/watch", "https://youtube.com.evil.org/", "http://www.youtube.com/watch?v=x", "junk"] {
+            assert!(frame_js(&e, no).is_none_or(|f| !f.js.contains("__ironYtAds")), "{no}");
+        }
+    }
+
+    #[test]
+    fn scriptlets_have_the_dom_bypass_fixes_of_14_12_26() {
+        // uBO 12-13/12/26: trusted-prevent-dom-bypass also covers frames nested in the inserted
+        // node (an element or a DocumentFragment), and walks each targetProp from the windows.
+        let r: Vec<Resource> = serde_json::from_str(RESOURCES).unwrap();
+        let f = r.iter().find(|x| x.name == "trusted-prevent-dom-bypass.js").unwrap();
+        let src = String::from_utf8(base64_decode(&f.content)).unwrap();
+        assert!(src.contains("DocumentFragment") && src.contains("iframe,frame,object"), "{src}");
+    }
+
+    fn base64_decode(s: &str) -> Vec<u8> {
+        let val = |c: u8| match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, b'/' => 63, _ => 0 };
+        let b: Vec<u8> = s.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).collect();
+        let mut out = vec![];
+        for ch in b.chunks(4) {
+            let n = ch.iter().enumerate().fold(0u32, |a, (i, c)| a | (u32::from(val(*c)) << (18 - 6 * i)));
+            out.extend_from_slice(&n.to_be_bytes()[1..ch.len()]);
+        }
+        out
     }
 
     #[test]

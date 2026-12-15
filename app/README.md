@@ -15,7 +15,7 @@ Run these from this folder. Put cargo on PATH first: `. "$HOME/.cargo/env"`.
   takes focus. A normal build has no selftest code and ignores `--selftest`. Build it
   again without the feature before using the app.
 - `IRON_REAL_LISTS=<folder of saved lists> ... --selftest` also prints how long the real lists take (convert, WebKit compile, swap, engine). Timing only.
-- `scripts/gen-scriptlets.sh <uBO src/js folder>`: regenerates `src-tauri/resources/ubo-1.77.0-scriptlets.json`. Not part of the build.
+- `scripts/gen-scriptlets.sh <uBO src/js folder>`: regenerates `src-tauri/resources/ubo-scriptlets.json`. Not part of the build.
 - `npm run tauri dev`: run with the Vite dev server.
 
 ## Security notes
