@@ -1318,7 +1318,10 @@ The same Rust core and Svelte UI run on Windows 11 in WebView2. Mac-only parts s
   (Page.navigateToHistoryEntry). resize_window uses the same frame rules as the Mac (plat.rs `fit`).
 - wingif.rs: gif_creator export. WIC decodes each screenshot, scales it to 800 px at most and picks
   256 colors; the GIF file (loop block, delays, LZW data) is written by hand. No new library.
+- winbrave.rs: File > Import from Brave (Windows). Brave's bookmarks (its Bookmarks JSON file) go into one
+  new folder "Imported from Brave" with Brave's folders under it; its last 90 days of history come from a
+  copy of its History database (history.rs `import_visits`, a visit already here is skipped). Sign-ins do
+  not come over: Brave locks its cookies to brave.exe on Windows (SPIKES.md).
 - Not on Windows yet: upload_file (needs the Upload folders setting and a folder picker), hidden pages
-  and borrowed sign-ins, Passwords (see SPIKES.md "Windows passwords"), Import from Brave (blocked, see
-  SPIKES.md), dark pages, tab sleep, profiles other than the first, cancel of a running download, and
+  and borrowed sign-ins, Passwords (see SPIKES.md "Windows passwords"), Brave sign-ins, dark pages, tab sleep, profiles other than the first, cancel of a running download, and
   Iron's own error page (WebView2 shows its own).

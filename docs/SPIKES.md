@@ -299,6 +299,8 @@ Go for P1. Not covered by this spike: a tab built directly in win-2 (same ACL ru
   debugging on the default profile folder since version 136. Fallbacks for Ali to pick: (a) skip it and sign
   in once per site in Iron; (b) import Brave's bookmarks and history instead (plain files, no lock);
   (c) a small Iron helper extension inside Ali's own Brave that sends the cookies to Iron when he clicks it.
+  Picked 15/12/26 (Ali's standing rule: the recommended option): (b), built as winbrave.rs. Checked on the
+  PC: 6 bookmarks in 3 folders and about 2,000 visits came into Iron Dev.
 - Passwords: **plumbing works, not built.** Chrome and Edge are not installed on the PC (Edge was removed), so
   the Mac design (a hidden Chrome running Apple's iCloud Passwords extension) would use a hidden Brave with
   its own empty profile. Checked: Brave starts with --remote-debugging-pipe from a temp profile, answers
