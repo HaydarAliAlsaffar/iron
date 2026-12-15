@@ -100,11 +100,6 @@ pub fn start(app: &AppHandle, data: &std::path::Path, updates: bool) {
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        // shortcut: no network blocking or scripts on Windows yet (2c): nothing to load there.
-        if cfg!(not(target_os = "macos")) {
-            set_ready(&app);
-            return;
-        }
         // The engine and the compile take a second or two each, so they run side by side. Tabs
         // wait for both (up to READY_WAIT) so the first page already has its rules and scripts.
         std::thread::scope(|sc| {
@@ -230,11 +225,33 @@ fn attach_with<T>(app: &AppHandle, s: &Shield, full: &str, light: &str, prepare:
     Ok(out)
 }
 
-// shortcut: no network blocking on Windows yet (2c uses WebView2's request filter). Reports not attached.
-#[cfg(not(target_os = "macos"))]
-fn attach_with<T>(_: &AppHandle, _: &Shield, _: &str, _: &str, _: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let _ = (&COMPILE_WAIT, &TOKEN, &GENERATION);
-    Err("not available on Windows yet".into())
+// Windows: no WebKit lists to compile. Network blocking uses the same adblock engine as the page
+// scripts (winview.rs asks `win_blocks` for every request), so `prepare` (which builds the engine and
+// publishes the files) is the whole job; then every tab's scripts are made again.
+#[cfg(windows)]
+fn attach_with<T>(app: &AppHandle, _: &Shield, _: &str, _: &str, prepare: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _ = (&COMPILE_WAIT, &TOKEN);
+    let out = prepare()?;
+    let _ = app.run_on_main_thread(crate::winview::clear_all);
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    Ok(out)
+}
+
+/// Windows: should the request `url` of `kind` that tab `label` makes be blocked? The top site's
+/// mode decides (off: never; light and full: the network rules). Main thread, quick (memory only).
+#[cfg(windows)]
+pub fn win_blocks(app: &AppHandle, label: &str, url: &str, kind: &str) -> bool {
+    let Some(s) = shield(app) else { return false };
+    let top = lock(&s.tops).get(label).cloned();
+    let (engine, mode) = {
+        let st = lock(&s.state);
+        let host = top.clone().or_else(|| host_of(url));
+        (st.engine.clone(), host.map_or("full", |h| filters::effective_mode(&st.modes, &h)))
+    };
+    let Some(engine) = engine.filter(|_| mode != "off") else { return false };
+    let source = top.map(|h| format!("https://{h}/")).unwrap_or_else(|| url.to_string());
+    let Ok(req) = adblock::request::Request::new(url, &source, kind, "GET") else { return false };
+    engine.check_network_request(&req).should_block()
 }
 
 /// Convert the saved lists and the site modes, compile them in WebKit, build the scriptlet engine,
@@ -300,9 +317,6 @@ pub fn get_site_mode(app: &AppHandle, host: &str) -> Result<String, String> {
 /// The mode in force for the site of `url`, or why there is no protection: "loading" (first lists
 /// not ready), "failed" (they could not be built), "unavailable" (Windows).
 pub fn mode_of_url(app: &AppHandle, url: &str) -> &'static str {
-    if cfg!(not(target_os = "macos")) {
-        return "unavailable";
-    }
     let Some(s) = shield(app) else { return "loading" };
     let p = *lock(&s.protection);
     match p {
@@ -437,6 +451,11 @@ pub fn committed(app: &AppHandle, label: &str, url: &str) {
     crate::rulelog::committed(label, host.as_deref());
     crate::claude::page_changed(label);
     crate::watchdog::committed(label);
+    #[cfg(windows)]
+    {
+        let (label, host) = (label.to_string(), host.clone());
+        let _ = app.run_on_main_thread(move || crate::winview::committed(&label, host.as_deref()));
+    }
     #[cfg(target_os = "macos")]
     on_main(app, {
         let label = label.to_string();
@@ -471,8 +490,11 @@ pub fn tab_built(app: &AppHandle, label: &str) {
         }
         let _ = app.run_on_main_thread(move || crate::mac::blocker::ready(&label));
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (app, label);
+    #[cfg(windows)]
+    {
+        let (a, label) = (app.clone(), label.to_string());
+        let _ = app.run_on_main_thread(move || crate::winview::attach(&a, &label));
+    }
 }
 
 /// A tab closed: drop what we keep for it. Call after its webview is closed.
@@ -496,6 +518,11 @@ pub fn forget(app: &AppHandle, label: &str) {
     {
         let label = label.to_string();
         let _ = app.run_on_main_thread(move || crate::mac::blocker::forget(&label));
+    }
+    #[cfg(windows)]
+    {
+        let label = label.to_string();
+        let _ = app.run_on_main_thread(move || crate::winview::forget(&label));
     }
 }
 
@@ -550,8 +577,45 @@ pub fn on_navigation(app: &AppHandle, label: &str, url: &Url) {
     crate::mac::blocker::add_entries(label, items);
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn on_navigation(_: &AppHandle, _: &str, _: &Url) {}
+/// Windows: the same scripts as the Mac's `on_navigation`, into the tab's WebView2 dispatcher.
+#[cfg(windows)]
+pub fn on_navigation(app: &AppHandle, label: &str, url: &Url) {
+    let (Some(s), Some(host)) = (shield(app), url.host_str().map(str::to_ascii_lowercase)) else { return };
+    let top = lock(&s.tops).get(label).cloned();
+    let (engine, as_main, as_sub) = {
+        let st = lock(&s.state);
+        let full = |h: &str| filters::effective_mode(&st.modes, h) == "full";
+        (st.engine.clone(), full(&host), top.as_deref().is_some_and(full))
+    };
+    let Some(frame) = engine.filter(|_| as_main || as_sub).and_then(|e| crate::cosmetics::frame_js(&e, url.as_str())) else { return };
+    {
+        use crate::rulelog::{record, record_pending, Kind};
+        let mut kinds = vec![];
+        if frame.hides > 0 {
+            kinds.push((Kind::Hide, format!("{} hide rule{}", frame.hides, if frame.hides == 1 { "" } else { "s" })));
+        }
+        if frame.scriptlets {
+            kinds.push((Kind::Scriptlet, "installed for this page".to_string()));
+        }
+        for (kind, detail) in &kinds {
+            if as_sub {
+                record(label, *kind, &host, detail, top.as_deref() == Some(host.as_str()));
+            }
+            if as_main {
+                record_pending(label, *kind, &host, detail);
+            }
+        }
+    }
+    let js = frame.js;
+    let mut items = vec![];
+    if as_main {
+        items.push((format!("{host}|{host}"), js.clone()));
+    }
+    if let (true, Some(top)) = (as_sub, top) {
+        items.push((format!("{host}|{top}"), js));
+    }
+    crate::winview::add_entries(label, items);
+}
 
 /// A configuration for a new tab with the rule lists attached before the first load (Mac).
 ///

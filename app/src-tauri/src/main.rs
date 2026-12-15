@@ -75,6 +75,8 @@ mod userscripts;
 mod watchdog;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod winview;
 mod wins;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
