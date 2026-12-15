@@ -3,6 +3,9 @@
   // this view only shows the last snapshot and sends commands.
   // Page titles and URLs are untrusted, so they are only ever shown as text.
   import { invoke } from '@tauri-apps/api/core';
+  // Windows: no system title bar; the tab strip carries Iron's own window buttons (Brave layout).
+  const WIN = navigator.userAgent.includes('Windows');
+  if (WIN) document.documentElement.classList.add('win');
   import { listen } from './events';
   import { onMount, tick, untrack } from 'svelte';
   import { fade, fly, scale, slide } from 'svelte/transition';
@@ -918,6 +921,14 @@
   {/each}
   <button class="ib plus" title="New tab" aria-label="New tab" onclick={() => call('new_tab')}>{@render icon('M8 3v10M3 8h10')}</button>
 </nav>
+{#if WIN}
+  <!-- Windows 11 caption buttons: 46 x 38, close turns red on hover. -->
+  <div class="caps">
+    <button title="Minimize" aria-label="Minimize" onclick={() => call('window_button', { action: 'min', x: 0, y: 0 })}><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" /></svg></button>
+    <button title="Maximize" aria-label="Maximize" onclick={() => call('window_button', { action: 'max', x: 0, y: 0 })}><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" fill="none" stroke="currentColor" /></svg></button>
+    <button class="x" title="Close" aria-label="Close" onclick={() => call('window_button', { action: 'close', x: 0, y: 0 })}><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" /></svg></button>
+  </div>
+{/if}
 
 {#if searchOpen}
   <div class="tabsearch" style:top="{POP_TOP}px" style:height="{searchH}px" role="dialog" aria-label="Search tabs" in:scale={{ start: 0.97, duration: T(250), easing: quintOut }}>
@@ -1085,6 +1096,10 @@
             ><circle cx="13" cy="13" r="11" pathLength="100" stroke-dasharray={`${dlFrac === null ? 25 : Math.max(2, dlFrac * 100)} 100`} /></svg
           >{/if}</button
       >
+      {#if WIN}
+        <!-- Windows: Iron's menus (File, Edit, View...) from one button, as Brave's app menu. -->
+        <button class="ib" title="Menu" aria-label="Menu" onclick={(e) => { const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); call('window_button', { action: 'menu', x: r.right - 200, y: r.bottom + 4 }); }}>{@render icon('M8 3.5v.01M8 8v.01M8 12.5v.01')}</button>
+      {/if}
     </div>
   </div>
 </header>
@@ -1201,6 +1216,11 @@
 <style>
   .tabbar { position: absolute; left: 0; top: 0; right: 0; height: 38px; display: flex; align-items: center; gap: 2px; padding: 0 8px 0 78px; background: var(--win); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
   .tabbar::-webkit-scrollbar { display: none; }
+  :global(html.win) .tabbar { padding: 0 146px 0 8px; }
+  .caps { position: absolute; top: 0; right: 0; height: 38px; display: flex; z-index: 5; background: var(--win); }
+  .caps button { width: 46px; height: 38px; display: grid; place-items: center; color: var(--text); transition: background-color 0.1s ease-out; }
+  .caps button:hover { background: var(--hover); }
+  .caps button.x:hover { background: #c42b1c; color: #fff; }
   header { position: absolute; left: 0; top: 38px; right: 0; height: 44px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; padding: 0 8px; background: var(--win); border-bottom: 1px solid var(--hairline); }
   .grp { display: flex; align-items: center; gap: 6px; flex: none; }
   .center { display: flex; justify-content: center; min-width: 0; }

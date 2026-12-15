@@ -188,6 +188,13 @@ pub fn build(app: &AppHandle, slot: u8, visible: bool, focus: bool, frame: Optio
     {
         wb = wb.title_bar_style(TitleBarStyle::Overlay).hidden_title(true);
     }
+    // Windows: no system title bar. The tab strip is the title bar (drag, double-click), with
+    // Iron's own minimize, maximize and close buttons, as in Brave and Chrome. The shadow keeps the
+    // system's resize edges and snap.
+    #[cfg(windows)]
+    {
+        wb = wb.decorations(false).shadow(true);
+    }
     if let Some(((x, y), (w, h))) = frame {
         wb = wb.position(x, y).inner_size(w, h);
     }
@@ -240,7 +247,13 @@ pub fn build(app: &AppHandle, slot: u8, visible: bool, focus: bool, frame: Optio
             }
         });
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows: no menu bar (the toolbar's menu button shows it); the shortcuts go through winview.
+    #[cfg(windows)]
+    {
+        let _ = win.hide_menu();
+        crate::winview::keys(app, view.label());
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = view;
     Ok(win)
 }

@@ -6,6 +6,7 @@
   "local": true,
   "permissions": [
     "allow-list-tabs",
+    "allow-window-button",
     "allow-chrome-events",
     "allow-new-tab",
     "allow-reopen-closed-tab",

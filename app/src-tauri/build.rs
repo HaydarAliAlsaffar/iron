@@ -3,6 +3,7 @@
 // capability grants it. See capabilities/chrome.json.
 const COMMANDS: &[&str] = &[
     "list_tabs",
+    "window_button",
     "chrome_events",
     "new_tab",
     "reopen_closed_tab",

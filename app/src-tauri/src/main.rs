@@ -153,9 +153,40 @@ async fn title_double_click(webview: Webview) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows: a double-click on the tab strip maximizes or restores, as on a title bar.
+    #[cfg(windows)]
+    if ipc_guard::current(c) {
+        let w = webview.window();
+        let _ = if w.is_maximized().unwrap_or(false) { w.unmaximize() } else { w.maximize() };
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = c;
     Ok(())
+}
+
+/// Windows: the chrome's own window buttons (minimize, maximize, close) and the menu button, which
+/// shows Iron's menu bar as one menu at (x, y) in the chrome. Never used on the Mac.
+#[tauri::command]
+async fn window_button(webview: Webview, action: String, x: f64, y: f64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    let w = webview.window();
+    let r = match action.as_str() {
+        "min" => w.minimize(),
+        "max" => {
+            if w.is_maximized().unwrap_or(false) {
+                w.unmaximize()
+            } else {
+                w.maximize()
+            }
+        }
+        "close" => w.close(),
+        "menu" => match webview.app_handle().menu() {
+            Some(m) => w.popup_menu_at(&m, tauri::LogicalPosition::new(x, y)),
+            None => Ok(()),
+        },
+        _ => return Err("unknown window button".into()),
+    };
+    r.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1411,7 +1442,7 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(tabs::Tabs::default())
         .invoke_handler(tauri::generate_handler![
-            list_tabs, chrome_events, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
+            list_tabs, window_button, chrome_events, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
             copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, address_list, address_save, address_delete, address_import_me, address_reset, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, claude_projects, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,

@@ -58,6 +58,7 @@ fn kind_of(c: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
 
 /// Hook a newly built tab's WebView2. Call on the main thread right after the tab is built.
 pub fn attach(app: &AppHandle, label: &str) {
+    keys(app, label);
     let Some(w) = app.get_webview(label) else { return };
     let (app, label) = (app.clone(), label.to_string());
     let _ = w.with_webview(move |pw| {
@@ -240,5 +241,127 @@ pub fn clear_all() {
 pub fn forget(label: &str) {
     TABS.with(|m| {
         m.borrow_mut().remove(label);
+    });
+}
+
+// ---- keyboard shortcuts ----
+//
+// Windows: a focused WebView2 takes every key press, so menu shortcuts never reach the window's
+// menu. Each view (tabs and chromes) reports its key presses here first (AcceleratorKeyPressed);
+// a press that is one of Iron's shortcuts runs that menu item and the page never sees it.
+
+/// (ctrl, shift, alt, virtual key) for an accelerator like "CmdOrCtrl+Shift+R". None if unknown.
+fn parse_accel(a: &str) -> Option<(bool, bool, bool, u32)> {
+    let (mut ctrl, mut shift, mut alt, mut key) = (false, false, false, None);
+    for part in a.split('+') {
+        match part {
+            "CmdOrCtrl" | "Ctrl" | "Cmd" | "Control" => ctrl = true,
+            "Shift" => shift = true,
+            "Alt" | "Option" => alt = true,
+            k => key = vk_of(k),
+        }
+    }
+    key.map(|k| (ctrl, shift, alt, k))
+}
+
+fn vk_of(k: &str) -> Option<u32> {
+    let one = k.chars().next().filter(|_| k.chars().count() == 1);
+    Some(match (k, one) {
+        (_, Some(c)) if c.is_ascii_alphabetic() => c.to_ascii_uppercase() as u32,
+        (_, Some(c)) if c.is_ascii_digit() => c as u32,
+        ("[", _) => 0xDB,
+        ("]", _) => 0xDD,
+        ("=", _) | ("Plus", _) => 0xBB,
+        ("-", _) => 0xBD,
+        (".", _) => 0xBE,
+        (",", _) => 0xBC,
+        ("Left", _) => 0x25,
+        ("Up", _) => 0x26,
+        ("Right", _) => 0x27,
+        ("Down", _) => 0x28,
+        ("Tab", _) => 0x09,
+        ("PageUp", _) => 0x21,
+        ("PageDown", _) => 0x22,
+        ("Backspace", _) => 0x08,
+        ("Delete", _) => 0x2E,
+        ("Home", _) => 0x24,
+        ("Escape", _) => 0x1B,
+        (f, _) if f.len() >= 2 && f.starts_with('F') => 0x6F + f[1..].parse::<u32>().ok().filter(|n| (1..=24).contains(n))?,
+        _ => return None,
+    })
+}
+
+/// Iron's shortcuts on Windows: the menu's own, then the usual Windows browser keys.
+fn shortcut_table() -> &'static Vec<((bool, bool, bool, u32), &'static str)> {
+    static T: std::sync::OnceLock<Vec<((bool, bool, bool, u32), &'static str)>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut v: Vec<((bool, bool, bool, u32), &'static str)> = vec![];
+        // Windows browser keys first, so they win over a Mac key that means something else here.
+        for (accel, id) in [
+            ("F5", "reload"),
+            ("Ctrl+F5", "reload_hard"),
+            ("Shift+F5", "reload_hard"),
+            ("Alt+Left", "back"),
+            ("Alt+Right", "forward"),
+            ("F6", "focus_address"),
+            ("Alt+D", "focus_address"),
+            ("Ctrl+F4", "close_tab"),
+            ("Ctrl+H", "history"),
+            ("Ctrl+J", "downloads"),
+            ("Ctrl+Shift+Delete", "clear_data"),
+            ("F3", "find_next"),
+            ("Shift+F3", "find_prev"),
+            ("Ctrl+Shift+B", crate::menu::BMBAR),
+            ("Ctrl+,", "settings"),
+        ] {
+            if let Some(k) = parse_accel(accel) {
+                v.push((k, id));
+            }
+        }
+        for (id, _, accel, _) in crate::menu::SHORTCUTS {
+            if let Some(k) = parse_accel(accel) {
+                if !v.iter().any(|(x, _)| *x == k) {
+                    v.push((k, id));
+                }
+            }
+        }
+        v
+    })
+}
+
+fn down(vk: i32) -> bool {
+    // SAFETY: a plain query of the key state for this thread's message queue.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(vk) as u16 & 0x8000 != 0 }
+}
+
+/// Send the views' key presses through Iron's shortcut table. Any webview (a tab or a chrome).
+pub fn keys(app: &AppHandle, label: &str) {
+    let Some(w) = app.get_webview(label) else { return };
+    let app = app.clone();
+    let _ = w.with_webview(move |pw| {
+        let controller = pw.controller();
+        let mut token = Default::default();
+        // SAFETY: COM calls on the view's own thread.
+        unsafe {
+            let _ = controller.add_AcceleratorKeyPressed(
+                &webview2_com::AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+                    args.KeyEventKind(&mut kind)?;
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
+                        return Ok(());
+                    }
+                    let mut vk = 0u32;
+                    args.VirtualKey(&mut vk)?;
+                    let now = (down(0x11), down(0x10), down(0x12), vk);
+                    let Some((_, id)) = shortcut_table().iter().find(|(k, _)| *k == now) else { return Ok(()) };
+                    args.SetHandled(true)?;
+                    // Key repeat (a held key) runs it again, as a menu shortcut does.
+                    crate::menu::on_event(&app, tauri::menu::MenuEvent { id: tauri::menu::MenuId::new(*id) });
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
     });
 }
