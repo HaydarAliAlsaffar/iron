@@ -421,6 +421,15 @@ fn ours_socket(path: &Path) -> Option<bool> {
     lstat(path).ok().map(|s| s.ours)
 }
 
+/// Remove the socket file. Windows: by name (DeleteFileW); std opens the file first, which an
+/// AF_UNIX socket file refuses.
+fn unlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return crate::win::unlink(path);
+    #[cfg(not(windows))]
+    std::fs::remove_file(path)
+}
+
 /// What a look at the socket's place (links not followed) found: is it our socket, and what tells
 /// this file from one put in its place later.
 struct Lstat {
@@ -469,7 +478,7 @@ fn owner_only(path: &Path) -> std::io::Result<()> {
 fn clear_stale(path: &Path) -> Result<(), Fail> {
     match ours_socket(path) {
         None => Ok(()),
-        Some(true) => std::fs::remove_file(path).map_err(|e| fail("remove the old socket", e)),
+        Some(true) => unlink(path).map_err(|e| fail("remove the old socket", e)),
         Some(false) => Err(fail("start", "something that is not our socket is in its place")),
     }
 }
@@ -523,7 +532,7 @@ pub fn start_if(dir: &Path, seen: u64) -> Result<(), String> {
 /// Remove the socket at `path` only if it is still the one with this device and inode.
 fn remove_if_same(path: &Path, file: (u64, u64)) {
     if lstat(path).is_ok_and(|s| s.ours && s.id == file) {
-        let _ = std::fs::remove_file(path);
+        let _ = unlink(path);
     }
 }
 
@@ -564,7 +573,7 @@ fn start_one(dir: &Path, seen: u64) -> Result<(), Fail> {
         Ok(file) => file,
         Err(e) => {
             if ours_socket(&path) == Some(true) {
-                let _ = std::fs::remove_file(&path);
+                let _ = unlink(&path);
             }
             return Err(fail("start", e));
         }
@@ -873,7 +882,7 @@ fn open_side(dir: &Path, path: &Path, job: u64) -> Result<PathBuf, Fail> {
         Ok(f) => f,
         Err(e) => {
             if ours_socket(path) == Some(true) {
-                let _ = std::fs::remove_file(path);
+                let _ = unlink(path);
             }
             return Err(fail("sidebar", e));
         }

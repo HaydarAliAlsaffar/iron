@@ -1270,7 +1270,7 @@ impl Drop for Running {
             kill_group(pid);
         }
         let _ = self.child.wait();
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+        if let Err(e) = rm_tree(&self.dir) {
             eprintln!("claude: could not remove {}: {e}", self.dir.display());
         }
         release(self.id);
@@ -1320,7 +1320,7 @@ fn start(app: &AppHandle, tab: u32, label: &str, id: u64, question: &str, histor
         match agent_setup(&dir, id, memory) {
             Ok(a) => a,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
+                let _ = rm_tree(&dir);
                 return Err(e);
             }
         }
@@ -1332,7 +1332,7 @@ fn start(app: &AppHandle, tab: u32, label: &str, id: u64, question: &str, histor
         let mut g = job();
         let Some(j) = g.as_mut().filter(|j| j.id == id) else {
             drop(g);
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = rm_tree(&dir);
             return Err(FAILED.into());
         };
         if !act && j.stop.is_none() && crate::tabs::active_id(app) != Some(tab) {
@@ -1367,7 +1367,7 @@ fn start(app: &AppHandle, tab: u32, label: &str, id: u64, question: &str, histor
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = rm_tree(&dir);
             return Err(e);
         }
     };
@@ -1596,7 +1596,7 @@ pub fn remove_stale() {
         }
         let p = e.path();
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && private_base(&m)) {
-            if let Err(err) = std::fs::remove_dir_all(&p) {
+            if let Err(err) = rm_tree(&p) {
                 eprintln!("claude: could not remove {}: {err}", p.display());
             }
         }
@@ -1706,6 +1706,14 @@ fn keep_request(app: &AppHandle, id: u64) -> Option<crate::confirm::Request> {
     let origin = crate::grants::origin_key(&url)?;
     let bind = Binding { tab, origin, nav: u64::from(nav), element: String::new(), action: Action::KeepGoing, fingerprint: String::new(), gen: 0 };
     Some(Request { bind, kind: Kind::Once, url, reason: KEEP_WHY.into(), label: String::new(), risky: false, folder: String::new() })
+}
+
+/// Remove a job's private folder. Windows: its socket file goes first by name (std cannot open
+/// an AF_UNIX socket file, so remove_dir_all would stop at it).
+fn rm_tree(dir: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let _ = crate::win::unlink(&dir.join(crate::agent::SOCKET));
+    std::fs::remove_dir_all(dir)
 }
 
 fn find() -> Option<Exe> {

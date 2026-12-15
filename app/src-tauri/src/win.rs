@@ -496,3 +496,12 @@ pub fn attrs(path: &Path) -> io::Result<(u32, u64)> {
     let created = (u64::from(d.ftCreationTime.dwHighDateTime) << 32) | u64::from(d.ftCreationTime.dwLowDateTime);
     Ok((d.dwFileAttributes, created))
 }
+
+/// Delete a file by name, without opening it first (works on an AF_UNIX socket file).
+pub fn unlink(path: &Path) -> io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::DeleteFileW;
+    let p = wide(path);
+    // SAFETY: the path ends in a zero.
+    unsafe { DeleteFileW(PCWSTR(p.as_ptr())) }.map_err(io::Error::from)
+}
