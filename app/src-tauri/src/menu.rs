@@ -262,6 +262,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         file.append(&MenuItem::with_id(app, SHARE_PAGE, "Share\u{2026}", false, None::<&str>)?)?;
         file.append(&MenuItem::with_id(app, QR_PAGE, "Create QR Code", false, None::<&str>)?)?;
     }
+    // Windows: bookmarks and history from Brave (winbrave.rs). Only Ali's click reaches it.
+    #[cfg(windows)]
+    {
+        file.append(&sep()?)?;
+        file.append(&MenuItem::with_id(app, crate::winbrave::MENU_ID, "Import from Brave\u{2026}", true, None::<&str>)?)?;
+    }
     // Only Ali's own click reaches this item: no command or agent tool can start an import.
     #[cfg(target_os = "macos")]
     {
@@ -801,6 +807,12 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     if id == crate::grants::FULL_MENU {
         let want = check_item(app, id).and_then(|c| c.is_checked().ok()).unwrap_or(false);
         drop(full_click(app, want));
+        return true;
+    }
+    #[cfg(windows)]
+    if id == crate::winbrave::MENU_ID {
+        crate::crumbs::note("menu", "import from Brave clicked");
+        crate::winbrave::start(app);
         return true;
     }
     // Import from Brave starts its own thread at once and never blocks the main thread.

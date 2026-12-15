@@ -53,6 +53,36 @@ pub fn record_as(c: &Connection, url: &str, title: &str, at_ms: i64, transition:
     tx.commit()
 }
 
+/// Import visits from another browser (Windows Import from Brave): (address, title, time ms), in one
+/// transaction. A visit already here (same address and time) is skipped, so a second import adds
+/// nothing. Addresses Iron would not record are skipped. Passing `deadline` rolls back. (added, skipped)
+pub fn import_visits(c: &Connection, items: &[(String, String, i64)], deadline: std::time::Instant) -> rusqlite::Result<(usize, usize)> {
+    let tx = c.unchecked_transaction()?;
+    let (mut added, mut skipped) = (0, 0);
+    for (url, title, at) in items {
+        if std::time::Instant::now() > deadline {
+            return Err(rusqlite::Error::InvalidParameterName("import took too long".into()));
+        }
+        let have: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM visits v JOIN history h ON h.id = v.url_id WHERE h.url = ?1 AND v.at_ms = ?2)", params![url, at], |r| r.get(0))?;
+        if !recordable(url) || have {
+            skipped += 1;
+            continue;
+        }
+        let title: String = title.chars().filter(|c| !c.is_control()).take(1000).collect();
+        let id: i64 = tx.query_row(
+            "INSERT INTO history (url, title, visit_count, last_visit_ms) VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(url) DO UPDATE SET visit_count = visit_count + 1, last_visit_ms = MAX(last_visit_ms, ?3),
+             title = CASE WHEN title = '' THEN ?2 ELSE title END RETURNING id",
+            params![url, title, at],
+            |r| r.get(0),
+        )?;
+        tx.execute("INSERT INTO visits (url_id, at_ms, transition) VALUES (?1, ?2, 'link')", params![id, at])?;
+        added += 1;
+    }
+    tx.commit()?;
+    Ok((added, skipped))
+}
+
 /// The kinds of visit. Information only: nothing decides anything from it.
 pub const TRANSITIONS: [&str; 5] = ["link", "typed", "bookmark", "reload", "back_forward"];
 /// Visits older than this are dropped, then the oldest ones past MAX_VISITS.

@@ -65,6 +65,8 @@ mod wininput;
 mod wincap;
 #[cfg(windows)]
 mod wingif;
+#[cfg(windows)]
+mod winbrave;
 mod session;
 mod shield;
 mod siteinfo;
