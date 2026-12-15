@@ -105,8 +105,17 @@ unsafe fn hook(app: &AppHandle, label: &str, view: &ICoreWebView2, env: ICoreWeb
         &mut token,
     );
     let l = label.to_string();
+    let _ = view.add_NavigationCompleted(
+        &webview2_com::NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+            set_loading(&l, false);
+            Ok(())
+        })),
+        &mut token,
+    );
+    let l = label.to_string();
     let _ = view.add_NavigationStarting(
         &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            set_loading(&l, true);
             if let Some(args) = args {
                 let mut p = PWSTR::null();
                 args.Uri(&mut p)?;
@@ -239,6 +248,7 @@ pub fn clear_all() {
 
 /// The tab is gone.
 pub fn forget(label: &str) {
+    set_loading(label, false);
     TABS.with(|m| {
         m.borrow_mut().remove(label);
     });
@@ -364,4 +374,125 @@ pub fn keys(app: &AppHandle, label: &str) {
             );
         }
     });
+}
+
+// ---- page actions (the Windows side of mac.rs's WKWebView calls) ----
+
+/// Run `f` with the tab's WebView2 on the main thread.
+pub fn core(w: &tauri::Webview, f: impl FnOnce(ICoreWebView2) + Send + 'static) -> Result<(), String> {
+    w.with_webview(move |pw| {
+        // SAFETY: COM call on the view's own thread.
+        if let Ok(v) = unsafe { pw.controller().CoreWebView2() } {
+            f(v);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Stop the load in flight.
+pub fn stop(w: &tauri::Webview) {
+    let _ = core(w, |v| unsafe {
+        let _ = v.Stop();
+    });
+}
+
+/// Back or forward in the tab's own history.
+pub fn history(w: &tauri::Webview, forward: bool) -> Result<(), String> {
+    core(w, move |v| unsafe {
+        let _ = if forward { v.GoForward() } else { v.GoBack() };
+    })
+}
+
+/// The browser's print dialog for the page.
+pub fn print(w: &tauri::Webview) -> Result<(), String> {
+    core(w, |v| unsafe {
+        if let Ok(v16) = v.cast::<ICoreWebView2_16>() {
+            let _ = v16.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER);
+        }
+    })
+}
+
+/// Tabs whose page is loading (NavigationStarting until NavigationCompleted), for tabs.rs's load watch.
+static LOADING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Is the tab's page loading? None: not known (no such tab hooked).
+pub fn loading(label: &str) -> Option<bool> {
+    Some(LOADING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l == label))
+}
+
+fn set_loading(label: &str, on: bool) {
+    let mut g = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|l| l != label);
+    if on {
+        g.push(label.to_string());
+    }
+}
+
+/// Find state per tab: (term, 1-based current match, total).
+thread_local! {
+    static FIND: RefCell<HashMap<String, (String, u32, u32)>> = RefCell::new(HashMap::new());
+}
+
+/// Find `text` in the page (WebView2's own find, its box hidden). Empty text ends the find. The
+/// same text again moves to the next (or, `backwards`, the previous) match. `done(found, index, total)`.
+pub fn find(w: &tauri::Webview, text: String, backwards: bool, done: impl FnOnce(bool, u32, u32) + Send + 'static) -> Result<(), String> {
+    let label = w.label().to_string();
+    core(w, move |v| unsafe {
+        let Ok(f) = v.cast::<ICoreWebView2_28>().and_then(|v| v.Find()) else {
+            done(false, 0, 0);
+            return;
+        };
+        if text.is_empty() {
+            let _ = f.Stop();
+            FIND.with(|m| m.borrow_mut().remove(&label));
+            done(false, 0, 0);
+            return;
+        }
+        let again = FIND.with(|m| m.borrow().get(&label).filter(|s| s.0 == text && s.2 > 0).cloned());
+        if let Some((t, i, n)) = again {
+            let _ = if backwards { f.FindPrevious() } else { f.FindNext() };
+            let i = if backwards { if i <= 1 { n } else { i - 1 } } else if i >= n { 1 } else { i + 1 };
+            FIND.with(|m| m.borrow_mut().insert(label.clone(), (t, i, n)));
+            done(true, i, n);
+            return;
+        }
+        let Ok(env) = v.cast::<ICoreWebView2_2>().and_then(|v| v.Environment()).and_then(|e| e.cast::<ICoreWebView2Environment15>()) else {
+            done(false, 0, 0);
+            return;
+        };
+        let Ok(opts) = env.CreateFindOptions() else {
+            done(false, 0, 0);
+            return;
+        };
+        let _ = opts.SetFindTerm(&HSTRING::from(text.as_str()));
+        let _ = opts.SetSuppressDefaultFindDialog(true);
+        let _ = opts.SetShouldHighlightAllMatches(true);
+        let f2 = f.clone();
+        let _ = f.Start(
+            &opts,
+            &webview2_com::FindStartCompletedHandler::create(Box::new(move |_| {
+                let mut n = 0i32;
+                let mut i = -1i32;
+                let _ = f2.MatchCount(&mut n);
+                let _ = f2.ActiveMatchIndex(&mut i);
+                let (n, i) = (n.max(0) as u32, if i < 0 { 1 } else { i as u32 + 1 });
+                FIND.with(|m| m.borrow_mut().insert(label, (text, i.min(n.max(1)), n)));
+                done(n > 0, if n > 0 { i } else { 0 }, n);
+                Ok(())
+            })),
+        );
+    })
+}
+
+/// The selected text of the page, through a script in the page.
+pub fn selection(w: &tauri::Webview, done: impl FnOnce(String) + Send + 'static) -> Result<(), String> {
+    core(w, move |v| unsafe {
+        let _ = v.ExecuteScript(
+            &HSTRING::from("String(window.getSelection ? window.getSelection() : '')"),
+            &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |_, json| {
+                done(serde_json::from_str::<String>(&json).unwrap_or_default());
+                Ok(())
+            })),
+        );
+    })
 }

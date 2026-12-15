@@ -1888,9 +1888,11 @@ pub fn stop_loading(app: &AppHandle, id: u32) {
     if let Ok(w) = webview(app, id) {
         let _ = w.with_webview(|pw| crate::mac::stop_loading(pw.inner()));
     }
-    // shortcut: no stop on Windows yet (2c, Mac first). The tab is still frozen and cancels every
-    // new navigation, but the load in flight is not cut. Upgrade: WebView2 Stop().
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    if let Ok(w) = webview(app, id) {
+        crate::winview::stop(&w);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (app, id);
 }
 
@@ -3099,8 +3101,38 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
     true
 }
 
-// shortcut: no popups on Windows yet (2c needs the WebView2 side of the runtime patch).
-#[cfg(not(target_os = "macos"))]
+/// Windows: a page's new window (a target=_blank link or window.open) opens as a new tab right after
+/// its opener, in front. Only from an ordinary tab: a Claude tab's popups are refused for now.
+/// shortcut: the new tab has no window.opener (WebView2's NewWindow hand-over is not wired yet), so a
+/// sign-in popup that posts back to its opener does not finish; the page can still be used in the tab.
+#[cfg(windows)]
+fn popup_try(app: &AppHandle, opener: u32, url: Url, _: tauri::webview::NewWindowFeatures) -> bool {
+    if crate::applinks::is_app_link(&url) {
+        let nav = crate::applinks::Nav { main: true, top_load: false, link: false, source: None };
+        crate::applinks::request(app, opener, &url, &nav);
+        return false;
+    }
+    if url.as_str().len() > MAX_URL || check_target(app, &url).is_err() {
+        crate::crumbs::note("popup", "refused: the address is not allowed");
+        return false;
+    }
+    if with(app, |i| i.tabs.iter().any(|t| t.id == opener && (t.agent || t.hidden))) {
+        crate::crumbs::note("popup", "refused: a Claude tab (Windows)");
+        return false;
+    }
+    let Some(slot) = win_of(app, opener) else { return false };
+    // Never build a tab inside WebView2's callback: on its own thread, after the callback returns.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _op = op_lock(&app);
+        if let Err(e) = live(slot).and_then(|slot| open_locked(&app, url, None, vec![], Some(opener), slot)) {
+            crate::crumbs::note("popup", &e);
+        }
+    });
+    true
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn popup_try(_: &AppHandle, _: u32, _: Url, _: tauri::webview::NewWindowFeatures) -> bool {
     false
 }
@@ -3366,8 +3398,13 @@ fn loading(w: &Webview) -> Option<bool> {
     rx.recv_timeout(Duration::from_secs(2)).ok()
 }
 
-// shortcut: no failure detection on Windows yet, so no error page there (2c).
-#[cfg(not(target_os = "macos"))]
+/// Windows: from the view's NavigationStarting and NavigationCompleted events (winview.rs).
+#[cfg(windows)]
+fn loading(w: &Webview) -> Option<bool> {
+    crate::winview::loading(w.label())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn loading(_: &Webview) -> Option<bool> {
     None
 }
@@ -4541,8 +4578,13 @@ fn history(w: &Webview, forward: bool) -> Result<(), String> {
     w.with_webview(move |pw| crate::mac::history(pw.inner(), forward)).map_err(|e| e.to_string())
 }
 
-// shortcut: Windows still uses page JS for back/forward; 2c switches to WebView2's GoBack.
-#[cfg(not(target_os = "macos"))]
+/// Windows: WebView2's own GoBack and GoForward.
+#[cfg(windows)]
+fn history(w: &Webview, forward: bool) -> Result<(), String> {
+    crate::winview::history(w, forward)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn history(w: &Webview, forward: bool) -> Result<(), String> {
     w.eval(if forward { "history.forward()" } else { "history.back()" }).map_err(|e| e.to_string())
 }
@@ -4665,9 +4707,19 @@ pub fn find_counted(app: &AppHandle, c: crate::ipc_guard::Caller, text: &str, ba
     rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "find timed out".to_string())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn find_counted(_: &AppHandle, _: crate::ipc_guard::Caller, _: &str, _: bool, _: bool) -> Result<FindOut, String> {
-    Err("Not available on Windows yet.".into())
+/// Windows: WebView2's own find (winview.rs), with its count.
+#[cfg(windows)]
+pub fn find_counted(app: &AppHandle, c: crate::ipc_guard::Caller, text: &str, backwards: bool, _count: bool) -> Result<FindOut, String> {
+    let text = cap(text, MAX_FIND);
+    if !text.is_empty() {
+        *LAST_FIND.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
+    }
+    let w = page_view_in(app, c)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::winview::find(&w, text, backwards, move |found, index, total| {
+        let _ = tx.send(FindOut { found, index, total });
+    })?;
+    rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "find timed out".to_string())
 }
 
 /// The shown page's selected text as one line, at most MAX_FIND characters (Cmd+E). It becomes the
@@ -4687,9 +4739,19 @@ pub fn selection_text(app: &AppHandle) -> Result<String, String> {
     Ok(t)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn selection_text(_: &AppHandle) -> Result<String, String> {
-    Err("Not available on Windows yet.".into())
+#[cfg(windows)]
+pub fn selection_text(app: &AppHandle) -> Result<String, String> {
+    let w = page_view(app)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::winview::selection(&w, move |s| {
+        let _ = tx.send(s);
+    })?;
+    let raw = rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "selection timed out".to_string())?;
+    let t = cap(&raw.split_whitespace().collect::<Vec<_>>().join(" "), MAX_FIND);
+    if !t.is_empty() {
+        *LAST_FIND.lock().unwrap_or_else(|e| e.into_inner()) = t.clone();
+    }
+    Ok(t)
 }
 
 const MAX_FIND: usize = 200;
@@ -4728,9 +4790,10 @@ pub fn print(app: &AppHandle) -> Result<(), String> {
     w.with_webview(|pw| crate::mac::print(pw.inner())).map_err(|e| e.to_string())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn print(_: &AppHandle) -> Result<(), String> {
-    Err("Not available on Windows yet.".into())
+#[cfg(windows)]
+pub fn print(app: &AppHandle) -> Result<(), String> {
+    let w = page_view(app)?;
+    crate::winview::print(&w)
 }
 
 /// The shown page's view, title and committed address.
