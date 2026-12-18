@@ -625,3 +625,169 @@ pub fn alert(owner: Option<isize>, title: &str, text: &str) {
     // SAFETY: owned strings for the call.
     unsafe { MessageBoxW(owner.map(|h| HWND(h as *mut _)), &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONWARNING) };
 }
+
+// ---- Passwords (winpw.rs): DPAPI, Windows Hello, random bytes, clipboard, file picker ----
+
+/// Seal `data` with DPAPI for this Windows user, with `entropy` (needed again to open it).
+pub fn protect(data: &[u8], entropy: &[u8]) -> Option<Vec<u8>> {
+    dpapi(data, entropy, true)
+}
+
+/// Open a DPAPI blob made by `protect` with the same entropy.
+pub fn unprotect(blob: &[u8], entropy: &[u8]) -> Option<Vec<u8>> {
+    dpapi(blob, entropy, false)
+}
+
+fn dpapi(data: &[u8], entropy: &[u8], seal: bool) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    let input = CRYPT_INTEGER_BLOB { cbData: u32::try_from(data.len()).ok()?, pbData: data.as_ptr() as *mut u8 };
+    let ent = CRYPT_INTEGER_BLOB { cbData: u32::try_from(entropy.len()).ok()?, pbData: entropy.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: the input blobs point at live slices for the call; the output is freed with LocalFree.
+    unsafe {
+        let r = if seal {
+            CryptProtectData(&input, windows::core::PCWSTR::null(), Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&input, None, Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        r.ok()?;
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        std::ptr::write_bytes(out.pbData, 0, out.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
+        Some(v)
+    }
+}
+
+/// Fill `buf` from the system's random source.
+pub fn random(buf: &mut [u8]) -> Option<()> {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    // SAFETY: the buffer is ours for the call.
+    unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().ok()
+}
+
+/// Windows Hello over `owner` with `text`. Ok(true) passed, Ok(false) cancelled or failed, Err(())
+/// Hello is not set up or not available. Waits for Ali, so never on the main thread.
+pub fn hello(owner: Option<isize>, text: &str) -> Result<bool, ()> {
+    use windows::core::HSTRING;
+    use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+    // SAFETY: COM set up for this thread first; the window handle is only passed on.
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let r = (|| -> Result<bool, ()> {
+            let avail = UserConsentVerifier::CheckAvailabilityAsync().map_err(|_| ())?.join().map_err(|_| ())?;
+            if avail != UserConsentVerifierAvailability::Available {
+                return Err(());
+            }
+            let interop = windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>().map_err(|_| ())?;
+            // The async type comes from the WinRT call of the same name, so Iron need not name it.
+            fn for_window<T: windows::core::Interface>(i: &IUserConsentVerifierInterop, h: HWND, m: &HSTRING, _: fn(&HSTRING) -> windows::core::Result<T>) -> windows::core::Result<T> {
+                // SAFETY: a plain COM call; the window handle is only passed on.
+                unsafe { i.RequestVerificationForWindowAsync::<T>(h, m) }
+            }
+            let op = for_window(&interop, HWND(owner.unwrap_or(0) as *mut _), &HSTRING::from(text), UserConsentVerifier::RequestVerificationAsync).map_err(|_| ())?;
+            Ok(op.join().map_err(|_| ())? == UserConsentVerificationResult::Verified)
+        })();
+        if init {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
+/// Put `text` on the clipboard, marked so Windows clipboard history and cloud sync skip it. Returns
+/// the clipboard's change number after the copy.
+pub fn clip_secret(text: &str) -> Option<u32> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the clipboard is opened and closed here; the memory handed to it belongs to it after.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let r = (|| -> Option<()> {
+            EmptyClipboard().ok()?;
+            let put = |fmt: u32, bytes: &[u8]| -> Option<()> {
+                let h: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).ok()?;
+                let p = GlobalLock(h) as *mut u8;
+                if p.is_null() {
+                    return None;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                let _ = GlobalUnlock(h);
+                SetClipboardData(fmt, Some(HANDLE(h.0))).ok().map(|_| ())
+            };
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            put(CF_UNICODETEXT, bytes)?;
+            // Documented markers: keep it out of clipboard history and cloud clipboard.
+            let zero = 0u32.to_ne_bytes();
+            for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] {
+                let f = RegisterClipboardFormatW(name);
+                if f != 0 {
+                    let _ = put(f, &zero);
+                }
+            }
+            Some(())
+        })();
+        let _ = CloseClipboard();
+        let seq = GetClipboardSequenceNumber();
+        let mut wide = wide;
+        wide.iter_mut().for_each(|c| *c = 0);
+        r.map(|()| seq)
+    }
+}
+
+/// Empty the clipboard if nothing changed it since `seq` (the copy Iron made).
+pub fn clip_clear_if(seq: u32) {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard};
+    // SAFETY: plain clipboard calls.
+    unsafe {
+        if GetClipboardSequenceNumber() != seq || OpenClipboard(None).is_err() {
+            return;
+        }
+        if GetClipboardSequenceNumber() == seq {
+            let _ = EmptyClipboard();
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// The Windows file picker for one file of type `pattern` ("*.csv"), opened at `at`. None if cancelled.
+pub fn choose_file(owner: Option<isize>, at: &Path, title: &str, kind: &str, pattern: &str) -> Option<std::path::PathBuf> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
+    // SAFETY: as choose_folder.
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let r = (|| -> Option<std::path::PathBuf> {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let o = d.GetOptions().ok()?;
+            d.SetOptions(o | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+            let _ = d.SetTitle(&HSTRING::from(title));
+            let (k, p) = (HSTRING::from(kind), HSTRING::from(pattern));
+            let spec = [COMDLG_FILTERSPEC { pszName: PCWSTR(k.as_ptr()), pszSpec: PCWSTR(p.as_ptr()) }];
+            let _ = d.SetFileTypes(&spec);
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(at.as_os_str()), None) {
+                let _ = d.SetFolder(&item);
+            }
+            d.Show(owner.map(|h| HWND(h as *mut _))).ok()?;
+            let item = d.GetResult().ok()?;
+            let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = OsString::from_wide(p.as_wide());
+            CoTaskMemFree(Some(p.0 as *const _));
+            Some(path.into())
+        })();
+        if init {
+            CoUninitialize();
+        }
+        r
+    }
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pw-delete"
+description = "Enables the pw_delete command without any pre-configured scope."
+commands.allow = ["pw_delete"]
+
+[[permission]]
+identifier = "deny-pw-delete"
+description = "Denies the pw_delete command without any pre-configured scope."
+commands.deny = ["pw_delete"]

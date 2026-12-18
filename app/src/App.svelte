@@ -13,6 +13,7 @@
   import HistoryView from './HistoryView.svelte';
   import SyncCheckView from './SyncCheckView.svelte';
   import ClearDataView from './ClearDataView.svelte';
+  import PasswordsView from './PasswordsView.svelte';
   import SettingsView from './SettingsView.svelte';
   import FindBar from './FindBar.svelte';
   import BookmarksView from './BookmarksView.svelte';
@@ -39,10 +40,10 @@
   let bookmarks: Bookmark[] = $state([]);
   // Sidebar: hidden by default. `pane` is the list it shows.
   let sidebar = $state(false);
-  let pane = $state<'bookmarks' | 'history' | 'claude' | 'claudeweb' | 'sync' | 'clear' | 'settings'>('bookmarks');
+  let pane = $state<'bookmarks' | 'history' | 'claude' | 'claudeweb' | 'sync' | 'clear' | 'settings' | 'passwords'>('bookmarks');
   // Claude (its toolbar button) and "Sync needs a check" (File > Sync) have no tab in the switch;
   // closing the sidebar ends them.
-  const solo = $derived(pane === 'claude' || pane === 'claudeweb' || pane === 'sync' || pane === 'clear' || pane === 'settings');
+  const solo = $derived(pane === 'claude' || pane === 'claudeweb' || pane === 'sync' || pane === 'clear' || pane === 'settings' || pane === 'passwords');
   $effect(() => {
     if (!sidebar && solo) pane = 'bookmarks';
   });
@@ -809,6 +810,7 @@
     const offFree = listen<boolean>('free-changed', (e) => (free = e.payload));
     invoke<{ bmbar: boolean; free: boolean }>('get_settings').then((s) => ((bmOn = s.bmbar), (free = s.free)), () => {});
     const offHistory = listen('show-history', () => openPane('history'));
+    const offPasswords = listen('show-passwords', () => openPane('passwords'));
     const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
     // View > Translate Page: Rust sends the fixed question. It goes through the same ask as the Ask button, so the page text stays in Rust's page part.
     const offTranslate = listen<string>('translate-page', (e) => {
@@ -893,6 +895,7 @@
       offBmPane.then((f) => f());
       offBmEdit.then((f) => f());
       offHistory.then((f) => f());
+      offPasswords.then((f) => f());
       offSidebar.then((f) => f());
       offTranslate.then((f) => f());
       offSync.then((f) => f());
@@ -1194,7 +1197,7 @@
 {#if sidebar}
   <aside in:fly={{ x: -sideW, duration: T(220), easing: quintOut }} out:fly={{ x: -sideW, duration: T(180), easing: quintOut }} style:top="{topInset}px" style:width="{sideW}px">
     {#if solo}
-      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : pane === 'clear' ? 'Clear Browsing Data' : pane === 'settings' ? 'Settings' : pane === 'claudeweb' ? 'Claude' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
+      <div class="head"><span>{pane === 'sync' ? 'Sync needs a check' : pane === 'clear' ? 'Clear Browsing Data' : pane === 'settings' ? 'Settings' : pane === 'passwords' ? 'Passwords' : pane === 'claudeweb' ? 'Claude' : 'Ask Claude'}</span><button class="ib" title="Close" aria-label="Close" onclick={() => (sidebar = false)}>{@render icon('M4.5 4.5l7 7M11.5 4.5l-7 7')}</button></div>
     {:else}
     <div class="seg" role="tablist" aria-label="Sidebar">
       <button role="tab" aria-selected={pane === 'bookmarks'} class:on={pane === 'bookmarks'} onclick={() => (pane = 'bookmarks')}>Bookmarks</button>
@@ -1209,6 +1212,8 @@
       <ClearDataView />
     {:else if pane === 'settings'}
       <SettingsView />
+    {:else if pane === 'passwords'}
+      <PasswordsView />
     {:else if pane === 'sync'}
       <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
     {:else if pane === 'claudeweb'}

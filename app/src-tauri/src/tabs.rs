@@ -972,6 +972,8 @@ pub fn seal_if_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool
             // write it where Claude reads. No seal and no fill: those pages load again first.
             #[cfg(target_os = "macos")]
             scripted.extend(fam.iter().map(|id| label(*id)).filter(|l| crate::mac::channel::is_scripted(l) && !crate::agent_tools::dev_control("fillscripted")));
+            #[cfg(windows)]
+            scripted.extend(fam.iter().map(|id| label(*id)).filter(|l| crate::wincap::is_scripted(l)));
             if !scripted.is_empty() {
                 return false;
             }
@@ -987,6 +989,8 @@ pub fn seal_if_same(app: &AppHandle, spot: &FillSpot, busy: Option<u32>) -> bool
     scripted.iter().for_each(|l| {
         crate::mac::channel::end_scripts(l);
     });
+    #[cfg(windows)]
+    scripted.iter().for_each(|l| crate::winview::end_scripts(l));
     after_seal(&sealed);
     same
 }

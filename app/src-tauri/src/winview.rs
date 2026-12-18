@@ -87,6 +87,7 @@ pub fn attach(app: &AppHandle, label: &str) {
                     install_dark(&label, t);
                 }
             });
+            crate::winpw::attach(&label);
         }
     });
 }
@@ -370,6 +371,9 @@ pub fn clear_all() {
 /// The tab is gone.
 pub fn forget(label: &str) {
     set_loading(label, false);
+    if let Some(id) = label.strip_prefix("tab-").and_then(|n| n.parse::<u32>().ok()) {
+        crate::winpw::forget(id);
+    }
     crate::wincap::gone(label);
     TABS.with(|m| {
         m.borrow_mut().remove(label);
@@ -720,6 +724,11 @@ fn script_find(v: &ICoreWebView2, label: String, text: String, backwards: bool, 
 static INPUT_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 static INPUT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Iron's app handle, once the input watch started (winpw.rs uses it from view events).
+pub fn app() -> Option<AppHandle> {
+    INPUT_APP.get().cloned()
+}
+
 /// Start watching real clicks and key presses. Once, at start.
 pub fn watch_input(app: &AppHandle) {
     use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, SetWindowsHookExW, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL};
@@ -804,6 +813,9 @@ fn gesture_at(hit: isize) {
     let _ = app.run_on_main_thread(move || {
         if aimed_at_page(&a, hit) {
             crate::downloads::record_gesture(&a, event, crate::wins::key());
+            if let Some(id) = crate::tabs::active_id(&a) {
+                crate::winpw::mark(id);
+            }
         }
     });
 }
@@ -831,6 +843,9 @@ fn pressed_at(hit: isize) {
     let a = app.clone();
     let _ = app.run_on_main_thread(move || {
         if aimed_at_page(&a, hit) {
+            if let Some(id) = crate::tabs::active_id(&a) {
+                crate::winpw::mark(id);
+            }
             let gen = crate::overlay::generation();
             std::thread::spawn(move || crate::overlay::page_pressed(&a, gen));
         }

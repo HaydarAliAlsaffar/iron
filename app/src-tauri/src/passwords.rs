@@ -101,6 +101,11 @@ pub fn code(s: &str) -> Result<Code, &'static str> {
 pub struct Secret(String);
 
 impl Secret {
+    /// Take a String as a secret (it is wiped when the Secret drops).
+    pub fn new(s: String) -> Self {
+        Secret(s)
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }

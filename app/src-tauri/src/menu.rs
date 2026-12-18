@@ -1394,21 +1394,21 @@ pub fn shield_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, 
 
 /// The latest key menu: (sequence number, tab id, origin it showed). Taken from the tab list in Rust
 /// when the menu opens, never sent by the chrome. A click from an older menu does nothing.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 static PW_POPUP: Mutex<Option<(u64, u32, String)>> = Mutex::new(None);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 static PW_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// "fill" or "lock" in a "pw:<seq>:<what>" id, if it is well formed and is for key menu `latest`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn pw_choice(id: &str, latest: u64) -> Option<&str> {
     let (seq, what) = id.strip_prefix("pw:")?.split_once(':')?;
-    (seq.parse::<u64>().ok()? == latest && matches!(what, "fill" | "lock")).then_some(what)
+    (seq.parse::<u64>().ok()? == latest && matches!(what, "fill" | "lock" | "strong")).then_some(what)
 }
 
 /// What the key menu is for: the active tab and its exact https origin, remembered as the latest
 /// key menu. Err (shown by the chrome) if the page gets no fill. (The selftest calls it too.)
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub fn pw_target(app: &AppHandle) -> Result<(u64, u32, String), String> {
     let snap = crate::tabs::snapshot(app);
     let t = snap.tabs.iter().find(|t| Some(t.id) == snap.active).ok_or(crate::tabs::FILL_NOT_HERE)?;
@@ -1441,6 +1441,36 @@ pub fn pw_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, x: f
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
 }
 
+/// The key menu on Windows (Iron's own vault, winpw.rs): the host, Fill Password, Suggest Strong
+/// Password, the product limit, then Passwords… (the list). Off an https page: only Passwords….
+#[cfg(windows)]
+pub fn pw_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, x: f64, y: f64) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("bad position".into());
+    }
+    let (win, _) = popup_win(app, slot)?;
+    let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
+    let e = |r: tauri::Result<MenuItem<Wry>>| r.map_err(|e| e.to_string());
+    let manage = e(MenuItem::with_id(app, PW_MANAGE, "Passwords\u{2026}", true, None::<&str>))?;
+    let menu = match pw_target(app) {
+        Ok((seq, _, origin)) => {
+            let host = origin.split_once("://").map_or("", |(_, h)| h);
+            let title = e(MenuItem::with_id(app, "pw:title", format!("Passwords for {host}"), false, None::<&str>))?;
+            let fill = e(MenuItem::with_id(app, format!("pw:{seq}:fill"), "Fill Password", true, None::<&str>))?;
+            let strong = e(MenuItem::with_id(app, format!("pw:{seq}:strong"), "Suggest Strong Password", true, None::<&str>))?;
+            let limit = e(MenuItem::with_id(app, "pw:limit", "The site can read what Iron fills.", false, None::<&str>))?;
+            let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+            Menu::with_items(app, &[&title, &fill, &strong, &limit, &sep, &manage]).map_err(|e| e.to_string())?
+        }
+        Err(_) => Menu::with_items(app, &[&manage]).map_err(|e| e.to_string())?,
+    };
+    menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
+}
+
+/// The key menu's Passwords… item (Windows): opens the Passwords pane.
+#[cfg(windows)]
+pub const PW_MANAGE: &str = "pw_manage";
+
 /// Inspect (Cmd+Alt+I): Iron has no inspector of its own. With Developer Tools on, say where Safari's is;
 /// off, say how to turn it on. A note only: it changes nothing.
 fn inspect_note(app: &AppHandle) -> Result<(), String> {
@@ -1462,6 +1492,24 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
     use crate::tabs;
     if crate::addrmenu::claims(id) {
         return crate::addrmenu::run(app, id);
+    }
+    #[cfg(windows)]
+    {
+        if id == PW_MANAGE {
+            crate::ipc_guard::emit_key(app, "show-passwords", ());
+            return Ok(());
+        }
+        if id.starts_with("pw:") {
+            // Only the latest key menu, for the tab and origin it showed (winpw.rs checks them again).
+            let latest = PW_POPUP.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some((seq, tab, origin)) = latest else { return Ok(()) };
+            match pw_choice(id, seq) {
+                Some("fill") => crate::winpw::start_fill(app, tab, origin),
+                Some("strong") => crate::winpw::start_strong(app, tab, origin),
+                _ => {}
+            }
+            return Ok(());
+        }
     }
     #[cfg(target_os = "macos")]
     {

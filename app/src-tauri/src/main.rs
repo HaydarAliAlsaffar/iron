@@ -69,6 +69,8 @@ mod wingif;
 mod winbrave;
 #[cfg(windows)]
 mod claudeweb;
+#[cfg(windows)]
+mod winpw;
 mod session;
 mod shield;
 mod siteinfo;
@@ -1211,12 +1213,12 @@ async fn pw_menu(webview: Webview, x: f64, y: f64) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
     // A gate: the key menu fills the front window's tab only, so only the front window's chrome opens it.
     let c = front_caller(&webview)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     return menu::pw_popup(webview.app_handle(), c, x, y);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (x, y, c);
-        Err("Not available on Windows yet.".into())
+        Err("Not available here.".into())
     }
 }
 
@@ -1228,10 +1230,15 @@ async fn pw_pick(webview: Webview, id: u64, index: u32) -> Result<(), String> {
     let by = front_caller(&webview)?;
     #[cfg(target_os = "macos")]
     return mac::fill::pick_answer_from(by, id, index as usize);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let _ = by;
+        winpw::pick_answer(id, Some(index as usize))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (id, index, by);
-        Err("Not available on Windows yet.".into())
+        Err("Not available here.".into())
     }
 }
 
@@ -1241,10 +1248,12 @@ async fn pw_pick_cancel(webview: Webview, id: u64) -> Result<(), String> {
     ipc_guard::guard_ui(&webview)?;
     #[cfg(target_os = "macos")]
     return mac::fill::pick_answer(id, None);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return winpw::pick_answer(id, None);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = id;
-        Err("Not available on Windows yet.".into())
+        Err("Not available here.".into())
     }
 }
 
@@ -1256,10 +1265,12 @@ async fn pw_save(webview: Webview, id: u64) -> Result<(), String> {
     front_caller(&webview)?;
     #[cfg(target_os = "macos")]
     return mac::save::answer(webview.app_handle(), id, true);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return winpw::answer(webview.app_handle(), id, true);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = id;
-        Err("Not available on Windows yet.".into())
+        Err("Not available here.".into())
     }
 }
 
@@ -1269,10 +1280,12 @@ async fn pw_save_no(webview: Webview, id: u64) -> Result<(), String> {
     ipc_guard::guard_ui(&webview)?;
     #[cfg(target_os = "macos")]
     return mac::save::answer(webview.app_handle(), id, false);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return winpw::answer(webview.app_handle(), id, false);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = id;
-        Err("Not available on Windows yet.".into())
+        Err("Not available here.".into())
     }
 }
 
@@ -1318,8 +1331,68 @@ async fn pw_status(webview: Webview) -> Result<bool, String> {
     ipc_guard::guard(&webview)?;
     #[cfg(target_os = "macos")]
     return Ok(mac::apw::is_paired());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return Ok(winpw::any());
+    #[cfg(not(any(target_os = "macos", windows)))]
     Ok(false)
+}
+
+/// The Passwords pane (Windows): every saved login's host and username, no password. Chrome only.
+#[tauri::command]
+async fn pw_list(webview: Webview) -> Result<serde_json::Value, String> {
+    ipc_guard::guard(&webview)?;
+    #[cfg(windows)]
+    return serde_json::to_value(winpw::list()).map_err(|e| e.to_string());
+    #[cfg(not(windows))]
+    Ok(serde_json::json!([]))
+}
+
+/// The Passwords pane's Copy: Windows Hello, then the password goes to the clipboard for 30 s.
+#[tauri::command]
+async fn pw_copy(webview: Webview, id: u64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    front_caller(&webview)?;
+    #[cfg(windows)]
+    {
+        let app = webview.app_handle().clone();
+        return tauri::async_runtime::spawn_blocking(move || winpw::copy(&app, id)).await.map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        Err("Not available here.".into())
+    }
+}
+
+/// The Passwords pane's Delete: Windows Hello, then the login goes.
+#[tauri::command]
+async fn pw_delete(webview: Webview, id: u64) -> Result<(), String> {
+    ipc_guard::guard(&webview)?;
+    front_caller(&webview)?;
+    #[cfg(windows)]
+    {
+        let app = webview.app_handle().clone();
+        return tauri::async_runtime::spawn_blocking(move || winpw::delete(&app, id)).await.map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        Err("Not available here.".into())
+    }
+}
+
+/// The Passwords pane's Import: a CSV file Ali picks. Answers what was imported (empty: cancelled).
+#[tauri::command]
+async fn pw_import(webview: Webview) -> Result<String, String> {
+    ipc_guard::guard(&webview)?;
+    front_caller(&webview)?;
+    #[cfg(windows)]
+    {
+        let app = webview.app_handle().clone();
+        return tauri::async_runtime::spawn_blocking(move || winpw::import(&app)).await.map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    Err("Not available here.".into())
 }
 
 /// "Lock passwords": stop the helper now (the key menu calls it from step 4). Chrome only.
@@ -1482,7 +1555,7 @@ fn main() {
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
             copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, address_list, address_save, address_delete, address_import_me, address_reset, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, claude_projects, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,
-            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
+            pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, pw_list, pw_copy, pw_delete, pw_import, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply
         ])
         .menu(menu::build);
@@ -1588,6 +1661,8 @@ fn main() {
             }
             // Before any tab exists, so the first page already has the dark script.
             dark::start(app.handle(), &dir);
+            #[cfg(windows)]
+            winpw::start(app.handle(), &dir);
             // Tab sleeping: off unless Ali turned it on (View > Sleep Background Tabs).
             #[cfg(target_os = "macos")]
             sleep::start(app.handle(), &dir);

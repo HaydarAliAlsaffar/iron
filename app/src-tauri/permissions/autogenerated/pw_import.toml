@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pw-import"
+description = "Enables the pw_import command without any pre-configured scope."
+commands.allow = ["pw_import"]
+
+[[permission]]
+identifier = "deny-pw-import"
+description = "Denies the pw_import command without any pre-configured scope."
+commands.deny = ["pw_import"]
