@@ -1342,5 +1342,17 @@ The same Rust core and Svelte UI run on Windows 11 in WebView2. Mac-only parts s
   \\?\ form so Windows changes no name, never follows a link or junction, and checks the new part's
   real parent is the held folder. Claude's path must be a disk path (C:\...) with no other colon (a
   colon after it names a hidden data stream). The picker and the alert are the Windows dialogs.
-- Not on Windows yet: hidden pages and borrowed sign-ins, Passwords (see SPIKES.md "Windows passwords"), Brave sign-ins, profiles other
+- winpw.rs: Passwords on Windows, Iron's own vault (Ali, 18/12/26: no iCloud). logins.json in the data
+  folder: the site's origin in clear, the username and password each sealed with DPAPI for Ali's
+  Windows account (the origin is mixed in, so a row moved to another site does not open). The key
+  button's menu: Fill Password, Suggest Strong Password, Passwords... Fill uses the Mac's fill.js in
+  the private world: probe and pin the field, a picker for several logins, Windows Hello, the same
+  tab checks and seal, then the write. Save: winpw_cap.js runs at document start in its own private
+  world and sends the typed login through a DevTools binding only that world has; Iron keeps it only
+  after a real press or Enter its input hook saw in that tab, then asks with the bar 2.5 s later
+  unless the page still shows a password field (a failed sign-in). Suggest Strong Password
+  (winpw_gen.js) fills the box and its confirm box with 20 random characters and saves at once for a
+  new username. The Passwords pane lists hosts and usernames; Copy (30 s, kept out of clipboard
+  history) and Delete ask Windows Hello; Import from CSV reads a Chrome, Brave, Edge or iCloud export.
+- Not on Windows yet: hidden pages and borrowed sign-ins, Brave sign-ins, profiles other
   than the first, cancel of a running download, and Iron's own error page (WebView2 shows its own).
