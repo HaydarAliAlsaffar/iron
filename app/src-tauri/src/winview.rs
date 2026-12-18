@@ -162,10 +162,12 @@ unsafe fn hook(app: &AppHandle, label: &str, view: &ICoreWebView2, env: ICoreWeb
 }
 
 /// The dispatcher: the frame runs the entry for "its host|its top host" (the same script as the Mac's).
+/// A mark on the document (one per entry) lets it run at most once per document, so `rebuild` can
+/// also run it on the page that is already loading.
 fn page_script(map: &BTreeMap<String, String>) -> String {
     let entries: Vec<String> = map.iter().map(|(k, body)| format!("{}:function(){{{body}\n}}", serde_json::to_string(k).unwrap_or_default())).collect();
     format!(
-        "(function(){{var m={{{}}};var t=location.hostname;if(window!==window.top){{var a=location.ancestorOrigins;if(!a||!a.length)return;try{{t=new URL(a[a.length-1]).hostname}}catch(e){{return}}}}var f=m[location.hostname+\"|\"+t];if(f)f();}})();",
+        "(function(){{var m={{{}}};var t=location.hostname;if(window!==window.top){{var a=location.ancestorOrigins;if(!a||!a.length)return;try{{t=new URL(a[a.length-1]).hostname}}catch(e){{return}}}}var k=location.hostname+\"|\"+t,f=m[k];if(!f)return;var s=Symbol.for('iron-shield'),d=document[s];if(!d){{d={{}};try{{Object.defineProperty(document,s,{{value:d}})}}catch(e){{return}}}}if(d[k])return;d[k]=1;f();}})();",
         entries.join(",")
     )
 }
@@ -182,6 +184,7 @@ fn rebuild(label: &str, t: &mut Tab) {
             return;
         }
         let js = HSTRING::from(page_script(&t.map));
+        let js_now = js.clone();
         let l = label.to_string();
         let view = t.view.clone();
         let _ = t.view.AddScriptToExecuteOnDocumentCreated(
@@ -190,7 +193,7 @@ fn rebuild(label: &str, t: &mut Tab) {
                 if r.is_err() {
                     return Ok(());
                 }
-                let stale = TABS.with(|m| match m.borrow_mut().get_mut(&l) {
+                let stale = TABS.with(|m| match m.try_borrow_mut().ok().as_mut().and_then(|m| m.get_mut(&l)) {
                     Some(t) if t.gen == gen => {
                         t.script = Some(id.clone());
                         false
@@ -199,6 +202,11 @@ fn rebuild(label: &str, t: &mut Tab) {
                 });
                 if stale {
                     let _ = view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                } else {
+                    // The add is only ready once this handler runs, so the page that started loading
+                    // meanwhile (the first YouTube page after another site) did not get it. Run it
+                    // there now; the per-document mark keeps a page from running an entry twice.
+                    let _ = view.ExecuteScript(&js_now, None);
                 }
                 Ok(())
             })),
