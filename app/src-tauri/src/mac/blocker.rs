@@ -115,6 +115,7 @@ pub fn new_config(label: &str, hidden: Option<(u64, u64)>) -> Option<Retained<WK
     // SAFETY: main thread; plain object creation and reads.
     unsafe {
         let config = WKWebViewConfiguration::new(mtm);
+        no_backspace_back(&config);
         if hidden.is_some_and(|(owner, gen)| !super::stores::make_hidden(&config, owner, gen)) {
             return None;
         }
@@ -126,6 +127,21 @@ pub fn new_config(label: &str, hidden: Option<(u64, u64)>) -> Option<Retained<WK
         }
         attach(&config, label, hidden, mtm);
         Some(config)
+    }
+}
+
+/// Backspace only deletes (Ali, 22/12/26): WebKit's private `_setBackspaceKeyNavigationEnabled:` is
+/// on by default and goes back a page outside a text field. Popups copy their opener's preferences.
+/// Back and forward stay on Cmd+Left/Right and Cmd+[/]. Probed on this Mac 22/12/26.
+fn no_backspace_back(config: &WKWebViewConfiguration) {
+    use objc2::runtime::{Bool, NSObjectProtocol};
+    // SAFETY: main thread; a plain getter on a configuration nobody has used yet.
+    let prefs = unsafe { config.preferences() };
+    if prefs.respondsToSelector(objc2::sel!(_setBackspaceKeyNavigationEnabled:)) {
+        // SAFETY: WKPreferences answers this selector (checked above); one BOOL, returns nothing.
+        unsafe {
+            let () = objc2::msg_send![&*prefs, _setBackspaceKeyNavigationEnabled: Bool::NO];
+        }
     }
 }
 

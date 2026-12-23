@@ -2256,7 +2256,7 @@ pub const IN_FRAME: &str = "Iron cannot see inside that frame or box, so it does
 /// plan's answer for cmd or alt with Left or Right outside a text field: keys go back or forward.
 const VIA_BACK: &str = "via back";
 const VIA_FORWARD: &str = "via forward";
-pub const NO_HISTORY_KEYS: &str = "Outside a text field Backspace goes back. Use navigate.";
+pub const NO_HISTORY_KEYS: &str = "Backspace only deletes, in a text field. To go back, use navigate.";
 pub const NO_DROP: &str = "Iron does not drop into a text field.";
 pub const KEYS_LOST: &str = "The page did not take the last key or click in time.";
 const KEYS_STOPPED: &str = "Iron stops after a key that can send a form, follow a link or go back or forward.";
