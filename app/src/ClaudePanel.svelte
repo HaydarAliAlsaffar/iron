@@ -10,8 +10,8 @@
   // what Claude remembers). New chat clears it. An empty chat's first message continues the chat used
   // last in this window (another tab's, maybe closed), with one line saying so; New chat starts clean.
   // "Let Claude act" (off each time the pane opens) picks agent mode for the next question: Claude
-  // gets Iron's agent tools instead of the page text, the tab is shared with it, and Iron asks before
-  // risky steps in its own confirm bar. Its run belongs to the task, not the page, so a tab switch or
+  // gets Iron's agent tools instead of the page text and can use every tab; nothing asks, and a
+  // payment stops so Claude asks in this chat (23/12/26). Its run belongs to the task, not the page, so a tab switch or
   // a new page does not stop or clear it. Agent mode needs the switch on every time (a / command
   // in Ask mode gets told to turn it on). With act on, a project picker loads a DevVault project's memory.
   // Each tab has its own sidebar and chat (01/12/26). `owner` is the tab whose chat this pane shows:
@@ -22,7 +22,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { task, chats, ask as send, stop, sync, newChat, carry } from './claudeTask.svelte';
 
-  let { tab, free, owner, url, doc, title, onswitch }: { tab: number | null; free: boolean; owner: number; url: string; doc: number; title: string; onswitch: () => void } = $props();
+  let { tab, owner, url, doc, title, onswitch }: { tab: number | null; owner: number; url: string; doc: number; title: string; onswitch: () => void } = $props();
   const c = $derived(chats[owner]);
   // The run is this chat's, or another tab's.
   const elsewhere = $derived(task.busy && task.owner !== null && task.owner !== owner);
@@ -62,7 +62,6 @@
 </script>
 
 <div class="pane claude">
-  {#if free}<p class="note free" role="status">Claude acts without asking. Purchases and sends Iron can spot still ask.</p>{/if}
   <div class="log" bind:this={log} onscroll={() => log && (pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 24)} aria-live="polite" aria-busy={mine}>
     {#if c.from}<p class="note">Continues your chat in {c.from}.</p>{/if}
     {#each c.history as t}

@@ -135,12 +135,8 @@ pub const PROFILE_USE: &str = "profile_use:";
 pub const PROFILE_NEW: &str = "profile_new";
 pub const PROFILE_DELETE: &str = "profile_del:";
 pub const UPLOAD_MENU: &str = "upload_menu";
-/// Agent > Always Allowed Sites (grants.rs). Filled by `sync_always`.
-const ALWAYS_MENU: &str = "agent_always_menu";
 pub const UPLOAD_ADD: &str = "upload_add";
 pub const UPLOAD_REMOVE: &str = "upload_rm:";
-/// Agent > Upload Folders > Upload Without Asking > <folder> (a check item; Ali's click flips it).
-pub const UPLOAD_AUTO: &str = "upload_auto:";
 /// History > Allowed App Links (applinks.rs). Filled by `sync_app_links`.
 #[cfg(target_os = "macos")]
 const APPLINK_MENU: &str = "applink_menu";
@@ -225,25 +221,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         view.append(&CheckMenuItem::with_id(app, ASK_SAVE, "Ask Where to Save Each File", true, crate::downloads::ask_on(), None::<&str>)?)?;
         view.append(&CheckMenuItem::with_id(app, WEB_SUGGEST, "Search Suggestions", true, crate::websuggest::is_on(), None::<&str>)?)?;
     }
-    // Off at every launch. "Stop Claude" is the kill switch.
-    let agent = Submenu::with_items(
-        app,
-        "Agent",
-        true,
-        &[
-            &CheckMenuItem::with_id(app, crate::agent::MENU_ON, "Let Claude Control Iron", true, crate::agent::is_on(), None::<&str>)?,
-            // Saved. No shortcut, so only Ali's click reaches it (no command or tool can).
-            &CheckMenuItem::with_id(app, crate::grants::ANYSITE_MENU, "Let Claude Visit Any Site", !crate::grants::full(), crate::grants::anysite(), None::<&str>)?,
-            // Never saved (off at every launch), no shortcut. Turning it on needs Touch ID too (`full_click`).
-            &CheckMenuItem::with_id(app, crate::grants::FULL_MENU, "Let Claude Act Without Asking", true, crate::grants::full(), None::<&str>)?,
-            &MenuItem::with_id(app, crate::agent::MENU_STOP, "Stop Claude", true, None::<&str>)?,
-        ],
-    )?;
+    // The agent server runs while Iron runs (no switch, 23/12/26). "Stop Claude" is the kill switch.
+    let agent = Submenu::with_items(app, "Agent", true, &[&MenuItem::with_id(app, crate::agent::MENU_STOP, "Stop Claude", true, None::<&str>)?])?;
     #[cfg(target_os = "macos")]
     {
         agent.append(&sep()?)?;
         agent.append(&Submenu::with_id(app, UPLOAD_MENU, "Upload Folders", true)?)?;
-        agent.append(&Submenu::with_id(app, ALWAYS_MENU, "Always Allowed Sites", true)?)?;
     }
     // The WINDOW_SUBMENU_ID makes Tauri tell AppKit this is the Window menu, so macOS adds Fill, Center,
     // Move & Resize, Tile and the list of open windows by itself. Zoom is performZoom: (same as the green button).
@@ -321,82 +304,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &window,
         ],
     )
-}
-
-/// Put the Agent switches' check marks in step: Let Claude Visit Any Site (checked and greyed out
-/// while Let Claude Act Without Asking is on, which includes it) and Act Without Asking. Marks only:
-/// it also runs at start-up on the main thread, so it never emits.
-pub fn sync_anysite(app: &AppHandle) {
-    if let Some(c) = check_item(app, crate::grants::ANYSITE_MENU) {
-        let _ = c.set_checked(crate::grants::anysite());
-        let _ = c.set_enabled(!crate::grants::full());
-    }
-    if let Some(c) = check_item(app, crate::grants::FULL_MENU) {
-        let _ = c.set_checked(crate::grants::full());
-    }
-}
-
-/// Clicks on Let Claude Act Without Asking. A Touch ID yes turns it on only if no later click came;
-/// the count and every change of the switch are under this one lock.
-static FULL_CLICKS: Mutex<u64> = Mutex::new(0);
-
-/// A click on Let Claude Act Without Asking, asking for `want` (its mark has already flipped). The
-/// mark goes back to the real state at once. On needs Touch ID first, on a thread of its own (the
-/// sheet can wait 90 s); off needs none. A missing or failed Touch ID leaves it off (fail closed).
-pub fn full_click(app: &AppHandle, want: bool) -> std::thread::JoinHandle<()> {
-    // Off goes here, before anything else (on the main thread for a menu click), so it cannot land
-    // between an action's last look and its send. The count also voids a Touch ID still open.
-    let (n, was) = {
-        let mut g = FULL_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
-        *g += 1;
-        let was = crate::grants::full();
-        if !want {
-            crate::grants::set_full(false);
-        }
-        (*g, was)
-    };
-    if let Some(c) = check_item(app, crate::grants::FULL_MENU) {
-        let _ = c.set_checked(crate::grants::full());
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        // Off while already off (Stop with the switch off): nothing to tell or log.
-        if !want && !was {
-            return;
-        }
-        let yes = !want || full_touch_id();
-        let r = {
-            let g = FULL_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
-            match (want, yes, *g == n) {
-                (false, ..) => Ok(()),
-                (true, true, true) => {
-                    crate::grants::set_full(true);
-                    Ok(())
-                }
-                (true, false, _) => Err("Touch ID did not confirm.".into()),
-                (true, true, false) => Err("a later click came first.".into()),
-            }
-        };
-        sync_anysite(&app);
-        // The pill, the sidebar line and the Settings row (this thread is never the main one).
-        emit_chromes(&app, "free-changed", crate::grants::full());
-        changed(&app);
-        let what = match (&r, crate::grants::full()) {
-            (Ok(()), true) => "turned on Let Claude Act Without Asking",
-            (Ok(()), false) => "turned off Let Claude Act Without Asking",
-            (Err(_), _) => "did not turn on Let Claude Act Without Asking",
-        };
-        crate::agent_tools::note(what, "", r.as_ref().err().map_or("", String::as_str));
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn full_touch_id() -> bool {
-    crate::mac::auth::touch_id_full().is_ok()
-}
-#[cfg(not(target_os = "macos"))]
-fn full_touch_id() -> bool {
-    false // shortcut: no Touch ID off the Mac, so the switch cannot turn on there
 }
 
 /// Tabs > Move Tab to New Window (multi-window P2a).
@@ -639,12 +546,6 @@ pub fn sync_uploads(app: &AppHandle) {
         }
         sub.append(&PredefinedMenuItem::separator(app)?)?;
         sub.append(&MenuItem::with_id(app, UPLOAD_ADD, "Add Upload Folder\u{2026}", true, None::<&str>)?)?;
-        let auto: Vec<CheckMenuItem<Wry>> = saved
-            .iter()
-            .map(|s| CheckMenuItem::with_id(app, format!("{UPLOAD_AUTO}{}", s.dir.to_string_lossy()), crate::upload::shown(&s.dir), true, s.auto, None::<&str>))
-            .collect::<tauri::Result<_>>()?;
-        let refs: Vec<&dyn IsMenuItem<Wry>> = auto.iter().map(|i| i as &dyn IsMenuItem<Wry>).collect();
-        sub.append(&Submenu::with_items(app, "Upload Without Asking", !auto.is_empty(), &refs)?)?;
         let rm: Vec<MenuItem<Wry>> = list
             .iter()
             .map(|dir| MenuItem::with_id(app, format!("{UPLOAD_REMOVE}{}", dir.to_string_lossy()), crate::upload::shown(dir), true, None::<&str>))
@@ -655,30 +556,6 @@ pub fn sync_uploads(app: &AppHandle) {
     };
     if let Err(e) = fill() {
         eprintln!("menu: upload folders: {e}");
-    }
-}
-
-/// Fill Agent > Always Allowed Sites: one item per Always allow; a click removes it (grants.rs).
-#[cfg(target_os = "macos")]
-pub fn sync_always(app: &AppHandle) {
-    let Some(sub) = app.menu().and_then(|m| m.items().ok()).and_then(|items| items.iter().find_map(|k| k.as_submenu()?.get(ALWAYS_MENU)?.as_submenu().cloned())) else { return };
-    let fill = || -> tauri::Result<()> {
-        for old in sub.items()? {
-            sub.remove(&old)?;
-        }
-        let list = app.state::<crate::db::Db>().run(crate::grants::always_list).unwrap_or_default();
-        if list.is_empty() {
-            sub.append(&MenuItem::new(app, "None yet", false, None::<&str>)?)?;
-        } else {
-            sub.append(&MenuItem::new(app, "Click a site to remove it", false, None::<&str>)?)?;
-        }
-        for key in &list {
-            sub.append(&MenuItem::with_id(app, format!("{}{key}", crate::grants::ALWAYS_REMOVE), crate::grants::display_key(key), true, None::<&str>)?)?;
-        }
-        Ok(())
-    };
-    if let Err(e) = fill() {
-        eprintln!("menu: always allowed sites: {e}");
     }
 }
 
@@ -769,21 +646,10 @@ pub fn on_event(app: &AppHandle, event: MenuEvent) {
     // The kill switch runs right here, so a busy queue can never hold it up. It never blocks, and
     // menu calls on the main thread run inline.
     if id == crate::agent::MENU_STOP {
-        crate::agent::kill(app);
+        crate::agent::user_stop(app);
         return;
     }
-    // The agent toggle carries what the click asks for (the native item has already flipped itself)
-    // and the Stop count now, so a toggle still queued when a Stop comes can never restart the server.
-    let queued = if id == crate::agent::MENU_ON {
-        let want = check_item(app, crate::agent::MENU_ON).and_then(|c| c.is_checked().ok()).unwrap_or(false);
-        format!("{}:{}:{}", crate::agent::MENU_ON, u8::from(want), crate::agent::stops())
-    } else if id == crate::grants::ANYSITE_MENU {
-        // The same for Let Claude Visit Any Site: what the click asks for, read from the mark now.
-        let want = check_item(app, id).and_then(|c| c.is_checked().ok()).unwrap_or(false);
-        format!("{id}:{}", u8::from(want))
-    } else {
-        id.to_string()
-    };
+    let queued = id.to_string();
     let tx = QUEUE.get_or_init(|| {
         let (tx, rx) = sync_channel::<String>(QUEUE_MAX);
         let app = app.clone();
@@ -806,12 +672,6 @@ pub fn on_event(app: &AppHandle, event: MenuEvent) {
 /// Menu items that run right here instead of through the queue, so a busy or stuck queue can never
 /// swallow them. True if `id` was one. (The selftest calls this with the real ids.)
 pub fn direct(app: &AppHandle, id: &str) -> bool {
-    // Let Claude Act Without Asking: Touch ID waits for Ali, so never on the queue's worker.
-    if id == crate::grants::FULL_MENU {
-        let want = check_item(app, id).and_then(|c| c.is_checked().ok()).unwrap_or(false);
-        drop(full_click(app, want));
-        return true;
-    }
     // Import from Brave starts its own thread at once and never blocks the main thread.
     #[cfg(target_os = "macos")]
     if id == crate::brave::MENU_ID {
@@ -856,16 +716,9 @@ pub fn direct(app: &AppHandle, id: &str) -> bool {
     }
     // Agent > Upload Folders: an open panel and alerts that wait for Ali, so a thread of its own.
     #[cfg(target_os = "macos")]
-    if id == UPLOAD_ADD || id.starts_with(UPLOAD_REMOVE) || id.starts_with(UPLOAD_AUTO) {
+    if id == UPLOAD_ADD || id.starts_with(UPLOAD_REMOVE) {
         let (app, id) = (app.clone(), id.to_string());
         std::thread::spawn(move || crate::upload::on_menu(&app, &id));
-        return true;
-    }
-    // Agent > Always Allowed Sites: a database write, off the main thread.
-    #[cfg(target_os = "macos")]
-    if id.starts_with(crate::grants::ALWAYS_REMOVE) {
-        let (app, id) = (app.clone(), id.to_string());
-        std::thread::spawn(move || crate::grants::on_menu(&app, &id));
         return true;
     }
     // History > Allowed App Links: a database write, off the main thread.
@@ -927,36 +780,11 @@ fn dark_choice(id: &str, latest: u64) -> Option<bool> {
     }
 }
 
-/// (wanted state, Stop count at the click) from the rest of an "agent_menu_on:<0|1>:<stops>" id.
-fn agent_choice(rest: &str) -> Option<(bool, u64)> {
-    let (want, seen) = rest.split_once(':')?;
-    let want = match want {
-        "1" => true,
-        "0" => false,
-        _ => return None,
-    };
-    Some((want, seen.parse().ok()?))
-}
-
 /// The latest tab popup: (sequence number, tab id). Like the shield popup: the item id carries the
 /// sequence number, so a click queued from an older popup never applies to a newer one.
 static TAB_POPUP: Mutex<Option<(u64, u32)>> = Mutex::new(None);
 static TAB_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// (tab, share on or off) in a "share:<seq>:<tab>:<on|off>" id, if it is well formed and is for popup `latest`.
-fn share_choice(id: &str, latest: u64) -> Option<(u32, bool)> {
-    let mut p = id.strip_prefix("share:")?.split(':');
-    let (seq, tab, to) = (p.next()?, p.next()?, p.next()?);
-    if p.next().is_some() || seq.parse::<u64>().ok()? != latest {
-        return None;
-    }
-    let on = match to {
-        "on" => true,
-        "off" => false,
-        _ => return None,
-    };
-    Some((tab.parse().ok()?, on))
-}
 
 /// The tab and action in a "tabact:<seq>:<tab>:<action>" id, if it is well formed, for popup `latest`
 /// and the action is one of the known ones.
@@ -969,7 +797,7 @@ fn tabact_choice(id: &str, latest: u64) -> Option<(u32, &str)> {
     Some((tab.parse().ok()?, action))
 }
 
-/// Pop up the menu of tab `id` at (x, y) logical px in the main window: pin, duplicate, share with Claude,
+/// Pop up the menu of tab `id` at (x, y) logical px in the main window: pin, duplicate, move, mute,
 /// reload all, close others, close to the right. The ids say what each does, made in Rust from the tab
 /// list, never taken from the chrome.
 pub fn tab_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, id: u32, x: f64, y: f64) -> Result<(), String> {
@@ -980,8 +808,6 @@ pub fn tab_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, id:
     let size = win.inner_size().map_err(|e| e.to_string())?.to_logical::<f64>(win.scale_factor().map_err(|e| e.to_string())?);
     let tab = crate::tabs::snapshot(app).tabs.into_iter().find(|t| t.id == id).ok_or("no such tab")?;
     let seq = TAB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let (to, text) = if tab.agent { ("off", "Stop Sharing with Claude") } else { ("on", "Share with Claude") };
-    let item = MenuItem::with_id(app, format!("share:{seq}:{id}:{to}"), text, !tab.home && !tab.lazy, None::<&str>).map_err(|e| e.to_string())?;
     // The other items name what they do in the id too (`tabact:<seq>:<tab>:<action>`).
     let act = |action: &str, text: &str, on: bool| MenuItem::with_id(app, format!("tabact:{seq}:{id}:{action}"), text, on, None::<&str>).map_err(|e| e.to_string());
     let pin = act(if tab.pinned { "unpin" } else { "pin" }, if tab.pinned { "Unpin Tab" } else { "Pin Tab" }, true)?;
@@ -997,10 +823,9 @@ pub fn tab_popup(app: &AppHandle, slot: impl Into<crate::ipc_guard::Caller>, id:
     let others = act("close_others", "Close Other Tabs", true)?;
     let right = act("close_right", "Close Tabs to the Right", true)?;
     let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
-    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&pin];
     items.extend(mute.as_ref().map(|m| m as &dyn IsMenuItem<Wry>));
-    items.extend([&dup as &dyn IsMenuItem<Wry>, &to_win, &sep, &item, &sep2, &reload, &others, &right]);
+    items.extend([&dup as &dyn IsMenuItem<Wry>, &to_win, &sep, &reload, &others, &right]);
     let menu = Menu::with_items(app, &items).map_err(|e| e.to_string())?;
     *TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, id));
     menu.popup_at(win, LogicalPosition::new(x.clamp(0.0, size.width), y.clamp(0.0, size.height))).map_err(|e| e.to_string())
@@ -1474,10 +1299,6 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             return Ok(());
         }
     }
-    if let Some(rest) = id.strip_prefix(crate::agent::MENU_ON).and_then(|r| r.strip_prefix(':')) {
-        let Some((want, seen)) = agent_choice(rest) else { return Ok(()) };
-        return crate::agent::set(app, want, seen).map(|_| ());
-    }
     if id.starts_with("tabact:") {
         // Only the latest popup, and only for the tab it was opened on.
         let latest = TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1492,21 +1313,6 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
                 "new_window" => tabs::move_to_new_window(app, tab).map(|_| ()),
                 _ => tabs::close_many(app, tab, true).map(|_| ()),
             },
-            _ => Ok(()),
-        };
-    }
-    if id.starts_with("share:") {
-        // Only the latest popup, and only for the tab it was opened on.
-        let latest = TAB_POPUP.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some((seq, popup_tab)) = latest else { return Ok(()) };
-        return match share_choice(id, seq) {
-            Some((tab, on)) if tab == popup_tab => {
-                let r = tabs::share(app, tab, on);
-                if r.is_ok() {
-                    crate::agent_tools::note(if on { "shared a tab" } else { "stopped sharing a tab" }, "", &format!("tab {tab}"));
-                }
-                r
-            }
             _ => Ok(()),
         };
     }
@@ -1531,17 +1337,6 @@ pub fn run(app: &AppHandle, id: &str) -> Result<(), String> {
             return Ok(());
         }
         return crate::shield::set_site_mode(app, &host, mode.unwrap_or("full"));
-    }
-    if let Some(want) = id.strip_prefix(crate::grants::ANYSITE_MENU).and_then(|r| r.strip_prefix(':')) {
-        let on = match want {
-            "1" => true,
-            "0" => false,
-            _ => return Ok(()),
-        };
-        let r = crate::grants::set_anysite(app, on);
-        sync_anysite(app);
-        crate::agent_tools::note(if crate::grants::anysite() { "turned on Let Claude Visit Any Site" } else { "turned off Let Claude Visit Any Site" }, "", "");
-        return r;
     }
     if id.starts_with(HIST_OPEN) || id.starts_with(HIST_REOPEN) {
         return hist_click(app, id);
@@ -1783,7 +1578,7 @@ pub fn preferred_language() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_choice, bm_take, Caller, BM_POPUP, fctx_take, fold_take, FoldPick, FCTX_POPUP, FOLD_POPUP, dark_choice, hist_choice, hist_label, log_choice, pw_choice, share_choice, shield_choice, tabact_choice, SHORTCUTS};
+    use super::{bm_take, Caller, BM_POPUP, fctx_take, fold_take, FoldPick, FCTX_POPUP, FOLD_POPUP, dark_choice, hist_choice, hist_label, log_choice, pw_choice, shield_choice, tabact_choice, SHORTCUTS};
 
     #[test]
     fn history_labels_and_ids() {
@@ -1824,31 +1619,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_ids_are_checked() {
-        assert_eq!(agent_choice("1:7"), Some((true, 7)));
-        assert_eq!(agent_choice("0:0"), Some((false, 0)));
-        for bad in ["", "1", "1:", "2:7", "1:x", "1:-1", ":7", "1:7:8"] {
-            assert_eq!(agent_choice(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
     fn dark_ids_are_checked() {
         assert_eq!(dark_choice("dark:7:on", 7), Some(true));
         assert_eq!(dark_choice("dark:7:off", 7), Some(false));
         assert_eq!(dark_choice("dark:6:on", 7), None); // stale popup
         for bad in ["dark:7:maybe", "dark:7", "dark:x:on", "dark::on", "shield:7:on", "dark_pages", ""] {
             assert_eq!(dark_choice(bad, 7), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn share_ids_are_checked() {
-        assert_eq!(share_choice("share:7:3:on", 7), Some((3, true)));
-        assert_eq!(share_choice("share:7:3:off", 7), Some((3, false)));
-        assert_eq!(share_choice("share:6:3:on", 7), None); // stale popup
-        for bad in ["share:7:3", "share:7:3:maybe", "share:7:x:on", "share:7::on", "share:7:3:on:1", "share:x:3:on", "share:7:-1:on", "shield:7:3:on", ""] {
-            assert_eq!(share_choice(bad, 7), None, "{bad}");
         }
     }
 

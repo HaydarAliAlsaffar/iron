@@ -467,6 +467,18 @@
     for (var j = 0; j < r.length && j < 5000 && out.length < 20; j++) add(hostOf(r[j].name));
     return out;
   }
+  // The payment provider hosts (A.pay) of the page's visible frames (round 3): a card or wallet box
+  // the user can see. Rust keeps only card-box providers.
+  function payFrames() {
+    var pay = A.pay || [], out = [];
+    var f = document.querySelectorAll("iframe[src],frame[src]");
+    for (var i = 0; i < f.length && i < 500 && out.length < 10; i++) {
+      var h = hostOf(f[i].getAttribute("src")), r = f[i].getBoundingClientRect();
+      if (!h || r.width < 20 || r.height < 10) continue;
+      for (var k = 0; k < pay.length; k++) if (h === pay[k] || h.slice(-pay[k].length - 1) === "." + pay[k]) { out.push(W(h, 100)); break; }
+    }
+    return out;
+  }
   function filled(el) {
     var t = el.localName;
     if (t === "input") return /^(checkbox|radio)$/.test(el.type) ? el.checked : !/^(button|submit|reset|image|hidden|file)$/.test(el.type) && el.value !== "";
@@ -738,7 +750,7 @@
       editable: t === "textarea" || ce, field: t === "select" || (t === "input" && !/^(button|submit|reset|image)$/.test(el.type)) || t === "textarea" || ce,
       submit: submit, in_form: !!form, action: action, method: method, override_method: W(over, 20), submitter: sub,
       fields: fields, hidden: hid, more: more, compose: compose, nearby: box ? textOf(box, 2000) : "",
-      hosts: pageHosts(), apple_pay: applePay(), page_fields: pf,
+      hosts: pageHosts(), pay_frames: payFrames(), apple_pay: applePay(), page_fields: pf,
     };
   }
   var APPLE_PAY = "apple-pay-button,.apple-pay-button,[class*=apple-pay],[data-apple-pay]";

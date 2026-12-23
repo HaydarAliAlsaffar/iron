@@ -1,12 +1,11 @@
-// The agent server (Phase 3 step 1): how Claude Code talks to Iron. It is off at every launch.
-// On, it listens on a private Unix socket, `<data folder>/agent.sock`, and speaks MCP: one JSON-RPC
+// The agent server (Phase 3 step 1): how Claude Code talks to Iron. It starts with Iron and has no
+// switch (Ali, 23/12/26: no approvals and no setting). It listens on a private Unix socket, `<data folder>/agent.sock`, and speaks MCP: one JSON-RPC
 // message per line. Claude Code reaches it through `/usr/bin/nc -U <socket>` (spike 09).
 //
 // Who can connect: the data folder is 0700 and the socket 0600, and every connection's peer must be
 // our own user (getpeereid). Web pages cannot reach a Unix socket at all.
 // The sidebar job (step 7) has its own socket in its own private folder, made by `open_sidebar`
-// for one `claude` job and gone with it. The global switch does not gate it (Ali's click in the
-// sidebar is the consent); grants, confirms and Stop still apply. Each call carries a stop mark
+// for one `claude` job and gone with it. Stop applies to both. Each call carries a stop mark
 // (`mark`): the Stop count, and for a sidebar call its job number, so the end of that job stops its
 // calls too (`stopped`).
 // Bounds: 2 outside connections (plus 1 for the sidebar job's own socket; when both are taken
@@ -15,7 +14,8 @@
 // lines in a row, and one call at a time (each connection has one thread that reads, answers, then
 // reads again). An idle connection with nothing half sent may wait as long as it likes.
 // Stop (the kill switch) never waits: it shuts every socket down, which wakes any thread blocked on
-// it, and removes the socket file. No thread is ever joined.
+// it, and removes the socket file. No thread is ever joined. After the user's Stop the server comes
+// back for new connections (`user_stop`), so Stop is never an off switch.
 //
 // shortcut: Unix only (std's UnixListener). Windows needs a named pipe when Phase 2c starts.
 use crate::bucket::Bucket;
@@ -60,13 +60,12 @@ const FULL_WRITE: Duration = Duration::from_millis(100);
 /// MCP versions Iron knows, newest first. Claude Code 2.1.331 asks for 2025-11-25.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub const MENU_ON: &str = "agent_menu_on";
 pub const MENU_STOP: &str = "agent_menu_stop";
 
 // Iron's own fixed sentences. Errors never name a path or echo the request.
 const START_FAILED: &str = "Could not turn on the agent server.";
 const PATH_TOO_LONG: &str = "The agent socket path is too long.";
-const STOPPED: &str = "Claude was stopped, so the agent stays off.";
+const STOPPED: &str = "Claude was stopped, so the agent server did not start.";
 const FULL: &str = "Iron already has 2 agent connections.";
 
 /// Server threads still running (the listener and one per connection). Read by the selftest.
@@ -193,47 +192,46 @@ pub fn stops() -> u64 {
     mark(0)
 }
 
-// ---- the switch ----
+// ---- launch and Stop ----
 
-/// The switch from the chrome or the menu. `seen` is `stops()` when the user asked. Off is the kill switch.
-pub fn set(app: &AppHandle, on: bool, seen: u64) -> Result<Status, String> {
-    let r = if on {
-        // Tabs shared while the agent was off are frozen before the socket opens, then each goes
-        // through the share decision once it is on.
-        let fresh = (!is_on()).then(|| crate::tabs::freeze_shared(app)).unwrap_or_default();
-        let r = start_if(&app.state::<crate::db::DataDir>().0, seen);
-        if r.is_ok() {
-            for (id, url, nav, freeze) in fresh {
-                crate::agent_tools::shared(app, id, &url, nav, freeze, stops());
-            }
-        } else {
-            crate::tabs::start_failed(app);
-        }
-        r
-    } else {
-        kill(app);
-        Ok(())
-    };
-    sync_menu(app);
-    r.map(|()| status())
+/// Set when Iron started the server at launch (not in hidden test runs): only then does the user's
+/// Stop bring it back.
+static AT_LAUNCH: AtomicBool = AtomicBool::new(false);
+
+/// Selftest: act as a normal run (or not) for `user_stop`.
+#[cfg(feature = "selftest")]
+pub fn set_at_launch(on: bool) {
+    AT_LAUNCH.store(on, Ordering::SeqCst);
 }
 
-/// The kill switch: "Stop Claude", `agent_stop`, or the switch off. Never blocks.
+/// Start the server with Iron (a normal run). A failure is logged and Iron goes on without it.
+pub fn launch(dir: &Path) {
+    AT_LAUNCH.store(true, Ordering::SeqCst);
+    let _ = start_if(dir, stops());
+}
+
+/// The user's Stop ("Stop Claude", the chrome's Stop button): the kill switch, then the server comes
+/// back for new connections on its own thread (Stop never blocks). Every call and connection from
+/// before the Stop stays stopped: they carry the old stop mark.
+pub fn user_stop(app: &AppHandle) {
+    kill(app);
+    if !AT_LAUNCH.load(Ordering::SeqCst) {
+        return;
+    }
+    let (dir, seen) = (app.state::<crate::db::DataDir>().0.clone(), stops());
+    let _ = std::thread::Builder::new().name("agent-restart".into()).spawn(move || {
+        let _ = start_if(&dir, seen);
+    });
+}
+
+/// The kill switch under `user_stop`. Never blocks.
 pub fn kill(app: &AppHandle) {
-    // Let Claude Act Without Asking goes off with Stop and the agent switch (round 2).
-    drop(crate::menu::full_click(app, false));
     stop();
     crate::claude::cancel();
+    // Every payment stop and allowance goes: Stop is never an answer to one.
+    crate::paystop::clear();
     // Claude's tabs become normal tabs again (never blocks: no tab operation lock).
     crate::tabs::clear_agent(app);
-    sync_menu(app);
-}
-
-/// Put the menu's check mark in step with the real state (a native check item flips itself on click).
-pub fn sync_menu(app: &AppHandle) {
-    if let Some(c) = crate::menu::check_item(app, MENU_ON) {
-        let _ = c.set_checked(is_on());
-    }
 }
 
 /// A failure: the fixed sentence for the caller, and the detail for the private log.
@@ -497,7 +495,7 @@ fn start_one(dir: &Path, seen: u64) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Deny every waiting confirm, shut every connection, remove our socket, and let the threads end on
+/// Shut every connection, remove our socket, and let the threads end on
 /// their own. STOPS goes up before the lock, so a start still binding sees it. Under the lock only quick calls run (shutdown,
 /// lstat, unlink), and no start can publish in between. True if it was on.
 pub fn stop() -> bool {
@@ -508,9 +506,6 @@ pub fn stop() -> bool {
         crate::hidden::retire_all();
     });
     input_barrier();
-    // Waiting confirms are a no at once (a wait never blocks on a socket, so shutdown cannot wake
-    // it), "this session" grants end and Always grants being written are revoked, in one section.
-    crate::confirm::deny_all();
     let mut g = live();
     let Some(l) = g.take() else { return false };
     l.stop.store(true, Ordering::SeqCst);
@@ -812,8 +807,7 @@ fn open_side(dir: &Path, path: &Path, job: u64) -> Result<PathBuf, Fail> {
     Ok(path.to_path_buf())
 }
 
-/// The sidebar job `job` ended (or is ending): its calls are stopped from now on, and waiting
-/// confirms wake to see it. Never blocks (claude.rs calls it under its job lock).
+/// The sidebar job `job` ended (or is ending): its calls are stopped from now on. Never blocks (claude.rs calls it under its job lock).
 pub fn side_ended(job: u64) {
     // Under the session lock too: no grant of this job lands after its end. Its hidden pages' stores
     // are retired in the same step, first (hidden.rs).
@@ -824,7 +818,6 @@ pub fn side_ended(job: u64) {
         }
     });
     input_barrier();
-    crate::confirm::wake();
     if job != 0 {
         crate::agent_tools::forget_owner(job, 0);
     }

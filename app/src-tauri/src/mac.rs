@@ -525,6 +525,18 @@ fn note_press(e: &objc2_app_kit::NSEvent, middle: bool) {
     *PAGE_PRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), view, kind));
 }
 
+/// Did Ali himself press in view `view` after `since` and in the last PRESS_LIFE (the event
+/// monitor; Claude's events never reach it)? If so the press is spent: it lets one navigation go.
+/// Main thread.
+pub fn take_press_since(view: usize, since: std::time::Instant) -> bool {
+    let mut held = PAGE_PRESS.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_some_and(|h| h.1 == view && h.0 > since && h.0.elapsed() <= PRESS_LIFE) {
+        *held = None;
+        return true;
+    }
+    false
+}
+
 /// The press a link click in the view `view` came from, once: `Some(background)` for a Cmd click or a
 /// middle click (a tab behind the page), `Some(false)` for Cmd+Shift (a tab in front), `None` for a plain
 /// click, an old press or another view's. Main thread.

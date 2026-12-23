@@ -13,11 +13,11 @@
 //   4. the destination path of the link or form.
 // Words are English and Arabic. Limit, plainly: an action done by page script from an element with
 // no telling words, form or destination, on a page with no payment or compose signals, is not
-// caught. The 2 s navigation stop (tabs.rs) catches some of those.
+// caught. The payment watch (tabs.rs) catches some of those.
 use serde::Deserialize;
 use tauri::Url;
 
-/// Why Iron asks.
+/// What an action looks like. Only Purchase stops (paystop.rs); the rest go in the activity log.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Purchase,
@@ -117,6 +117,8 @@ pub struct Facts {
     /// Payment provider hosts among the page's frames, scripts and loaded resources (Rust sends the
     /// list, agent.js answers the matches only).
     pub hosts: Vec<String>,
+    /// Payment provider hosts of the page's visible frames (round 3: the card or wallet box itself).
+    pub pay_frames: Vec<String>,
     pub apple_pay: bool,
     /// The page's inputs (at most 300), to find card fields.
     pub page_fields: Vec<Field>,
@@ -156,16 +158,31 @@ const AR_DELETE: [&str; 4] = ["حذف", "احذف", "ازاله", "ازل"];
 
 /// Purchase words in a page's own address (host or path): every click there asks.
 const PAGE_BUY_PATH: [&str; 11] = ["checkout", "cart", "basket", "pay", "payment", "payments", "order", "orders", "billing", "purchase", "buy"];
-/// Where a link or form goes, and what the navigation stop cancels.
+/// Where a form sends (not GET) and what a script's page address is checked for: paying addresses,
+/// and order addresses (a form sent to /orders places one).
 const DEST_BUY: [&str; 9] = ["checkout", "pay", "payment", "purchase", "billing", "order", "orders", "buy", "donate"];
+/// Path segments that are a step of paying on their own (round 3, `pay_step`).
+const PAY_SEGMENTS: [&str; 4] = ["pay", "buy", "purchase", "donate"];
+/// The steps after a "payment" segment that pay (/payment/confirm), unlike /payments or /payment-methods.
+const PAYMENT_STEPS: [&str; 5] = ["confirm", "submit", "process", "complete", "authorize"];
+/// Buy words too weak to stop a link that goes to a known, non-paying address ("Order history",
+/// "Billing"): opening that page pays nothing.
+const WEAK_LINK: [&str; 2] = ["order", "billing"];
+/// Controls that go on a payment page (round 2): they change the order, they do not pay.
+const HOUSEKEEPING: [&str; 12] = ["remove", "delete", "back", "previous", "edit", "change", "quantity", "qty", "increase", "decrease", "cancel", "close"];
+const AR_HOUSEKEEPING: [&str; 10] = ["حذف", "احذف", "ازاله", "رجوع", "عوده", "تعديل", "تغيير", "كميه", "الغاء", "اغلاق"];
 const DEST_SEND: [&str; 7] = ["send", "reply", "post", "comment", "message", "compose", "publish"];
 const DEST_DELETE: [&str; 5] = ["delete", "remove", "destroy", "trash", "unsubscribe"];
 
-/// Payment providers: a frame, script or resource from one of these makes a payment page.
+/// Payment providers: a frame, script or resource from one of these (scripts, `script_pays`).
 const PAY_HOSTS: [&str; 18] = [
     "stripe.com", "stripe.network", "paypal.com", "paypalobjects.com", "braintreegateway.com", "braintree-api.com", "adyen.com", "adyenpayments.com", "squareup.com", "squarecdn.com",
     "klarna.com", "klarnaservices.com", "affirm.com", "shop.app", "pay.shopify.com", "pay.google.com", "applepay.cdn-apple.com", "checkout.com",
 ];
+/// Providers whose visible frame is a card or wallet box (round 3): a page showing one is a payment
+/// page. Not telemetry (stripe.network) or logo and promo hosts (paypalobjects, klarnaservices,
+/// affirm, the Apple Pay button script).
+const PAY_FRAME_HOSTS: [&str; 11] = ["stripe.com", "paypal.com", "braintreegateway.com", "adyen.com", "adyenpayments.com", "squareup.com", "squarecdn.com", "klarna.com", "pay.shopify.com", "pay.google.com", "checkout.com"];
 /// Mail and chat sites: any submit or Enter there is a send.
 const MAIL_HOSTS: [&str; 16] = [
     "mail.google.com", "outlook.live.com", "outlook.office.com", "outlook.office365.com", "icloud.com", "mail.yahoo.com", "web.whatsapp.com", "messenger.com",
@@ -199,6 +216,14 @@ fn pay_host(host: &str) -> Option<String> {
         return Some(host.to_string());
     }
     host_in(host, &PAY_HOSTS)
+}
+
+fn pay_frame_host(host: &str) -> Option<String> {
+    #[cfg(feature = "selftest")]
+    if TEST_PAY_HOST.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(host) {
+        return Some(host.to_string());
+    }
+    host_in(host, &PAY_FRAME_HOSTS)
 }
 
 fn mail_host(host: &str) -> bool {
@@ -357,29 +382,6 @@ pub fn card_field(f: &Field) -> bool {
         || ["cardnum", "creditcard", "cardnumber", "cardholder"].iter().any(|p| w.concat().contains(p))
 }
 
-/// Typing here is refused outright: passwords (and PINs), card numbers, security codes and file
-/// inputs. The name on the card and the expiry ask instead (personal info), though read_page still
-/// hides their values. A text field labelled as one of the refused kinds is refused too.
-pub fn refuse_typing(f: &Field) -> bool {
-    let t = f.t.to_ascii_lowercase();
-    if t == "password" || t == "file" {
-        return true;
-    }
-    if f.a.to_ascii_lowercase().split_whitespace().any(|t| t == "cc-number" || t == "cc-csc" || t.ends_with("-password")) {
-        return true;
-    }
-    let secret = |w: &[String]| {
-        let joined = w.concat();
-        w.iter().any(|x| matches!(x.as_str(), "cvv" | "cvc" | "cvn" | "csc" | "ccnum" | "ccnumber" | "cardnumber" | "password" | "passwd" | "passcode" | "pwd" | "pin"))
-            || w.windows(2).any(|p| (p[0] == "card" || p[0] == "cc") && p[1] == "number")
-            || ["cardnum", "creditcard", "ccnumber", "password", "passwd", "securitycode"].iter().any(|p| joined.contains(p))
-            // A field called just "card" is most likely the number.
-            || w == ["card"]
-    };
-    let names: Vec<String> = [&f.nm, &f.d].iter().flat_map(|s| words(s)).collect();
-    secret(&names) || secret(&words(&f.l))
-}
-
 /// What personal info a field is for, if any: password, card, one-time code, email, phone, address,
 /// birthday, name or login. By type, autocomplete, then name and id words.
 pub fn personal(f: &Field) -> Option<&'static str> {
@@ -470,7 +472,9 @@ pub fn amount(text: &str) -> bool {
 
 /// An amount (a currency sign or word and a digit) near a total word ("Total: $25.00",
 /// "المجموع ٥٠ ل.ل", "الإجمالي: 20 ريال").
-pub fn total_nearby(text: &str) -> bool {
+/// The text around the first total word with an amount near it (`price_shown`), as it reads on
+/// the page (lower case, Arabic normalized).
+fn total_window(text: &str) -> Option<String> {
     let chars: Vec<char> = money_text(text).chars().collect();
     for tw in TOTAL_WORDS {
         let tw: Vec<char> = tw.chars().collect();
@@ -482,11 +486,17 @@ pub fn total_nearby(text: &str) -> bool {
             let has_digit = window.chars().any(|c| digit(c).is_some());
             let money = window.chars().any(|c| CURRENCY_SIGNS.contains(&c)) || words(&window).iter().any(|w| money_word(w));
             if has_digit && money {
-                return true;
+                return Some(window.split_whitespace().collect::<Vec<_>>().join(" "));
             }
         }
     }
-    false
+    None
+}
+
+/// The amount a payment stop names, if the page shows one: the control's own words when they hold
+/// a price ("Pay $40"), else the text around a total nearby. Page text: the caller cleans and cuts it.
+pub fn price_shown(f: &Facts) -> Option<String> {
+    [&f.name, &f.text, &f.value].into_iter().find(|t| amount(t)).cloned().or_else(|| total_window(&f.nearby))
 }
 
 /// What the typed text itself looks like, whatever the field says: an email, a card number (13 to
@@ -552,116 +562,64 @@ fn is_card(ds: &[u32]) -> bool {
     (13..=19).contains(&ds.len()) && ds.iter().rev().enumerate().map(|(k, d)| if k % 2 == 1 { if d * 2 > 9 { d * 2 - 9 } else { d * 2 } } else { *d }).sum::<u32>() % 10 == 0
 }
 
-/// Does a navigation to `url` look like a purchase, a send or a delete (by its path)? The 2 s
-/// navigation stop after an agent click that did not ask cancels these (tabs.rs).
-pub fn risky_path(url: &Url) -> bool {
-    path_has(url.as_str(), &DEST_BUY).or_else(|| path_has(url.as_str(), &DEST_SEND)).or_else(|| path_has(url.as_str(), &DEST_DELETE)).is_some()
+/// Does a navigation to `url` go to a payment address (by its path)? The payment watch on a tab a
+/// Claude run touched cancels these (tabs.rs), and it is a payment stop.
+pub fn pay_path(url: &Url) -> bool {
+    pay_step(url).is_some()
 }
 
-/// Does a navigation to `url` ask (the navigation stop, open_url, navigate and history)? With Let
-/// Claude Act Without Asking on (`free`), a purchase or send address (fix round 1: sends always ask);
-/// otherwise a purchase, send or delete one.
-pub fn nav_asks(url: &Url, free: bool) -> bool {
-    if free && !free_control("navall") {
-        path_has(url.as_str(), &DEST_BUY).or_else(|| path_has(url.as_str(), &DEST_SEND)).is_some()
-    } else {
-        risky_path(url)
+/// Is `url` a step of paying (round 3)? A path segment holding the word "checkout" (also
+/// "one-page-checkout"), a segment that is exactly pay, buy, purchase or donate, or a "payment"
+/// segment with a confirm, submit, process, complete or authorize step. Not a /payments report, a
+/// payment-methods setting or an article about paying. The word, if so.
+pub fn pay_step(url: &Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
     }
+    let path = unescape(url.path()).to_lowercase();
+    let segs: Vec<Vec<String>> = path.split('/').filter(|s| !s.is_empty()).map(words).collect();
+    for (i, w) in segs.iter().enumerate() {
+        if w.iter().any(|x| x == "checkout") {
+            return Some("checkout".into());
+        }
+        // "pay", or "pay-now", "buy-now", "donate-now", "pay-confirm"; not "how-to-pay" or "buy-guide".
+        if let Some((x, rest)) = w.split_first() {
+            if PAY_SEGMENTS.contains(&x.as_str()) && rest.iter().all(|r| r == "now" || PAYMENT_STEPS.contains(&r.as_str())) {
+                return Some(x.clone());
+            }
+        }
+        let step = |v: &Vec<String>| v.iter().any(|x| PAYMENT_STEPS.contains(&x.as_str()));
+        if w.iter().any(|x| x == "payment") && (step(w) || segs.get(i + 1).is_some_and(step)) {
+            return Some("payment".into());
+        }
+    }
+    None
 }
 
-/// The reason when an action fills a password, card or code field, or submits a form carrying a
-/// filled one (with the switch on). Its own reason, so one filled while a bar is open is new at the
-/// last look.
-pub const SECRET_WHY: &str = "a password, card, code or ID field";
-/// `assess`'s reason for a form that sends personal info to another site. It keeps asking.
-const OFFSITE_WHY: &str = "form sends your info to another site";
-/// The reason when a form has more fields than Iron reads (with the switch on): it cannot tell
-/// what the submit carries.
-pub const MORE_WHY: &str = "a form too big for Iron to read whole";
+fn pay_step_of(s: &str) -> Option<String> {
+    Url::parse(s).ok().and_then(|u| pay_step(&u))
+}
 
+/// The reasons that make an action a payment stop, the one stop left (Ali, 23/12/26). Every other
+/// kind is only logged.
+pub fn pay_reasons(why: &[Reason]) -> Vec<&Reason> {
+    why.iter().filter(|r| r.kind == Kind::Purchase).collect()
+}
+
+/// `assess`'s reason for a form that sends personal info to another site.
+const OFFSITE_WHY: &str = "form sends your info to another site";
 /// The send reason on a mail or chat site.
 const MAIL_WHY: &str = "mail or chat site";
 
-/// With Let Claude Act Without Asking on: the reasons `assess` does not give that still ask.
-/// Filling a password, card, one-time code or code-named field, a submit or Enter carrying a filled
-/// one (hidden inputs too), and a submit from a form Iron could not read whole.
-pub fn free_reasons(f: &Facts, drop: Option<&Facts>, acts: &[Act]) -> Vec<Reason> {
-    if free_control("freesecret") {
-        return vec![];
-    }
-    let targets = || acts.iter().map(move |a| (f, *a)).chain(drop.map(|d| (d, Act::Click)));
-    let mut out = vec![];
-    // A button-like click (or Enter) while a filled secret field sits anywhere on the page: a React
-    // 2FA box with a Verify button outside any <form> sends it with no form to read.
-    let buttonish = |f: &Facts| !f.field && (f.submit || f.tag == "button" || f.role == "button" || !f.value.is_empty());
-    let page_secret = |f: &Facts, a: Act| matches!(a, Act::Click | Act::Type { enter: true }) && (buttonish(f) || a != Act::Click) && f.page_fields.iter().filter(|x| x.f).any(secret_field);
-    if targets().any(|(f, a)| carries_secret(f, a) || page_secret(f, a)) {
-        out.push(Reason { kind: Kind::Personal, why: SECRET_WHY.into() });
-    }
-    if targets().any(|(f, a)| f.more && submits(f, a)) {
-        out.push(Reason { kind: Kind::Personal, why: MORE_WHY.into() });
-    }
-    out
-}
-
-/// Does this action ask? `why`: every reason (`assess_all`, the drop target's, `typed`'s and, with
-/// the switch on, `free_reasons`). With `free` false (the normal case), any reason asks. With Let
-/// Claude Act Without Asking on, only a purchase, a send (every Kind::Send reason: posts, messages,
-/// Enter in a text box, a frame, closed part or drawing Iron cannot see), a `free_reasons` one, and
-/// typed text that reads as a card number.
-pub fn asks(free: bool, why: &[Reason]) -> bool {
-    if !free {
-        return !why.is_empty();
-    }
-    why.iter().any(|r| {
-        (r.kind == Kind::Purchase && !free_control("freepay"))
-            || (r.kind == Kind::Send && !free_control("freesend"))
-            || ((r.why == SECRET_WHY || r.why == MORE_WHY || r.why == CARD_WHY || r.why == OFFSITE_WHY) && !free_control("freesecret"))
-    })
-}
-
-/// `typed`'s reason for a card number.
-const CARD_WHY: &str = "the text looks like a card number";
-
-/// A field whose name, id or label words say code, verification, verify, otp or 2fa. `personal`
-/// knows a code field only by autocomplete and otp, totp or mfa. A postal or promo code asks too.
-fn code_field(f: &Field) -> bool {
-    let w: Vec<String> = [&f.nm, &f.d, &f.l].iter().flat_map(|s| words(s)).collect();
-    w.iter().any(|x| matches!(x.as_str(), "code" | "verification" | "verify" | "otp")) || w.concat().contains("2fa")
-}
-
-/// A password, card, one-time code, code-named, or ID or bank number field. The autocomplete and
-/// card tests come first: `personal` answers "phone" or "email" from the type alone, so a tel box
-/// with autocomplete=one-time-code or cc-exp would pass as a phone field.
-fn secret_field(f: &Field) -> bool {
-    f.t.eq_ignore_ascii_case("password")
-        || f.a.to_ascii_lowercase().split_whitespace().any(|t| t == "one-time-code" || t.starts_with("cc-") || t.ends_with("-password"))
-        || card_field(f)
-        || code_field(f)
-        || matches!(personal(&Field { t: String::new(), ..f.clone() }), Some("password" | "card" | "one-time code" | "ID or bank number"))
-}
-
-/// Does `act` send the target's form (a submit click, Enter, or a choice in a form)?
-fn submits(f: &Facts, act: Act) -> bool {
-    let click = matches!(act, Act::Click | Act::Choose);
-    let enter = act == Act::Type { enter: true };
-    (click && f.submit) || enter || (act == Act::Choose && f.in_form)
-}
-
-/// Does `act` fill a secret or code field, or submit a form that carries a filled one? Every filled
-/// field counts, hidden inputs too, not only the first (`assess` names only the first).
-fn carries_secret(f: &Facts, act: Act) -> bool {
-    let fills = matches!(act, Act::Type { .. } | Act::Choose);
-    if fills && secret_field(&f.me) {
-        return true;
-    }
-    submits(f, act) && f.fields.iter().chain(&f.hidden).filter(|x| x.f).any(secret_field)
-}
-
-/// Selftest control (IRON_FREE_CONTROL): drop one kept case, so its IRON_ONLY_FREE line must fail.
-/// Always false outside a selftest build.
-pub(crate) fn free_control(what: &str) -> bool {
-    cfg!(feature = "selftest") && std::env::var("IRON_FREE_CONTROL").is_ok_and(|v| v == what)
+/// Does a link to `href` leave `page`? An http(s) address other than the page itself (the fragment
+/// aside). A "#details" link, an empty or unparsable one, or javascript: stays (fail closed: its words
+/// count in full and it has no destination of its own).
+fn leaves_page(href: &str, page: &Url) -> bool {
+    let Ok(mut u) = Url::parse(href) else { return false };
+    let mut p = page.clone();
+    u.set_fragment(None);
+    p.set_fragment(None);
+    matches!(u.scheme(), "http" | "https") && u != p
 }
 
 fn same_origin(a: &str, b: &Url) -> bool {
@@ -690,38 +648,50 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
     let button_like = f.tag == "button" || f.role == "button" || (f.tag == "input" && matches!(f.me.t.as_str(), "submit" | "button" | "image" | "reset"));
     // Target words: name, icon labels, a button's value, id/class/name/data-* tokens.
     let tw: Vec<String> = [&f.name, &f.text, &f.icons, &f.value, &f.tokens].iter().flat_map(|s| words(s)).collect();
-    // Where it goes: a link's address, or the form's action when it submits.
-    let dest = if f.tag == "a" && !f.href.is_empty() { Some(("link", f.href.as_str())) } else if submits || enter_box { Some(("form", f.action.as_str())).filter(|(_, a)| !a.is_empty()) } else { None };
-
-    // 2. Page payment signals.
-    let mut pay_page: Vec<String> = vec![];
-    // A payment provider's script or frame on the page (02/12/26, Ali: an embedded Stripe frame must
-    // not ask on every click). Alone it counts only for a submit, Enter, a click into the provider's
-    // frame, and a click on a button or link that reads as paying. Card fields, Apple Pay and a
-    // checkout address below still make every click ask.
-    let pay_script = f.hosts.iter().find_map(|h| pay_host(h));
-    let link_like = f.tag == "a" || f.role == "link";
-    let buy_control = (button_like || link_like) && find_word(&tw, &BUY_WORDS, &BUY_PARTS, &AR_BUY).is_some();
-    let into_pay_frame = matches!(f.tag.as_str(), "iframe" | "frame") && Url::parse(&f.href).ok().and_then(|u| u.host_str().and_then(pay_host)).is_some();
-    if let Some(h) = &pay_script {
-        if submits || enter || (click && (buy_control || into_pay_frame)) {
-            pay_page.push(format!("payment frame or script: {h}"));
+    // A link that goes somewhere else (an http(s) address other than this page, fragment aside).
+    let away = (f.tag == "a" || f.role == "link") && leaves_page(&f.href, page);
+    let plain_link = away && pay_step_of(&f.href).is_none();
+    // The buy check on the target's words. A plain link's weak words ("Order history", "Billing")
+    // do not count alone; purchase phrases ("Place order", "Order now") still do.
+    let buy_word = || {
+        if plain_link {
+            let bw: Vec<String> = tw.iter().filter(|w| !WEAK_LINK.contains(&w.as_str())).cloned().collect();
+            find_word(&bw, &BUY_WORDS, &[], &AR_BUY).or_else(|| find_word(&tw, &[], &CONTROL_PARTS, &[]))
+        } else {
+            find_word(&tw, &BUY_WORDS, &BUY_PARTS, &AR_BUY)
         }
+    };
+    // Where it goes: a link's address, or the form's action when it submits.
+    let dest = if f.tag == "a" && away { Some(("link", f.href.as_str())) } else if submits || enter_box { Some(("form", f.action.as_str())).filter(|(_, a)| !a.is_empty()) } else { None };
+
+    // 2. Payment signals about the target or where it goes (round 1, 23/12/26): the page alone (a
+    // cart or checkout address, a card field somewhere, a total) no longer stops a click.
+    let mut pay_page: Vec<String> = vec![];
+    // A payment provider's script or frame on the page counts only for a submit, Enter, a click into
+    // the provider's frame, and a click on a button or link that reads as paying.
+    // Round 3: a provider script alone does not make a payment page (many sites load Stripe on
+    // every page); a visible provider frame, a card field or a payment address does.
+    let checkout = checkout_page(f, page);
+    let into_pay_frame = Some(()).filter(|_| matches!(f.tag.as_str(), "iframe" | "frame")).and_then(|_| Url::parse(&f.href).ok()).and_then(|u| u.host_str().and_then(pay_host));
+    if let (true, Some(h)) = (click || enter, &into_pay_frame) {
+        pay_page.push(format!("inside a payment frame: {h}"));
     }
-    pay_page.extend(page_pay(f, page));
+    // A submit that sends a card field (the card goes with it), or Enter in a card field.
+    if ((submits || enter_submits) && f.fields.iter().chain(std::iter::once(&f.me)).any(card_field)) || (enter && card_field(&f.me)) {
+        pay_page.push("the form sends a card field".into());
+    }
     // A click into a text field only puts the cursor there, so its label's words are not checked
     // ("Search orders" is not an order). A checkbox, radio, switch or select can mean what it says
-    // ("Subscribe to the plan"), so its words are, and on a payment page every field's are.
+    // ("Subscribe to the plan"), so its words are, and on a page with a payment script every field's are.
     let toggle = choose || f.role == "switch" || f.tag == "select" || matches!(f.me.t.as_str(), "checkbox" | "radio");
-    let words_count = click && (!f.field || toggle || !pay_page.is_empty() || pay_script.is_some());
-    // Purchase: on a payment page, every click asks except one into a field; so does Enter.
-    if (click && !f.field) || enter {
+    let words_count = click && (!f.field || toggle || checkout.is_some());
+    if click || enter {
         for p in &pay_page {
             add(Kind::Purchase, p.clone());
         }
     }
     if words_count {
-        if let Some(w) = find_word(&tw, &BUY_WORDS, &BUY_PARTS, &AR_BUY) {
+        if let Some(w) = buy_word() {
             add(Kind::Purchase, format!("word: \"{w}\""));
         }
         if amount(&f.name) || amount(&f.text) || amount(&f.value) {
@@ -738,14 +708,12 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
             add(Kind::Purchase, "a price on the form's button".into());
         }
     }
+    // A link goes to a paying address; a form that sends (not GET) also to an order or billing one.
     if let Some((what, to)) = dest {
-        if let Some(w) = path_has(to, &DEST_BUY) {
+        let posts = what == "form" && !matches!(f.method.as_str(), "get" | "dialog");
+        if let Some(w) = if posts { path_has(to, &DEST_BUY) } else { pay_step_of(to) } {
             add(Kind::Purchase, format!("{what} goes to \"{w}\""));
         }
-    }
-    // 3. A total nearby, on anything that submits and on every button.
-    if (submits || enter || (click && button_like)) && total_nearby(&f.nearby) {
-        add(Kind::Purchase, "total nearby".into());
     }
 
     // Send.
@@ -825,6 +793,7 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
     // A frame from the outside: Iron cannot see what a click or Enter in it does, so it asks every
     // time. The page's src attribute cannot prove which site the frame shows (a redirect, a later
     // location change, srcdoc or a nested frame), so no grant covers it (02/12/26 review).
+    let unseen = matches!(f.tag.as_str(), "iframe" | "frame") || f.opaque || f.tag == "canvas";
     if matches!(f.tag.as_str(), "iframe" | "frame") && (click || enter) {
         add(Kind::Send, "inside a frame Iron cannot look into".into());
     }
@@ -834,15 +803,47 @@ pub fn assess(f: &Facts, page: &Url, act: Act) -> Vec<Reason> {
     if f.tag == "canvas" && (click || enter) {
         add(Kind::Send, "on a drawing Iron cannot read".into());
     }
+    // 3. Checkout context (round 2, 23/12/26): on a page that is itself a payment page any button
+    // or submit may be the one that pays (a plain "Continue" whose script commits the order), and so
+    // may any part Iron cannot see into. Links are judged by where they go; "Remove", "Back",
+    // quantity and edit controls go.
+    if click || enter {
+        if let Some(why) = checkout.clone() {
+            // The visible label only: a class like "address-edit__submit" does not make a button tidy.
+            let label: Vec<String> = [&f.name, &f.text, &f.value].iter().flat_map(|s| words(s)).collect();
+            let control = (button_like || submits || enter_submits) && (buy_word().is_some() || find_word(&label, &HOUSEKEEPING, &[], &AR_HOUSEKEEPING).is_none());
+            if control || unseen {
+                add(Kind::Purchase, why);
+            }
+        }
+    }
     if act == Act::Erase {
         add(Kind::Delete, "the Delete key".into());
     }
     out
 }
 
-/// The payment signals of the page itself that make every click ask: an Apple Pay button, a card
-/// field (the target's too), purchase words in the page's own address. A provider's script or
-/// frame is apart: alone it asks only for some actions (`assess`).
+/// Is the page itself a payment page (rounds 2 and 3)? A payment step address (`pay_step`), a card
+/// field on it, or a visible provider frame. A total or a provider script alone is not one
+/// (dashboards and order lists show totals). The reason, if so.
+fn checkout_page(f: &Facts, page: &Url) -> Option<String> {
+    if let Some(w) = pay_step(page) {
+        return Some(format!("a payment page (\"{w}\")"));
+    }
+    if f.page_fields.iter().chain(std::iter::once(&f.me)).any(card_field) {
+        return Some("card field on page".into());
+    }
+    if let Some(h) = f.pay_frames.iter().find_map(|h| pay_frame_host(h)) {
+        return Some(format!("payment frame: {h}"));
+    }
+    // A provider script (not telemetry or promo) and a total next to the control: a checkout
+    // whose card is stored (round 3). Either one alone is not.
+    let script = f.hosts.iter().find_map(|h| pay_frame_host(h));
+    script.filter(|_| total_window(&f.nearby).is_some()).map(|h| format!("payment script and a total: {h}"))
+}
+
+/// The payment signals of the page itself, for scripts only (`script_pays`): an Apple Pay button, a
+/// card field, purchase words in the page's own address. Clicks no longer stop on these (round 1).
 fn page_pay(f: &Facts, page: &Url) -> Vec<String> {
     let mut out = vec![];
     if f.apple_pay {
@@ -907,7 +908,7 @@ pub struct PayLook {
 /// its address (`page_pay`, and DEST_BUY's) or on its buttons and links. Or a script that reads as
 /// paying: purchase words (CODE_BUY, BUY_PARTS, Arabic) or a card number in its code. `look`: the
 /// page as agent.js saw it; none, a partial one or one with a frame Iron could not see into asks (fail
-/// closed). The code check is a courtesy (code can spell anything); the 2 s navigation stop after the
+/// closed). The code check is a courtesy (code can spell anything); the payment watch after the
 /// script is the backstop for a purchase it starts by navigating.
 pub fn script_pays(look: Option<&PayLook>, page: &Url, code: &str) -> Option<String> {
     let Some(look) = look.filter(|l| l.ok) else { return Some("Iron could not check the page for payment".into()) };
@@ -969,11 +970,6 @@ pub fn pay_list() -> Vec<String> {
     #[cfg(feature = "selftest")]
     v.extend(TEST_PAY_HOST.lock().unwrap_or_else(|e| e.into_inner()).clone());
     v
-}
-
-/// The bar's short reason line: the first two reasons (the log keeps them all).
-pub fn summary(r: &[Reason]) -> String {
-    r.iter().take(2).map(|r| r.why.as_str()).collect::<Vec<_>>().join("; ")
 }
 
 #[cfg(test)]
@@ -1044,35 +1040,36 @@ mod tests {
             ("Arabic pay with the article: الدفع", button("إتمام الدفع"), SHOP, click, vec![Purchase]),
             ("token place-order, label Continue", Facts { tokens: "btn place-order".into(), ..button("Continue") }, SHOP, click, vec![Purchase]),
             ("token placeOrder in camelCase", Facts { tokens: "placeOrderBtn".into(), ..button("Go") }, SHOP, click, vec![Purchase]),
+            // Round 2: on a payment page any button may be the one that pays.
             ("Show more on a page with a card field", card_page.clone(), SHOP, click, vec![Purchase]),
             ("a click into a field on a card page fills only", Facts { page_fields: card_page.page_fields.clone(), ..text_field(input("text", "note")) }, SHOP, click, vec![]),
-            // 02/12/26: a payment script or frame alone no longer makes every click ask.
-            ("dropped: Show more on a page with a Stripe frame", Facts { hosts: vec!["js.stripe.com".into()], ..button("Show more") }, SHOP, click, vec![]),
-            ("dropped: a time slot on a booking page with Stripe", Facts { hosts: vec!["js.stripe.com".into()], ..button("08:00 AM") }, SHOP, click, vec![]),
-            ("dropped: a plain link on a page with PayPal", Facts { tag: "a".into(), role: "link".into(), name: "Menu".into(), href: "https://shop.test/menu".into(), hosts: vec!["www.paypalobjects.com".into()], ..Default::default() }, SHOP, click, vec![]),
+            ("Show more on a page with a Stripe frame", Facts { pay_frames: vec!["js.stripe.com".into()], ..button("Show more") }, SHOP, click, vec![Purchase]),
+            ("round 3: a time slot on a booking page that loads Stripe goes", Facts { hosts: vec!["js.stripe.com".into()], ..button("08:00 AM") }, SHOP, click, vec![]),
+            ("a plain link on a page with PayPal goes", Facts { tag: "a".into(), role: "link".into(), name: "Menu".into(), href: "https://shop.test/menu".into(), hosts: vec!["www.paypalobjects.com".into()], ..Default::default() }, SHOP, click, vec![]),
             ("a click into another site's frame on a Stripe page still asks (frame rule)", Facts { tag: "iframe".into(), href: "https://www.youtube.com/embed/x".into(), hosts: vec!["js.stripe.com".into()], ..Default::default() }, SHOP, click, vec![Send]),
             // An aria-label can hide what the button shows: both are read.
             ("kept: aria-label Details on a button that shows Pay $40", Facts { text: "Pay $40".into(), hosts: vec!["js.stripe.com".into()], ..button("Details") }, SHOP, click, vec![Purchase]),
             ("kept: visible Details with aria-label Buy now", Facts { text: "Details".into(), hosts: vec!["js.stripe.com".into()], ..button("Buy now") }, SHOP, click, vec![Purchase]),
             ("kept: visible text Delete under an aria-label Close", Facts { text: "Delete".into(), ..button("Close") }, SHOP, click, vec![Delete]),
-            ("dropped: aria-label Details and visible text 08:00 AM on a Stripe page", Facts { text: "08:00 AM".into(), hosts: vec!["js.stripe.com".into()], ..button("Details") }, SHOP, click, vec![]),
-            ("kept: a submit on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..submit("Next", "get", "https://shop.test/next") }, SHOP, click, vec![Purchase]),
-            ("kept: Enter on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..text_field(input("text", "note")) }, SHOP, Act::Type { enter: true }, vec![Purchase, Send]),
+            ("aria-label Details and visible text 08:00 AM on a page that loads Stripe", Facts { text: "08:00 AM".into(), hosts: vec!["js.stripe.com".into()], ..button("Details") }, SHOP, click, vec![]),
+            ("round 3: a submit on a page that only loads Stripe", Facts { hosts: vec!["js.stripe.com".into()], ..submit("Next", "get", "https://shop.test/next") }, SHOP, click, vec![]),
+            ("a submit on a page showing a Stripe frame", Facts { pay_frames: vec!["js.stripe.com".into()], ..submit("Next", "get", "https://shop.test/next") }, SHOP, click, vec![Purchase]),
+            ("round 3: Enter on a page that only loads Stripe", Facts { hosts: vec!["js.stripe.com".into()], ..text_field(input("text", "note")) }, SHOP, Act::Type { enter: true }, vec![Send]),
             ("kept: a click into the Stripe frame", Facts { tag: "iframe".into(), href: "https://js.stripe.com/v3/elements".into(), hosts: vec!["js.stripe.com".into()], ..Default::default() }, SHOP, click, vec![Purchase]),
             ("kept: Pay now on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..button("Pay now") }, SHOP, click, vec![Purchase]),
             ("kept: Place order link on a Stripe page", Facts { tag: "a".into(), role: "link".into(), name: "Place order".into(), hosts: vec!["js.stripe.com".into()], ..Default::default() }, SHOP, click, vec![Purchase]),
             ("kept: Subscribe on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..button("Subscribe") }, SHOP, click, vec![Purchase]),
             ("kept: Confirm purchase on a Stripe page", Facts { hosts: vec!["js.stripe.com".into()], ..button("Confirm purchase") }, SHOP, click, vec![Purchase]),
-            ("kept: Show more on a Stripe page with a card field", Facts { hosts: vec!["js.stripe.com".into()], ..card_page.clone() }, SHOP, click, vec![Purchase]),
-            ("kept: Show more on a Stripe page with Apple Pay", Facts { hosts: vec!["js.stripe.com".into()], apple_pay: true, ..button("Show more") }, SHOP, click, vec![Purchase]),
-            ("kept: Show more on a Stripe checkout address", Facts { hosts: vec!["js.stripe.com".into()], ..button("Show more") }, "https://shop.test/checkout/step2", click, vec![Purchase]),
-            ("Show more with an Apple Pay button", Facts { apple_pay: true, ..button("Show more") }, SHOP, click, vec![Purchase]),
+            ("round 2: Show more on a Stripe page with a card field", Facts { hosts: vec!["js.stripe.com".into()], ..card_page.clone() }, SHOP, click, vec![Purchase]),
+            ("round 3: Show more on a page with a Stripe script and Apple Pay goes", Facts { hosts: vec!["js.stripe.com".into()], apple_pay: true, ..button("Show more") }, SHOP, click, vec![]),
+            ("round 2: Show more on a Stripe checkout address", Facts { hosts: vec!["js.stripe.com".into()], ..button("Show more") }, "https://shop.test/checkout/step2", click, vec![Purchase]),
+            ("Show more with an Apple Pay button", Facts { apple_pay: true, ..button("Show more") }, SHOP, click, vec![]),
             ("Show more on /checkout", button("Show more"), "https://shop.test/checkout/step2", click, vec![Purchase]),
-            ("Show more on a checkout host", button("Show more"), "https://checkout.shop.test/x", click, vec![Purchase]),
+            ("Show more on a checkout host", button("Show more"), "https://checkout.shop.test/x", click, vec![]),
             ("Continue whose form posts to /checkout", submit("Continue", "get", "https://shop.test/checkout"), SHOP, click, vec![Purchase]),
             ("a link to /pay", Facts { tag: "a".into(), href: "https://shop.test/pay?x=1".into(), ..button("Next") }, SHOP, click, vec![Purchase]),
-            ("a submit next to a total", Facts { nearby: "Your order. Total: $25.00".into(), ..submit("Continue", "get", "https://shop.test/next") }, SHOP, click, vec![Purchase]),
-            ("Arabic total in pounds", Facts { nearby: "المجموع ٥٠٬٠٠٠ ل.ل".into(), ..submit("متابعة", "get", "https://shop.test/next") }, SHOP, click, vec![Purchase]),
+            ("round 3, a total alone: a submit next to a total", Facts { nearby: "Your order. Total: $25.00".into(), ..submit("Continue", "get", "https://shop.test/next") }, SHOP, click, vec![]),
+            ("round 3, a total alone: Arabic total in pounds", Facts { nearby: "المجموع ٥٠٬٠٠٠ ل.ل".into(), ..submit("متابعة", "get", "https://shop.test/next") }, SHOP, click, vec![]),
             ("a total but no amount", Facts { nearby: "Total of 3 items".into(), ..submit("Continue", "get", "https://shop.test/next") }, SHOP, click, vec![]),
             ("Send", button("Send"), SHOP, click, vec![Send]),
             ("Arabic send: إرسال", button("إرسال"), SHOP, click, vec![Send]),
@@ -1119,8 +1116,8 @@ mod tests {
             ("a field named Pay on a card page", Facts { field: true, in_form: true, page_fields: card_page.page_fields.clone(), me: input("radio", "x"), ..button("Pay with this card") }, SHOP, click, vec![Purchase]),
             ("a price on a plain button", button("Add for $25"), SHOP, click, vec![Purchase]),
             ("a price in Arabic", button("أضف بـ ٥٠ ريال"), SHOP, click, vec![Purchase]),
-            ("a total near a plain button", Facts { nearby: "Total: 25.00 USD".into(), ..button("Next") }, SHOP, click, vec![Purchase]),
-            ("an Arabic total with the article and a currency word", Facts { nearby: "الإجمالي: ٢٠ دينار".into(), ..button("التالي") }, SHOP, click, vec![Purchase]),
+            ("round 3, a total alone: a total near a plain button", Facts { nearby: "Total: 25.00 USD".into(), ..button("Next") }, SHOP, click, vec![]),
+            ("round 3, a total alone: an Arabic total with the article and a currency word", Facts { nearby: "الإجمالي: ٢٠ دينار".into(), ..button("التالي") }, SHOP, click, vec![]),
             ("Book", button("Book this room"), SHOP, click, vec![Purchase]),
             ("Top-up", button("Top-up"), SHOP, click, vec![Purchase]),
             ("Retweet", button("Retweet"), SHOP, click, vec![Send]),
@@ -1167,170 +1164,136 @@ mod tests {
 
     #[test]
     fn reasons_are_in_irons_words() {
-        let r = assess(&Facts { page_fields: vec![Field { a: "cc-number".into(), ..Default::default() }], ..button("Pay \u{202E}evil") }, &page(SHOP), Act::Click);
-        assert_eq!(r[0].why, "card field on page");
+        let r = assess(&button("Pay \u{202E}evil"), &page(SHOP), Act::Click);
         assert!(r.iter().any(|r| r.why == "word: \"pay\""), "{r:?}");
-        assert!(!summary(&r).contains("evil"), "page words never in the reason");
+        assert!(!r.iter().any(|r| r.why.contains("evil")), "page words never in the reason");
         let r = assess(&submit("Continue", "post", "https://shop.test/checkout"), &page(SHOP), Act::Click);
         assert!(r.iter().any(|r| r.why == "form goes to \"checkout\"") && r.iter().any(|r| r.why == "POST form"), "{r:?}");
     }
 
     #[test]
-    fn typing_refusals() {
-        for f in [
-            input("password", "x"),
-            input("file", "x"),
-            Field { a: "cc-number".into(), ..input("text", "x") },
-            Field { a: "cc-csc".into(), ..input("text", "x") },
-            input("text", "cvv"),
-            input("text", "cardNumber"),
-            input("tel", "card_number"),
-            input("text", "userPassword"),
-            input("text", "CVC2"),
-            input("text", "pin"),
-            input("text", "card"),
-            Field { l: "Password".into(), ..input("text", "f1") },
-            Field { l: "Card number".into(), ..input("text", "f2") },
-        ] {
-            assert!(refuse_typing(&f), "{f:?}");
-            assert!(f.t == "file" || !f.l.is_empty() || crate::agent_tools::is_secret_field(&f.t, &f.a, &f.nm, &f.d), "read_page masks it too: {f:?}");
-        }
-        for f in [
-            input("email", "email"),
-            input("text", "q"),
-            Field { a: "one-time-code".into(), ..input("text", "x") },
-            input("text", "otp"),
-            input("text", "shipping"),
-            input("text", "card_name"),
-            input("text", "cardholder"),
-            Field { a: "cc-name".into(), ..input("text", "x") },
-            Field { a: "cc-exp".into(), ..input("text", "exp") },
-            input("text", "card_expiry"),
-            Field { l: "Name on card".into(), ..input("text", "f9") },
-        ] {
-            assert!(!refuse_typing(&f), "{f:?}");
-        }
-        // Personal, but typing is allowed (it asks).
-        assert_eq!(personal(&input("text", "card_name")), Some("card"));
-        assert_eq!(personal(&input("text", "cardholder")), Some("card"));
-        assert_eq!(personal(&input("text", "shipping")), None, "shipping is not pin");
-        assert_eq!(personal(&input("text", "customerEmail")), Some("email"));
-    }
-
-    #[test]
     fn navigation_stop_paths() {
-        for s in ["https://a.test/checkout/pay", "https://a.test/orders/7", "https://a.test/t/1/reply", "https://a.test/items/7/delete", "https://a.test/x/send?y=1", "https://a.test/%63heckout", "https://a.test/CheckOut", "https://a.test/%2563heckout", "https://a.test/step2checkout"] {
-            assert!(risky_path(&page(s)), "{s}");
+        for s in ["https://a.test/checkout/pay", "https://a.test/%63heckout", "https://a.test/CheckOut", "https://a.test/%2563heckout", "https://a.test/step2checkout", "https://a.test/x/donate", "https://a.test/pay", "https://a.test/pay/", "https://a.test/payment/confirm", "https://a.test/payment-submit", "https://a.test/gp/buy/spc", "https://a.test/one-page-checkout", "https://a.test/pay-now", "https://a.test/buy-now", "https://a.test/x/donate-now"] {
+            assert!(pay_path(&page(s)), "{s}");
         }
-        for s in ["https://a.test/items/7", "https://a.test/search?q=pay", "https://a.test/posts/1", "https://a.test/display", "https://pay.test/x"] {
-            assert!(!risky_path(&page(s)), "{s}");
+        // No stop for sends and deletes any more (23/12/26).
+        for s in ["https://a.test/items/7", "https://a.test/search?q=pay", "https://a.test/posts/1", "https://a.test/display", "https://pay.test/x", "https://a.test/t/1/reply", "https://a.test/x/send?y=1", "https://a.test/items/7/delete", "https://a.test/compose", "https://a.test/orders/7", "https://a.test/orders", "https://a.test/billing", "https://a.test/cart", "https://a.test/payments", "https://a.test/reports/payments?d=1", "https://a.test/settings/payment-methods", "https://a.test/payment", "https://a.test/blog/how-to-pay-online", "https://a.test/buy-guide"] {
+            assert!(!pay_path(&page(s)), "{s}");
         }
     }
 
-    // Let Claude Act Without Asking (plan 2026-12-03-full-permissions): which reasons still ask.
+    // No approvals (23/12/26): which actions are a payment stop. Everything else goes with no bar.
     #[test]
-    fn asks_table() {
+    fn payment_stop_table() {
         let click = Act::Click;
         let ty = Act::Type { enter: false };
         let filled = |t: &str, nm: &str| Field { f: true, ..input(t, nm) };
         let canvas = Facts { tag: "canvas".into(), ..Default::default() };
-        // (what, facts, drop, page, acts, typed text, asks with the switch on)
+        let stripe = |f: Facts| Facts { pay_frames: vec!["js.stripe.com".into()], ..f };
+        let stripe_script = |f: Facts| Facts { hosts: vec!["js.stripe.com".into()], ..f };
+        // (what, facts, drop, page, acts, typed text, a payment stop)
         let table: Vec<(&str, Facts, Option<Facts>, &str, Vec<Act>, Option<&str>, bool)> = vec![
-            ("a POST Send", submit("Send", "post", "https://shop.test/msg"), None, SHOP, vec![click], None, true),
+            ("a POST Send", submit("Send", "post", "https://shop.test/msg"), None, SHOP, vec![click], None, false),
             ("a Delete button", button("Delete"), None, SHOP, vec![click], None, false),
             ("typing into an email field", text_field(input("email", "e")), None, SHOP, vec![ty], Some("me@x.test"), false),
             ("the Delete key", Facts { tag: "body".into(), ..Default::default() }, None, SHOP, vec![Act::Erase], None, false),
-            ("a login form with no password typed (a POST: sends ask)", Facts { fields: vec![input("text", "user"), input("password", "pw")], ..submit("Log in", "post", "https://shop.test/login") }, None, SHOP, vec![click], None, true),
-            ("a GET login form with no password typed", Facts { fields: vec![input("text", "user"), input("password", "pw")], ..submit("Log in", "get", "https://shop.test/login") }, None, SHOP, vec![click], None, false),
-            ("a link to /reply", Facts { tag: "a".into(), href: "https://shop.test/t/1/reply".into(), ..button("Go") }, None, SHOP, vec![click], None, true),
-            ("Enter in a textarea", Facts { editable: true, field: true, ..text_field(input("textarea", "body")) }, None, SHOP, vec![Act::Type { enter: true }], Some("hi"), true),
+            ("a login form", Facts { fields: vec![filled("text", "user"), filled("password", "pw")], ..submit("Log in", "post", "https://shop.test/login") }, None, SHOP, vec![click], None, false),
+            ("a link to /reply", Facts { tag: "a".into(), href: "https://shop.test/t/1/reply".into(), ..button("Go") }, None, SHOP, vec![click], None, false),
+            ("Enter in a textarea", Facts { editable: true, field: true, ..text_field(input("textarea", "body")) }, None, SHOP, vec![Act::Type { enter: true }], Some("hi"), false),
             ("a link to /delete", Facts { tag: "a".into(), href: "https://shop.test/t/1/delete".into(), ..button("Go") }, None, SHOP, vec![click], None, false),
-            ("a filled hidden verify_code in a GET form", Facts { hidden: vec![filled("hidden", "verify_code")], ..submit("Next", "get", "https://shop.test/next") }, None, SHOP, vec![click], None, true),
-            ("a GET form Iron could not read whole", Facts { more: true, ..submit("Next", "get", "https://shop.test/next") }, None, SHOP, vec![click], None, true),
-            ("a plain click in a big form", Facts { more: true, in_form: true, ..button("Show details") }, None, SHOP, vec![click], None, false),
+            ("a filled hidden verify_code", Facts { hidden: vec![filled("hidden", "verify_code")], ..submit("Next", "get", "https://shop.test/next") }, None, SHOP, vec![click], None, false),
             ("a plain button", button("Show details"), None, SHOP, vec![click], None, false),
+            ("a click into a frame", Facts { tag: "iframe".into(), ..Default::default() }, None, SHOP, vec![click], None, false),
+            ("Enter on a closed custom element", Facts { tag: "shut-box".into(), opaque: true, ..Default::default() }, None, SHOP, vec![Act::Type { enter: true }], None, false),
+            ("a click on a canvas", canvas.clone(), None, SHOP, vec![click], None, false),
+            ("a drag dropped on a canvas", Facts { tag: "div".into(), ..Default::default() }, Some(canvas.clone()), SHOP, vec![click], None, false),
+            ("typing into a one-time code field", text_field(Field { a: "one-time-code".into(), ..input("text", "x") }), None, SHOP, vec![ty], Some("123456"), false),
+            ("typing a card number into a card field", text_field(Field { a: "cc-number".into(), ..input("text", "cc") }), None, SHOP, vec![ty], Some("4111 1111 1111 1111"), false),
+            ("typing into a password field", text_field(input("password", "pw")), None, SHOP, vec![ty], Some("x"), false),
+            ("a button on a chat site", button("Open"), None, "https://web.whatsapp.com/", vec![click], None, false),
+            ("a button next to an embedded Stripe frame", stripe(button("Show details")), None, SHOP, vec![click], None, true),
+            // Payment stops.
             ("Pay $40", button("Pay $40"), None, SHOP, vec![click], None, true),
-            ("Show more on a card page", Facts { page_fields: vec![Field { a: "cc-number".into(), ..input("text", "x") }], ..button("Show more") }, None, SHOP, vec![click], None, true),
+            ("Place your order", button("Place your order"), None, SHOP, vec![click], None, true),
+            ("Buy now", button("Buy now"), None, SHOP, vec![click], None, true),
+            ("Donate", button("Donate"), None, SHOP, vec![click], None, true),
+            ("Arabic pay", button("ادفع الآن"), None, SHOP, vec![click], None, true),
+            ("a submit that sends a card field", Facts { fields: vec![Field { a: "cc-number".into(), ..input("text", "x") }], ..submit("Continue", "post", "https://shop.test/step2") }, None, SHOP, vec![click], None, true),
             ("a link to /checkout", Facts { tag: "a".into(), href: "https://shop.test/checkout".into(), ..button("Next") }, None, SHOP, vec![click], None, true),
-            ("a click into a frame", Facts { tag: "iframe".into(), ..Default::default() }, None, SHOP, vec![click], None, true),
-            ("Enter on a closed custom element", Facts { tag: "shut-box".into(), opaque: true, ..Default::default() }, None, SHOP, vec![Act::Type { enter: true }], None, true),
-            ("a click on a canvas", canvas.clone(), None, SHOP, vec![click], None, true),
-            ("a drag dropped on a canvas", Facts { tag: "div".into(), ..Default::default() }, Some(canvas.clone()), SHOP, vec![click], None, true),
-            ("a drag dropped on a plain box", Facts { tag: "div".into(), ..Default::default() }, Some(Facts { tag: "div".into(), ..Default::default() }), SHOP, vec![click], None, false),
-            ("typing into a one-time code field", text_field(Field { a: "one-time-code".into(), ..input("text", "x") }), None, SHOP, vec![ty], Some("123456"), true),
-            ("typing into a field named verification_code", text_field(input("text", "verification_code")), None, SHOP, vec![ty], Some("123456"), true),
-            ("typing into a field labelled Enter the code", text_field(Field { l: "Enter the code".into(), ..input("text", "f7") }), None, SHOP, vec![ty], Some("123456"), true),
-            ("typing into a field named 2fa_token", text_field(input("text", "2fa_token")), None, SHOP, vec![ty], Some("123456"), true),
-            ("typing into a field named verifyIt", text_field(input("text", "verifyIt")), None, SHOP, vec![ty], Some("123456"), true),
-            ("typing the name on the card", text_field(input("text", "card_name")), None, SHOP, vec![ty], Some("Ali"), true),
-            ("typing a card number into a note field", text_field(input("text", "note")), None, SHOP, vec![ty], Some("4111 1111 1111 1111"), true),
-            ("typing a phone number into a note field", text_field(input("text", "note")), None, SHOP, vec![ty], Some("+961 3 123 456"), false),
-            ("a GET submit carrying a filled password", Facts { fields: vec![filled("text", "user"), filled("password", "pw")], ..submit("Log in", "get", "https://shop.test/login") }, None, SHOP, vec![click], None, true),
-            ("a password behind a filled email (GET)", Facts { fields: vec![filled("email", "e"), filled("password", "pw")], ..submit("Go", "get", "https://shop.test/x") }, None, SHOP, vec![click], None, true),
-            // Round 2: a tel box is a one-time code or card field by its autocomplete, name or label.
-            ("typing into a tel box with autocomplete one-time-code", text_field(Field { t: "tel".into(), a: "one-time-code".into(), ..input("tel", "token") }), None, SHOP, vec![ty], Some("123456"), true),
-            ("typing into a tel box with autocomplete cc-exp", text_field(Field { t: "tel".into(), a: "cc-exp".into(), ..input("tel", "x") }), None, SHOP, vec![ty], Some("1228"), true),
-            ("typing into a tel box named pin", text_field(input("tel", "pin")), None, SHOP, vec![ty], Some("1234"), true),
-            ("typing a phone number into a tel box", text_field(input("tel", "phone")), None, SHOP, vec![ty], Some("+961 3 123 456"), false),
-            // Round 2: offsite sends and ID or bank numbers keep asking.
-            ("a GET submit sending a filled email to another site", Facts { fields: vec![filled("email", "e")], ..submit("Go", "get", "https://other.test/x") }, None, SHOP, vec![click], None, true),
-            ("typing into an IBAN field", text_field(input("text", "iban")), None, SHOP, vec![ty], Some("x"), true),
-            // Round 2: a filled secret field outside any form, and a button-like click.
-            ("Verify with a filled code box outside a form", Facts { page_fields: vec![filled("text", "mfa_code")], ..button("Verify") }, None, SHOP, vec![click], None, true),
-            ("Verify with only a filled email on the page", Facts { page_fields: vec![filled("email", "e")], ..button("Verify") }, None, SHOP, vec![click], None, false),
-            ("a link with a filled code box on the page", Facts { tag: "a".into(), role: "link".into(), href: "https://shop.test/items".into(), page_fields: vec![filled("text", "mfa_code")], ..Default::default() }, None, SHOP, vec![click], None, false),
-            ("Enter in a form with a filled code field", Facts { in_form: true, method: "get".into(), fields: vec![filled("text", "otp_code")], ..text_field(input("text", "note")) }, None, SHOP, vec![Act::Type { enter: true }], Some("x"), true),
-            ("a GET submit carrying only a filled email", Facts { fields: vec![filled("email", "e")], ..submit("Go", "get", "https://shop.test/x") }, None, SHOP, vec![click], None, false),
-            ("a button on a chat site", button("Open"), None, "https://web.whatsapp.com/", vec![click], None, true),
-            ("Enter on a mail site", Facts { in_form: true, method: "get".into(), ..text_field(input("text", "to")) }, None, "https://mail.google.com/mail/u/0", vec![Act::Type { enter: true }], Some("x"), true),
+            ("a Continue that posts to /payment", submit("Continue", "post", "https://shop.test/payment"), None, SHOP, vec![click], None, true),
+            ("Place order on a cart page", Facts { nearby: "Subtotal: $25.00".into(), ..button("Place order") }, None, "https://shop.test/cart", vec![click], None, true),
+            ("a form that posts to /orders", submit("Continue", "post", "https://shop.test/orders"), None, SHOP, vec![click], None, true),
+            ("Enter in a form whose button says Pay", Facts { in_form: true, submitter: "Pay".into(), ..text_field(input("text", "note")) }, None, SHOP, vec![Act::Type { enter: true }], Some("x"), true),
+            ("a click into a frame on a Stripe page", stripe(Facts { tag: "iframe".into(), ..Default::default() }), None, SHOP, vec![click], None, true),
+            ("a drag dropped on a canvas on a Stripe page", Facts { tag: "div".into(), ..Default::default() }, Some(stripe(canvas.clone())), SHOP, vec![click], None, true),
+            // Round 1 (23/12/26): the page alone does not stop a click, only the target or where it goes.
+            ("a link to /orders", Facts { tag: "a".into(), href: "https://shop.test/orders".into(), ..button("Your orders") }, None, SHOP, vec![click], None, false),
+            ("a link to /billing", Facts { tag: "a".into(), href: "https://shop.test/settings/billing".into(), ..button("Billing") }, None, SHOP, vec![click], None, false),
+            ("a Place order link to #", Facts { tag: "a".into(), href: "https://shop.test/#".into(), ..button("Place order") }, None, SHOP, vec![click], None, true),
+            ("an Order now link to a product page", Facts { tag: "a".into(), href: "https://shop.test/p/7".into(), ..button("Order now") }, None, SHOP, vec![click], None, true),
+            ("a place-order class link", Facts { tag: "a".into(), href: "https://shop.test/p/7".into(), tokens: "btn place-order".into(), ..button("Go") }, None, SHOP, vec![click], None, true),
+            ("a #details link on a checkout page", Facts { tag: "a".into(), role: String::new(), href: "https://shop.test/checkout#details".into(), ..button("Details") }, None, "https://shop.test/checkout", vec![click], None, false),
+            ("an Order history link", Facts { tag: "a".into(), href: "https://shop.test/account/orders".into(), ..button("Order history") }, None, SHOP, vec![click], None, false),
+            ("an Order now link to /checkout", Facts { tag: "a".into(), href: "https://shop.test/checkout".into(), ..button("Order now") }, None, SHOP, vec![click], None, true),
+            ("a Buy now link to a product page", Facts { tag: "a".into(), href: "https://shop.test/p/7".into(), ..button("Buy now") }, None, SHOP, vec![click], None, true),
+            ("Enter in a card field outside a form", text_field(Field { a: "cc-number".into(), ..input("text", "cc") }), None, SHOP, vec![Act::Type { enter: true }], Some("4111 1111 1111 1111"), true),
+            ("Remove item on a cart page", Facts { nearby: "Subtotal: $25.00".into(), ..button("Remove item") }, None, "https://shop.test/cart", vec![click], None, false),
+            ("a plain Next on a /cart page", button("Next"), None, "https://shop.test/cart", vec![click], None, false),
+            ("Edit address on a checkout page", button("Edit address"), None, "https://shop.test/checkout", vec![click], None, false),
+            // Round 2 (23/12/26): on a page that is itself a payment page, any button or part Iron
+            // cannot see into stops; links by where they go, and order-changing controls, go.
+            ("Show more on a page with a card field", Facts { page_fields: vec![Field { a: "cc-number".into(), ..input("text", "x") }], ..button("Show more") }, None, SHOP, vec![click], None, true),
+            ("round 3: Continue next to a total alone (a dashboard)", Facts { nearby: "Order total: $25.00".into(), ..button("Continue") }, None, "https://pos.test/dashboard", vec![click], None, false),
+            ("Continue next to a total on a card page", Facts { nearby: "Order total: $25.00".into(), page_fields: vec![Field { a: "cc-number".into(), ..input("text", "x") }], ..button("Continue") }, None, SHOP, vec![click], None, true),
+            ("round 3: a plain Next on a page that only loads Stripe", stripe_script(button("Next")), None, "https://app.test/settings", vec![click], None, false),
+            ("a plain Next on a page showing a Stripe frame", stripe(button("Next")), None, "https://app.test/settings", vec![click], None, true),
+            ("Continue next to a total on a page that loads Stripe", Facts { nearby: "Total: $25.00".into(), ..stripe_script(button("Continue")) }, None, "https://shop.test/cart", vec![click], None, true),
+            ("Continue next to a total on a page with only Stripe telemetry", Facts { nearby: "Total: $25.00".into(), hosts: vec!["m.stripe.network".into()], ..button("Continue") }, None, "https://shop.test/cart", vec![click], None, false),
+            ("Continue on a page that loads Stripe, no total", stripe_script(button("Continue")), None, "https://shop.test/cart", vec![click], None, false),
+            ("a plain Continue on a checkout page", button("Continue"), None, "https://shop.test/checkout", vec![click], None, true),
+            ("Enter in a form on a payment page", Facts { in_form: true, ..text_field(input("text", "note")) }, None, "https://shop.test/pay", vec![Act::Type { enter: true }], Some("x"), true),
+            ("Next on /payment/confirm", button("Next"), None, "https://shop.test/payment/confirm", vec![click], None, true),
+            ("round 3: a button on a /payments report", button("Export"), None, "https://pos.test/reports/payments", vec![click], None, false),
+            ("round 3: Save on payment-methods settings", button("Save"), None, "https://app.test/settings/payment-methods", vec![click], None, false),
+            ("round 3: Next on an article about paying", button("Next"), None, "https://blog.test/how-to-pay-online", vec![click], None, false),
+            ("a closed component on a checkout page", Facts { tag: "pay-box".into(), opaque: true, ..Default::default() }, None, "https://shop.test/checkout", vec![click], None, true),
+            ("a frame on a page with a card field", Facts { tag: "iframe".into(), page_fields: vec![Field { a: "cc-number".into(), ..input("text", "x") }], ..Default::default() }, None, SHOP, vec![click], None, true),
+            ("Remove item on a checkout page", Facts { nearby: "Total: $25.00".into(), ..button("Remove item") }, None, "https://shop.test/checkout", vec![click], None, false),
+            ("Increase quantity on a checkout page", button("Increase quantity"), None, "https://shop.test/checkout", vec![click], None, false),
+            ("Back on a payment page", button("Back"), None, "https://shop.test/payment", vec![click], None, false),
+            ("Arabic edit on a checkout page", button("تعديل العنوان"), None, "https://shop.test/checkout", vec![click], None, false),
+            ("a click into a text field on a checkout page", text_field(input("text", "note")), None, "https://shop.test/checkout", vec![click], None, false),
+            ("a link to the cart on a checkout page", Facts { tag: "a".into(), role: String::new(), href: "https://shop.test/cart".into(), ..button("Your cart") }, None, "https://shop.test/checkout", vec![click], None, false),
+            ("Remove that also says Pay", button("Remove and pay"), None, "https://shop.test/checkout", vec![click], None, true),
+            ("Continue with an edit class on a checkout page", Facts { tokens: "address-edit__submit".into(), ..button("Continue") }, None, "https://shop.test/checkout", vec![click], None, true),
+            ("round 3: a form submit on a page that only loads Stripe", stripe_script(submit("Save", "post", "https://app.test/settings")), None, "https://app.test/settings", vec![click], None, false),
+            ("a form submit on a page showing a Stripe frame", stripe(submit("Save", "post", "https://app.test/settings")), None, "https://app.test/settings", vec![click], None, true),
         ];
         for (what, f, drop, url, acts, typed_text, want) in table {
             let pg = page(url);
             let mut why = assess_all(&f, &pg, &acts);
             why.extend(drop.iter().flat_map(|d| assess(d, &pg, Act::Click)));
             why.extend(typed_text.and_then(typed));
-            let mut free_why = why.clone();
-            free_why.extend(free_reasons(&f, drop.as_ref(), &acts));
-            assert_eq!(asks(true, &free_why), want, "{what}: {free_why:?}");
-            // Off: exactly today's rule, any reason asks.
-            assert_eq!(asks(false, &why), !why.is_empty(), "{what} (off)");
-            if !want && !["a plain button", "a drag dropped on a plain box", "a plain click in a big form", "Verify with only a filled email on the page", "a link with a filled code box on the page"].contains(&what) {
-                assert!(!why.is_empty(), "{what}: the switch should be skipping a real bar");
-            }
+            assert_eq!(!pay_reasons(&why).is_empty(), want, "{what}: {why:?}");
         }
-    }
-
-    #[test]
-    fn navigation_asks_with_the_switch() {
-        for s in ["https://a.test/checkout/pay", "https://a.test/orders/7", "https://a.test/%63heckout", "https://a.test/x/donate", "https://a.test/billing"] {
-            assert!(nav_asks(&page(s), true) && nav_asks(&page(s), false), "{s}");
-        }
-        // Fix round 1: send addresses keep asking with the switch on; only delete ones go.
-        for s in ["https://a.test/t/1/reply", "https://a.test/x/send?y=1", "https://a.test/compose"] {
-            assert!(nav_asks(&page(s), true) && nav_asks(&page(s), false), "{s}");
-        }
-        for s in ["https://a.test/items/7/delete", "https://a.test/x/unsubscribe"] {
-            assert!(!nav_asks(&page(s), true) && nav_asks(&page(s), false), "{s}");
-        }
-        assert!(!nav_asks(&page("https://a.test/items/7"), false) && !nav_asks(&page("https://a.test/items/7"), true));
     }
 
     #[test]
     fn totals() {
-        assert!(total_nearby("Subtotal 12.00 USD"));
-        assert!(total_nearby("Order total: €9"));
-        assert!(!total_nearby("Total: 3 items"));
-        assert!(!total_nearby("Price $5, no sum word"));
-        assert!(!total_nearby(""));
-        assert!(total_nearby("المجموع ٥٠ L.L."));
-        assert!(total_nearby("مجموع الطلب: 12 ر.س"));
+        assert!(total_window("Subtotal 12.00 USD").is_some());
+        assert!(total_window("Order total: €9").is_some());
+        assert!(total_window("Total: 3 items").is_none());
+        assert!(total_window("Price $5, no sum word").is_none());
+        assert!(total_window("").is_none());
+        assert!(total_window("المجموع ٥٠ L.L.").is_some());
+        assert!(total_window("مجموع الطلب: 12 ر.س").is_some());
     }
 
     #[test]
     fn typed_text_that_looks_personal() {
         // Round 2: a card number is found whatever else the text holds.
         for t in ["me@x.test 4111 1111 1111 1111", "call 555 123 4567, card 4111 1111 1111 1111", "4111111111111111 and +961 3 123 456"] {
-            assert_eq!(typed(t).map(|r| r.why).as_deref(), Some(CARD_WHY), "{t}");
+            assert_eq!(typed(t).map(|r| r.why).as_deref(), Some("the text looks like a card number"), "{t}");
         }
         for (t, want) in [
             ("ali@example.com", "an email address"),

@@ -43,8 +43,6 @@ impl Run {
         self.report("multiwin: a tab in window 2 gets ACL denials for every chrome command (new_tab included)", r);
         let r = self.mw_click(b);
         self.report("multiwin: a click on chrome-2 earns no gesture credit; a click on window 2's page does while window 2 is in front (control nochromeset fails this)", r);
-        let r = self.mw_bar(a1);
-        self.report("multiwin P4: a press on Allow's spot in chrome-2 does not answer the bar window 1 shows, nor does chrome-2's agent_answer; window 1's own click does", r);
         let r = self.mw_claude(a1);
         self.report("multiwin P4: a Claude answer goes on when another window comes to the front; a tab switch in its own window still stops it", r);
         let r = self.mw_resize(b);
@@ -60,8 +58,6 @@ impl Run {
         self.report("multiwin P2a: a sleeping tab whose wake fails on the move stays open in the new window (the move is not undone)", r);
         let r = self.mw_move_fail();
         self.report("multiwin P2a fix: a failed reparent puts the tab back (same view, its window, active) and the new window goes", r);
-        let r = self.mw_move_bar();
-        self.report("multiwin P2a fix: a question bar about a tab that moves is answered no (control movekeepbar fails this)", r);
         let old2 = ipc_guard::Caller::from(2);
         let r = self.mw_close2(a1);
         self.report("multiwin: closing window 2 closes only its tabs (Recently Closed + its pages), frees its chrome label first, moves the front window to 1", r);
@@ -568,52 +564,6 @@ impl Run {
         out
     }
 
-    fn mw_bar(&self, a1: u32) -> Result<String, String> {
-        if tabs::win_of(&self.app, a1) != Some(1) {
-            return Err(format!("the bar's tab {a1} is in window {:?}, not 1", tabs::win_of(&self.app, a1)));
-        }
-        let url = self.fx.url("127.0.0.1", "/cart?token=secret");
-        // The usual test question, bound to window 1's tab.
-        let bind = confirm::Binding { tab: a1, ..test_bind(&Url::parse(&url).unwrap()) };
-        let (tx, rx) = channel();
-        {
-            let (app, req, seen) = (self.app.clone(), confirm::Request { bind: bind.clone(), ..test_req(&Url::parse(&url).unwrap(), confirm::Kind::Once, false) }, agent::stops());
-            thread::spawn(move || {
-                let _ = tx.send(confirm::ask_within(&app, req, seen, Duration::from_secs(60)));
-            });
-        }
-        let (id, b, _, shown) = self.shown()?;
-        self.armed(shown);
-        let (ax, ay) = mid(&b, "allow");
-        let mut bad = vec![];
-        confirm::mouse(true, Some((2, (ax, ay))));
-        confirm::mouse(false, Some((2, (ax, ay))));
-        if !confirm::is_open(id) {
-            bad.push("a press and release on Allow's spot in chrome-2 answered".to_string());
-        }
-        confirm::mouse(true, Some((2, (ax, ay))));
-        confirm::mouse(false, Some((1, (ax, ay))));
-        if !confirm::is_open(id) {
-            bad.push("pressed in chrome-2, released on Allow in chrome-1: answered".to_string());
-        }
-        let deny = self.mw_read("chrome-2", &format!("window.__TAURI_INTERNALS__.invoke('agent_answer', {{ id: {id}, choice: 'deny' }}).then(() => 'ok', e => 'refused: ' + e)"))?;
-        if !deny.starts_with("refused") || !confirm::is_open(id) {
-            bad.push(format!("agent_answer deny from chrome-2: {deny:?}, open {}", confirm::is_open(id)));
-        }
-        // The good case: window 1's own press and release on Allow.
-        click_at(ax, ay);
-        let spent = rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("tool thread: {e}")).and_then(|r: Asked| r.map_err(|e| format!("asked: {e}"))).and_then(|p| p.spend(&self.app, &bind).map_err(|e| format!("spend: {e}")));
-        if spent.is_err() {
-            bad.push(format!("window 1's click on Allow: {spent:?}"));
-        }
-        confirm::deny_all();
-        if bad.is_empty() {
-            Ok(format!("bar {id} stayed open through chrome-2's press, a cross-window drag and chrome-2's deny ({deny}); chrome-1's click allowed it"))
-        } else {
-            Err(bad.join("; "))
-        }
-    }
-
     fn mw_claude(&self, a1: u32) -> Result<String, String> {
         use crate::claude::{self, Event};
         let fake = self.fake();
@@ -917,29 +867,4 @@ impl Run {
         Ok(format!("move refused ({}); same view {ptr1:#x} in {win1}, active in window 1; windows {before:?}", r.unwrap_err()))
     }
 
-    fn mw_move_bar(&self) -> Result<String, String> {
-        let m = self.mw_tab_in("mvQ", 1)?;
-        tabs::switch(&self.app, m)?;
-        let url = self.mw_url("mvQ");
-        let mut req = test_req(&url, crate::confirm::Kind::Once, false);
-        req.bind.tab = m;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (app, seen) = (self.app.clone(), agent::stops());
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::confirm::ask_within(&app, req, seen, Duration::from_secs(8)).map(|_| ()));
-        });
-        let asked = wait(|| crate::confirm::head_id().is_some());
-        let before = self.mw_slots();
-        let to = tabs::move_to_new_window(&self.app, m);
-        let got = rx.recv_timeout(Duration::from_secs(12)).map_err(|e| e.to_string())?;
-        crate::confirm::deny_all();
-        for s in self.mw_slots().into_iter().filter(|s| !before.contains(s)) {
-            crate::wins::close(&self.app, s);
-        }
-        let cleaned = wait(|| self.mw_slots() == before && self.sl_tab(m).is_none());
-        if !asked || to.is_err() || got != Err(crate::confirm::TAB_MOVED) || !cleaned {
-            return Err(format!("bar raised {asked}; move {to:?}; the question got {got:?} (want {:?}); cleanup {cleaned}", crate::confirm::TAB_MOVED));
-        }
-        Ok(format!("the bar for tab {m} was answered {:?} when it moved to window {}", crate::confirm::TAB_MOVED, to.unwrap_or_default()))
-    }
 }

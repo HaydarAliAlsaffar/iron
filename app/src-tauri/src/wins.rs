@@ -330,7 +330,6 @@ pub fn close(app: &AppHandle, slot: u8) {
     let app = app.clone();
     std::thread::spawn(move || {
         crate::tabs::close_win(&app, slot);
-        crate::confirm::slot_closed(&app, slot);
         let a = app.clone();
         let _ = app.run_on_main_thread(move || {
             #[cfg(target_os = "macos")]

@@ -472,7 +472,6 @@ fn finish(app: &AppHandle, gone: &[u64], why: &str) {
         return;
     }
     crate::agent::input_barrier();
-    crate::confirm::wake();
     let (any, wiped) = crate::tabs::end_stores(app, gone, WIPE_WAIT);
     if !wiped {
         crate::agent_tools::note("a sign-in wipe did not answer", "", "WebKit did not confirm in 5 seconds; the pages are closed anyway.");
@@ -533,7 +532,6 @@ fn end_later(app: &AppHandle, pick: impl Fn(&Store) -> bool, why: String, text: 
     if gone.is_empty() {
         return;
     }
-    crate::confirm::wake();
     let app = app.clone();
     std::thread::spawn(move || {
         finish(&app, &gone, &why);
@@ -688,7 +686,6 @@ fn close(app: &AppHandle, gens: &[u64], why: &str) {
         return;
     }
     crate::agent::input_barrier();
-    crate::confirm::wake();
     if crate::tabs::reap(app, gens) {
         crate::agent_tools::note("closed hidden pages", "", why);
     }

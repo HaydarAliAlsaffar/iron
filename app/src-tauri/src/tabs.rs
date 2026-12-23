@@ -50,18 +50,6 @@ fn max_tabs() -> usize {
         n => n,
     }
 }
-/// The next freeze number (every freeze of any tab gets its own).
-fn next_freeze() -> u64 {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    N.fetch_add(1, Ordering::SeqCst) + 1
-}
-
-/// May an answer for freeze `given` unfreeze a tab that is `frozen` with freeze number `current`?
-/// Only the exact freeze it was raised for.
-fn freeze_current(frozen: bool, current: u64, given: u64) -> bool {
-    frozen && current == given
-}
-
 /// Most tabs in the agent group (shared tabs, tabs Claude opened and hidden pages).
 pub const MAX_AGENT_TABS: usize = 10;
 /// `open_agent` refused: the group already has `MAX_AGENT_TABS`.
@@ -73,35 +61,54 @@ pub const AGENT_FRAME: f64 = 3.0;
 /// A page may open a new tab at most this often (WebKit tells us nothing about user clicks).
 const POPUP_GAP: Duration = Duration::from_millis(800);
 
-/// How long the navigation stop lasts after an agent click or Enter that did not ask.
-pub const GUARD: Duration = Duration::from_secs(2);
+/// How long an outside client's (agent.sock) touch keeps a tab's payment watch on. shortcut: an
+/// outside call has no run that ends, so a fixed time after its last action; upgrade to the
+/// connection's life if a client needs longer.
+pub const OUTSIDE_WATCH: Duration = Duration::from_secs(10 * 60);
 /// Navigations the stop cancelled (selftest counter).
 pub static STEPS_STOPPED: AtomicUsize = AtomicUsize::new(0);
 
-/// The navigation stop, pure: is a navigation to `url` at `now` cancelled? Only inside the guard
-/// time and only for a path that looks like a purchase, a send or a delete (risk.rs `nav_asks`; with
-/// Let Claude Act Without Asking on, a purchase or send one), or a form sent again (`resubmit`: a reload or
-/// Back onto a POST result). The one address Ali let through with
-/// Continue passes once.
-fn guard_stops(guard: Option<Instant>, now: Instant, pass: &mut Option<String>, url: &Url, resubmit: bool) -> bool {
-    if !guard.is_some_and(|g| now < g) || !(resubmit || crate::risk::nav_asks(url, crate::grants::full())) {
-        return false;
+/// The payment watch on a tab a Claude run acted in, scripted or opened (round 2, 23/12/26). While
+/// that run lasts, every navigation there (a page, a frame, each server redirect, a popup) to a
+/// payment address is cancelled, unless the run's allowance is for that address's own host.
+/// Top-frame navigations only (each server redirect too); frames load (round 3).
+#[derive(Clone, Debug)]
+pub struct PayWatch {
+    /// The stop mark of the call that armed it: the watch ends when its run ends or a Stop comes.
+    seen: u64,
+    /// The hosts the run's chat allowance covers, taken when armed (an allowance only starts a run).
+    allowed: Vec<String>,
+    /// When it was armed (an outside client's watch lasts OUTSIDE_WATCH from here).
+    at: Instant,
+}
+
+impl PayWatch {
+    pub fn new(seen: u64) -> Self {
+        PayWatch { seen, allowed: crate::paystop::allowed(crate::agent::job_of(seen)), at: Instant::now() }
     }
-    // Continue lets that exact address through once: the query too (/delete?id=2 is not ?id=1), not
-    // the fragment. A page that adds a timestamp asks again.
-    let exact = |u: &Url| {
-        let mut u = u.clone();
-        u.set_fragment(None);
-        if crate::agent_tools::act_control("anyquery") {
-            u.set_query(None);
-        }
-        u
-    };
-    if pass.as_deref().and_then(|p| Url::parse(p).ok()).is_some_and(|p| exact(&p) == exact(url)) {
-        *pass = None;
-        return false;
+
+    /// Lock-free (atomics only): on_navigation runs it on the main thread under the tab lock.
+    fn live(&self, now: Instant) -> bool {
+        !crate::agent::stopped(self.seen) && self.in_time(now)
     }
-    true
+
+    /// A sidebar run's watch lasts the run; an outside call's, OUTSIDE_WATCH.
+    fn in_time(&self, now: Instant) -> bool {
+        crate::agent::job_of(self.seen) != 0 || now < self.at + OUTSIDE_WATCH
+    }
+}
+
+/// The navigation stop, pure: is a navigation to `url` cancelled? Only with a watch whose run is
+/// `live`, and only for a payment address (risk.rs `pay_path`) on a host the run's allowance does not
+/// cover (the source page's allowance is never the destination's). It is a payment stop.
+fn guard_stops(w: Option<&PayWatch>, live: bool, url: &Url) -> bool {
+    let Some(w) = w else { return false };
+    live && crate::risk::pay_path(url) && !w.allowed.iter().any(|h| Some(h.as_str()) == url.host_str())
+}
+
+/// `guard_stops` with the watch's own liveness, now.
+fn watch_stops(w: Option<&PayWatch>, url: &Url) -> bool {
+    guard_stops(w, w.is_some_and(|w| w.live(Instant::now())), url)
 }
 
 /// New-window requests from tabs that were refused, and that became a tab (selftest counters).
@@ -141,22 +148,12 @@ pub struct Tab {
     // document in the tab, a same-address reload too, so the Claude pane can drop an old answer.
     #[serde(rename = "doc")]
     pub commits: u32,
-    /// Shared with Claude: in the agent group (see `share` and `open_agent`). The chrome draws its frame.
+    /// In Claude's group (a tab Claude opened or its task started on; see `open_agent`). The chrome draws its frame.
     pub agent: bool,
-    /// The origin Claude was let into on this tab (grants::origin_key). A page that commits any other
-    /// origin freezes the tab until it is allowed. Memory only.
-    #[serde(skip)]
-    allowed: Option<String>,
-    /// The page went to an origin that is not allowed yet. Claude's tools refuse the tab until then.
+    /// A Claude tab that is closing (its job ended or Stop came before it settled): every load is
+    /// cancelled and Claude's tools refuse it. Memory only.
     #[serde(skip)]
     frozen: bool,
-    /// The approval in `allowed` is single use: the next commit spends it (http origins and `ask` sites).
-    #[serde(skip)]
-    once: bool,
-    /// The number of the freeze this tab is in now (0 before any). Each freeze gets a new one, and an
-    /// answer only unfreezes the exact freeze it was asked for.
-    #[serde(skip)]
-    freeze: u64,
     // How many load watches this tab has had (see `watch`).
     #[serde(skip)]
     watches: u32,
@@ -165,13 +162,15 @@ pub struct Tab {
     requests: u32,
     // Page zoom, 1.0 is 100%. Per tab; the level for a site is saved in sitezoom.rs. The chrome shows it in the address bar.
     pub zoom: f64,
-    /// The navigation stop (step 5): until this time, a navigation whose path looks like a purchase,
-    /// a send or a delete is cancelled. Set by an agent click or Enter that did not ask.
+    /// The payment watch (`PayWatch`): set by a Claude action, script or open_url here.
     #[serde(skip)]
-    guard: Option<Instant>,
-    /// The one address the stop lets through (Ali pressed Continue). Used once.
+    watch: Option<PayWatch>,
+    /// The sidebar jobs that acted or ran scripts here, so their end cleans this tab too (round 2).
     #[serde(skip)]
-    nav_pass: Option<String>,
+    runs: Vec<u64>,
+    /// Ali's own press let a payment navigation through: its redirects go too, until the next commit.
+    #[serde(skip)]
+    ali_nav: bool,
     /// The address the stop cancelled last, for the tool to ask about.
     #[serde(skip)]
     stopped: Option<String>,
@@ -271,7 +270,7 @@ pub struct Tab {
     /// The tab the last Claude click here opened, for that click's result (taken once).
     #[serde(skip)]
     popped: Option<u32>,
-    /// A popup whose 2 s navigation stop came from its opener's click: that opener (a stop here is
+    /// A popup whose payment watch came from its opener's click: that opener (a stop here is
     /// that click's to ask about). None once Claude clicks in this tab itself.
     #[serde(skip)]
     guard_from: Option<u32>,
@@ -302,7 +301,7 @@ pub struct Tab {
 
 impl Tab {
     fn blank(id: u32) -> Tab {
-        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, allowed: None, frozen: false, once: false, freeze: 0, watches: 0, requests: 0, zoom: 1.0, guard: None, nav_pass: None, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, reader: 0, reader_of: 0, slept: None, seen: Instant::now(), touched: false, woke: false, hint: None, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None, win: 1, moves: 0 }
+        Tab { id, title: String::new(), url: String::new(), target: String::new(), loaded: false, failed: false, crashed: false, lazy: false, home: false, mode: "full", fav: String::new(), stall: None, commits: 0, agent: false, frozen: false, watches: 0, requests: 0, zoom: 1.0, watch: None, runs: Vec::new(), ali_nav: false, stopped: None, asking: false, job: 0, side: 0, added: false, opened: false, hidden: false, settled: 0, store: 0, sealed: false, from: Vec::new(), asleep: false, pinned: false, audible: false, muted: false, reader: 0, reader_of: 0, slept: None, seen: Instant::now(), touched: false, woke: false, hint: None, slept_url: None, wake_fails: 0, wake_gen: 0, popup: false, act: None, claude_act: None, popped: None, guard_from: None, file: None, app_asking: false, app_refused: false, app_noclick: None, app_pending: None, win: 1, moves: 0 }
     }
 
     fn home(id: u32) -> Tab {
@@ -364,9 +363,6 @@ struct Inner {
     /// Every tab id Iron ever sealed, for the life of the app (never cleared; ids are never reused).
     /// A new tab whose opener chain holds one is sealed, even if that tab has closed.
     sealed_ever: HashSet<u32>,
-    /// Set by `freeze_shared` (the agent is starting or on), under the same lock `share` reads it with,
-    /// so a share can never fall between the snapshot and the start. Cleared by Stop or a failed start.
-    agent_on: bool,
     /// Hidden pages that closed lately, as (id, owner), newest last: a call that still names one gets
     /// "That tab was closed." Memory only, capped.
     gone: Vec<(u32, u64)>,
@@ -693,8 +689,8 @@ fn top(app: &AppHandle, slot: u8) -> f64 {
     with(app, |i| i.win(slot).map_or(DEFAULT_TOP, |w| w.top.max(DEFAULT_TOP) + if w.overlay >= OVERLAY_FULL { 0 } else { w.overlay })) as f64
 }
 
-/// Where window `slot`'s tabs start under the chrome's bars, without any open list (confirm.rs: the
-/// confirm bar must sit wholly above this).
+/// Where window `slot`'s tabs start under the chrome's bars, without any open list (the selftest).
+#[cfg(feature = "selftest")]
 pub fn inset_top(app: &AppHandle, slot: u8) -> f64 {
     with(app, |i| i.win(slot).map_or(DEFAULT_TOP, |w| w.top.max(DEFAULT_TOP))) as f64
 }
@@ -730,8 +726,6 @@ pub fn layout_slot(app: &AppHandle, slot: u8) -> tauri::Result<()> {
         c.set_position(LogicalPosition::new(0.0, 0.0))?;
         c.set_size(size)?;
     }
-    // The confirm bar's checks read where the tabs start and how tall the window is.
-    crate::confirm::set_layout(slot, inset_top(app, slot), size.height);
     let (top, left) = (top(app, slot), left(app, slot));
     let (cw, ch) = ((size.width - left).max(1.0), (size.height - top).max(1.0));
     for t in all(app).into_iter().filter(|t| t.win == slot) {
@@ -886,9 +880,21 @@ fn group_tab(t: &Tab, active: bool) -> GroupTab {
     GroupTab { id: t.id, title: t.title.clone(), url: t.url.clone(), active, loading: !t.loaded && !t.lazy && !t.failed, failed: t.failed, frozen: t.frozen, nav: t.commits, job: t.job, hidden: t.hidden, settled: t.commits > 0 && t.settled == t.commits, store: t.store, sleeping: t.lazy || t.asleep }
 }
 
-/// The agent group, in tab order. Tabs outside it never show up here.
+/// Every tab Claude may use, in tab order (23/12/26: every tab, not only shared ones; agent_tools
+/// filters by owner).
 pub fn group(app: &AppHandle) -> Vec<GroupTab> {
+    with(app, |i| i.tabs.iter().map(|t| group_tab(t, i.shown(t.id))).collect())
+}
+
+/// Claude's own tabs only (shared or opened), the old `group`: the selftest's view.
+#[cfg(feature = "selftest")]
+pub fn agent_group(app: &AppHandle) -> Vec<GroupTab> {
     with(app, |i| i.tabs.iter().filter(|t| t.agent).map(|t| group_tab(t, i.shown(t.id))).collect())
+}
+
+/// How many tabs are Claude's own (shared or opened, hidden pages too)? The cap counts these.
+pub fn agent_count(app: &AppHandle) -> usize {
+    with(app, |i| i.tabs.iter().filter(|t| t.agent).count())
 }
 
 /// Is this tab in the agent group?
@@ -1042,43 +1048,25 @@ pub fn sealed_now(app: &AppHandle) {
 }
 
 /// Did Iron fill a password in tab `id` (or in a tab that opened it, before or after the fill)?
-/// javascript_tool refuses such a tab (CiC round 4); the selftest reads it too.
+/// The selftest reads it (Claude's tools no longer refuse such a tab, 23/12/26).
+#[cfg(feature = "selftest")]
 pub fn is_sealed(app: &AppHandle, id: u32) -> bool {
     with(app, |i| i.tabs.iter().any(|t| t.id == id && t.sealed))
 }
 
-/// What a page commit at `origin` does to an agent tab, as (frozen, allowed). Frozen is sticky: only
-/// Ali's answer for that navigation unfreezes it (`agent_allow`), never a later commit, not even one
-/// back to the allowed origin. A commit that matches the approval is fine, and a single-use approval
-/// is spent by it. Anything else freezes the tab.
-fn commit_state(frozen: bool, allowed: Option<&str>, once: bool, origin: Option<&str>) -> (bool, Option<String>) {
-    if frozen || origin.is_none() || origin != allowed {
-        return (true, allowed.map(str::to_string));
-    }
-    (false, if once { None } else { allowed.map(str::to_string) })
-}
-
-/// Does sharing start the tab frozen? When the agent is on, or `freeze_shared` has begun turning it on.
-fn share_freezes(on: bool, agent_on: bool, starting: bool) -> bool {
-    on && (agent_on || starting)
-}
-
-/// Share a tab with Claude, or stop sharing it. Either way, a click made earlier in the page is no
-/// longer good for a download (the ledger's own rule for a new page), and the tab's frame is redrawn.
-/// Sharing needs a page address (not home; a sleeping or restored tab is fine and stays asleep) and
-/// room in the group. A tab shared while the agent is on starts frozen, and agent_tools decides at once: an
-/// https site that is not blocked is granted for this session (sharing is Ali's own act), anything
-/// else (http, blocked) asks or stays frozen.
+/// Put a tab in Claude's group, or take it out (selftests only since round 1, 23/12/26: the tab
+/// menu item is gone, and Claude can use every tab anyway). A group tab gets Claude's frame. Either way, a click made earlier in the page
+/// is no longer good for a download (the ledger's own rule for a new page), and the tab's frame is
+/// redrawn. Sharing needs a page address (not home; a sleeping or restored tab is fine and stays
+/// asleep) and room in the group.
+#[cfg(feature = "selftest")]
 pub fn share(app: &AppHandle, id: u32, on: bool) -> Result<(), String> {
     share_with(app, id, on, None)
 }
 
-/// The sidebar's agent mode (step 7) shares the tab it starts on, whatever the agent switch says:
-/// Ali's click is the consent. So the tab starts frozen and goes through the share decision, as if
-/// the switch were on. A tab already shared but never decided (shared while the switch was off, so
-/// not frozen and with no allowed origin) is frozen and decided now too. The tab then belongs to the
-/// job. `seen` is the job's stop mark: after a Stop or the job's end nothing is shared, checked under
-/// the same lock Stop's unsharing takes, and the share decision runs with that mark too.
+/// The sidebar's agent mode (step 7) shares the tab it starts on, whatever the agent switch says.
+/// The tab then belongs to the job. `seen` is the job's stop mark: after a Stop or the job's end
+/// nothing is shared, checked under the same lock Stop's unsharing takes.
 pub fn share_for_sidebar(app: &AppHandle, id: u32, seen: u64) -> Result<(), String> {
     share_with(app, id, true, Some(seen))
 }
@@ -1088,44 +1076,37 @@ pub const SHARE_STOPPED: &str = "Claude was stopped.";
 fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(), String> {
     let _op = op_lock(app);
     let sidebar = side.is_some();
-    let agent_on = crate::agent::is_on() || sidebar;
-    let (changed, check) = with(app, |i| {
+    let changed = with(app, |i| {
         if side.is_some_and(crate::agent::stopped) {
             return Err(SHARE_STOPPED.to_string());
         }
-        let starting = i.agent_on;
         let n = i.tabs.iter().filter(|t| t.agent).count();
         // A hidden page is never shared or unshared: unsharing would leave it as a non-agent tab.
         let t = i.tabs.iter_mut().find(|t| t.id == id && !t.hidden).ok_or("no such tab")?;
-        // A sleeping or restored tab may be shared as it is (CiC round 2): its saved address goes
-        // through the share decision now, and Claude's first tool call on it wakes it (`wake_agent`).
+        // A sleeping or restored tab may be shared as it is (CiC round 2): Claude's first tool call
+        // on it wakes it (`wake_agent`).
         if t.home || t.url.is_empty() {
             return Err("That tab has no page yet.".to_string());
         }
-        let undecided = sidebar && t.agent && !t.frozen && t.allowed.is_none();
         let was_agent = t.agent;
-        if t.agent == on && !undecided {
-            // Already shared and decided: the sidebar job takes it as its own.
+        if t.agent == on {
+            // Already shared: the sidebar job takes it as its own.
             if let Some(seen) = side {
                 t.job = crate::agent::job_of(seen);
             }
-            return Ok((false, None));
+            return Ok(false);
         }
         if on && !t.agent && n >= MAX_AGENT_TABS {
             return Err(format!("Claude can have {MAX_AGENT_TABS} tabs at most."));
         }
-        let freeze = share_freezes(on, agent_on, starting);
-        (t.agent, t.allowed, t.once, t.frozen, t.opened) = (on, None, false, freeze, false);
+        (t.agent, t.frozen, t.opened) = (on, false, false);
         if let Some(seen) = side {
             (t.job, t.added) = (crate::agent::job_of(seen), !was_agent);
         } else if !on {
             (t.job, t.added) = (0, false);
         }
-        (t.guard, t.nav_pass, t.stopped, t.asking) = (None, None, None, false);
-        if freeze {
-            t.freeze = next_freeze();
-        }
-        Ok((true, freeze.then(|| (t.url.clone(), t.commits, t.freeze))))
+        (t.watch, t.stopped, t.asking) = (None, None, false);
+        Ok(true)
     })?;
     // Shared with Claude: any camera or microphone grant the page holds ends (permissions.rs).
     if changed && on {
@@ -1145,33 +1126,7 @@ fn share_with(app: &AppHandle, id: u32, on: bool, side: Option<u64>) -> Result<(
         layout(app).map_err(|e| e.to_string())?;
         push(app);
     }
-    if let Some((url, nav, freeze)) = check {
-        crate::agent_tools::shared(app, id, &url, nav, freeze, side.unwrap_or_else(crate::agent::stops));
-    }
     Ok(())
-}
-
-/// The agent was just switched on: every tab shared while it was off is frozen now and must pass the
-/// same share decision as a tab shared while it was on. Returns (tab, address, commit number, freeze number).
-/// The tabs of a running sidebar job are its own and already decided: they are left alone.
-pub fn freeze_shared(app: &AppHandle) -> Vec<(u32, String, u32, u64)> {
-    let live = crate::agent::side_job();
-    with(app, |i| {
-        i.agent_on = true;
-        i.tabs
-            .iter_mut()
-            .filter(|t| t.agent && !(t.job != 0 && t.job == live))
-            .map(|t| {
-                (t.allowed, t.once, t.frozen, t.freeze) = (None, false, true, next_freeze());
-                (t.id, t.url.clone(), t.commits, t.freeze)
-            })
-            .collect()
-    })
-}
-
-/// The start that `freeze_shared` began failed: shares are not frozen any more.
-pub fn start_failed(app: &AppHandle) {
-    with(app, |i| i.agent_on = false);
 }
 
 /// A tab Claude opened that Ali has not used and that has not settled: frozen (its site undecided or
@@ -1194,9 +1149,10 @@ fn unsettled(t: &Tab) -> bool {
 /// blocks, never takes the operation lock (Stop runs on the main thread, which tab operations wait
 /// for). The layout change and the closes go on other threads.
 pub fn clear_agent(app: &AppHandle) {
-    stop_capture(app, with(app, |i| i.tabs.iter().filter(|t| t.agent).map(|t| t.id).collect()));
+    // Every tab, not only Claude's: its tools reach Ali's own tabs too (23/12/26), so a recorder or a
+    // script it left there ends at Stop as well.
+    stop_capture(app, with(app, |i| i.tabs.iter().filter(|t| !t.lazy).map(|t| t.id).collect()));
     let (gone, any, shut) = with(app, |i| {
-        i.agent_on = false;
         // Hidden pages leave the list in this same step, so none of them can become a tab.
         let gone = take_hidden(i, |_| true);
         let mut any = !gone.is_empty();
@@ -1206,10 +1162,11 @@ pub fn clear_agent(app: &AppHandle) {
                 t.frozen = true;
                 shut.push(t.id);
             } else {
-                (t.agent, t.allowed, t.frozen, t.once, t.opened) = (false, None, false, false, false);
+                (t.agent, t.frozen, t.opened) = (false, false, false);
             }
             any = true;
-            (t.guard, t.nav_pass, t.stopped, t.asking, t.job, t.added) = (None, None, None, false, 0, false);
+            (t.watch, t.stopped, t.asking, t.job, t.added) = (None, None, false, 0, false);
+            t.runs.clear();
         }
         (gone, any, shut)
     });
@@ -1454,7 +1411,15 @@ pub fn end_job(app: &AppHandle, job: u64) {
     if job == 0 {
         return;
     }
-    stop_capture(app, with(app, |i| i.tabs.iter().filter(|t| t.job == job).map(|t| t.id).collect()));
+    // Every tab the run acted or ran scripts in, Ali's own too: what its scripts left running ends.
+    // A stop the run's watch caught there that nobody took goes with it (round 3), and so does its watch.
+    stop_capture(app, with(app, |i| i.tabs.iter_mut().filter(|t| t.job == job || t.runs.contains(&job)).map(|t| {
+        t.runs.retain(|&r| r != job);
+        if t.watch.as_ref().is_none_or(|w| crate::agent::job_of(w.seen) == job) {
+            (t.watch, t.stopped) = (None, None);
+        }
+        t.id
+    }).collect()));
     let (gone, any, shut) = with(app, |i| {
         // Its hidden pages close (side_ended retired their stores first); they never become tabs.
         let gone = take_hidden(i, |t| t.job == job);
@@ -1465,8 +1430,8 @@ pub fn end_job(app: &AppHandle, job: u64) {
                 (t.frozen, any) = (true, true);
                 shut.push(t.id);
             } else if t.added {
-                (t.agent, t.allowed, t.frozen, t.once, t.opened, any) = (false, None, false, false, false, true);
-                (t.guard, t.nav_pass, t.stopped, t.asking) = (None, None, None, false);
+                (t.agent, t.frozen, t.opened, any) = (false, false, false, true);
+                (t.watch, t.stopped, t.asking) = (None, None, false);
             }
             (t.job, t.added) = (0, false);
         }
@@ -1509,14 +1474,23 @@ fn stop_capture(app: &AppHandle, ids: Vec<u32>) {
     let _ = (app, ids);
 }
 
-/// An agent click or Enter that did not ask is about to go: start the 2 s navigation stop in tab
-/// `id`, letting `pass` through once (Ali's Continue). Quick, memory only (the main thread calls it).
-pub fn arm_guard(app: &AppHandle, id: u32, pass: Option<String>) {
+/// A Claude click, Enter or script of the call with mark `seen` is about to go in tab `id`: its
+/// payment watch starts (or starts again). Quick, memory only (the main thread calls it).
+pub fn arm_guard(app: &AppHandle, id: u32, seen: u64) {
+    let w = PayWatch::new(seen);
     with(app, |i| {
-        if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id && t.agent) {
-            (t.guard, t.nav_pass, t.stopped, t.asking, t.guard_from) = (Some(Instant::now() + GUARD), pass, None, false, None);
+        if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id) {
+            arm_tab(t, w);
         }
     });
+}
+
+fn arm_tab(t: &mut Tab, w: PayWatch) {
+    let job = crate::agent::job_of(w.seen);
+    if job != 0 && !t.runs.contains(&job) {
+        t.runs.push(job);
+    }
+    (t.watch, t.stopped, t.asking, t.guard_from, t.ali_nav) = (Some(w), None, false, None, false);
 }
 
 /// The address the navigation stop cancelled in tab `id` since it was armed, if any (taken once).
@@ -1528,35 +1502,31 @@ pub fn take_stopped(app: &AppHandle, id: u32) -> Option<String> {
     with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.stopped.take()))
 }
 
-/// The address a wake's stop cancelled, left in place, and the tab marked `asking` in the same step:
-/// while Ali is asked, a job's end or a Stop counts the tab as unsettled and closes it (`unsettled`).
-/// `wake_continue` clears both.
-pub fn ask_stopped(app: &AppHandle, id: u32) -> Option<String> {
-    with(app, |i| {
-        let t = i.tabs.iter_mut().find(|t| t.id == id)?;
-        t.asking |= t.stopped.is_some();
-        t.stopped.clone()
-    })
+/// The same, only if the watch that caught it belongs to the job of the call with mark `seen`
+/// (round 3: another run's or an outside call's stop is not this call's to report).
+pub fn take_stopped_for(app: &AppHandle, id: u32, seen: u64) -> Option<String> {
+    let job = crate::agent::job_of(seen);
+    with(app, |i| i.tabs.iter_mut().find(|t| t.id == id && t.watch.as_ref().is_some_and(|w| crate::agent::job_of(w.seen) == job)).and_then(|t| t.stopped.take()))
 }
 
 /// Open a new tab in the agent group, in the background: the active tab stays active and nothing is
-/// focused. The tab's allowed origin is the address's own (the caller has checked and been allowed).
-/// `seen` is the call's stop mark (`agent::mark`): after a Stop, or the end of its sidebar job, nothing is opened.
+/// focused. `seen` is the call's stop mark (`agent::mark`): after a Stop, or the end of its sidebar job, nothing is opened.
 /// `store`: 0 for a visible agent tab, else a hidden page (Phase 4) in that in-memory store
 /// (hidden.rs), the one the call took when it began: never shown, not in the strip, history, session,
 /// Home or closed stack. The owner is the call's sidebar job (0 for outside clients). A store torn
 /// down since the call began gets nothing (`STORE_GONE`).
-pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) -> Result<u32, String> {
+pub fn open_agent(app: &AppHandle, url: Url, seen: u64, store: u64) -> Result<u32, String> {
     let hidden = store != 0;
     let job = crate::agent::job_of(seen);
     // The new tab shows its job's sidebar (the chat lives in the tab Ali asked from).
     let side = crate::claude::job_owner(job);
+    let watch = PayWatch::new(seen);
     let _op = op_lock(app);
     check_target(app, &url)?;
     if url.as_str().len() > MAX_URL {
         return Err("address too long".into());
     }
-    let origin = crate::grants::origin_key(&url).ok_or("only http and https web addresses")?;
+    crate::grants::origin_key(&url).ok_or("only http and https web addresses")?;
     if with(app, |i| i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs()) {
         return Err(TOO_MANY.into());
     }
@@ -1582,7 +1552,8 @@ pub fn open_agent(app: &AppHandle, url: Url, seen: u64, once: bool, store: u64) 
             return Err("no window".to_string());
         }
         // A tab the sidebar job opens is that job's own, from its first moment.
-        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, allowed: Some(origin), once, job, side, added: job != 0, opened: true, hidden, store, win, ..Tab::blank(i.next) });
+        // Watched from its first load, so a redirect of open_url's address is checked (round 2).
+        i.tabs.push(Tab { target: url.as_str().to_string(), agent: true, job, side, added: job != 0, opened: true, hidden, store, win, watch: Some(watch), ..Tab::blank(i.next) });
         Ok(i.next)
     })?;
     // The store goes to `build` as it was taken here, never read back from the list, so a page torn
@@ -1613,14 +1584,14 @@ fn owned_by_caller(tab_job: u64, seen: u64) -> bool {
     crate::agent_tools::visible(tab_job, crate::agent::job_of(seen), crate::agent::side_job())
 }
 
-/// May the call with mark `seen` act on agent tab `id` now (shared, and its owner)? Quick, memory
+/// May the call with mark `seen` act on tab `id` now (its owner, 23/12/26: any tab)? Quick, memory
 /// only: the main thread asks it right before Claude's native input.
 /// Also drops the tab's app link note (`take_app_refused`): it is called right before each action is
 /// sent, so only an app link tried during that action reaches its result.
 pub fn may_act(app: &AppHandle, id: u32, seen: u64) -> bool {
     let keep = crate::applinks::control("stalenote");
     with(app, |i| {
-        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store));
+        let t = i.tabs.iter_mut().find(|t| t.id == id && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store));
         t.map(|t| t.app_refused &= keep).is_some()
     })
 }
@@ -1632,7 +1603,7 @@ pub fn claude_gesture(app: &AppHandle, id: u32, seen: u64) {
         return;
     }
     with(app, |i| {
-        if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id && t.agent) {
+        if let Some(t) = i.tabs.iter_mut().find(|t| t.id == id) {
             (t.claude_act, t.popped) = (Some((Instant::now(), t.commits, seen)), None);
         }
     });
@@ -1684,14 +1655,8 @@ pub fn wake_agent(app: &AppHandle, id: u32, seen: u64) -> Result<bool, String> {
         if crate::agent::stopped(seen) {
             return Err(SHARE_STOPPED.to_string());
         }
-        let Some(t) = i.tabs.iter_mut().find(|t| t.id == id && t.agent && t.lazy && !t.frozen && owned_by_caller(t.job, seen)) else { return Ok(false) };
-        // A parked popup (Claude's click opened it; agent tabs never sleep otherwise) wakes with a 2 s
-        // navigation stop, as if from that click: its own address goes once, a redirect to a purchase,
-        // send or delete address stops and asks (`agent_tools::wake`).
-        if t.opened && !t.from.is_empty() && !popup_control("nowakeguard") {
-            (t.guard, t.nav_pass, t.guard_from) = (Some(Instant::now() + GUARD), Some(t.target.clone()), None);
-        }
-        // Any stop the wake's tool then asks about is from this wake, never an old one (fix round 1).
+        // Any tab Claude may see (23/12/26: Ali's own tabs too).
+        let Some(t) = i.tabs.iter_mut().find(|t| t.id == id && t.lazy && !t.frozen && owned_by_caller(t.job, seen)) else { return Ok(false) };
         (t.stopped, t.asking) = (None, false);
         Ok(true)
     })?;
@@ -1705,40 +1670,22 @@ pub fn wake_agent(app: &AppHandle, id: u32, seen: u64) -> Result<bool, String> {
     Ok(go)
 }
 
-/// Ali pressed Continue on a woken popup's stopped load: send tab `id` to `url` once, past a fresh
-/// 2 s stop (the pass is that exact address). Its allowed site stays as it was, so another site still
-/// freezes at commit and asks. Not after a Stop, not a tab the caller lost.
-pub fn wake_continue(app: &AppHandle, id: u32, url: &str, seen: u64) -> Result<(), String> {
-    let u = Url::parse(url).map_err(|e| e.to_string())?;
-    let _op = op_lock(app);
-    with(app, |i| {
-        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && !t.frozen && !t.lazy && owned_by_caller(t.job, seen) && !crate::agent::stopped(seen)).ok_or(SHARE_STOPPED)?;
-        // The cancelled load may have been marked failed by its watch while Ali was asked.
-        (t.guard, t.nav_pass, t.stopped, t.asking, t.failed) = (Some(Instant::now() + GUARD), Some(url.to_string()), None, false, false);
-        Ok::<(), &str>(())
-    })?;
-    let watch = Watch::start(app, id); // replaces the cancelled load's watch
-    webview(app, id)?.navigate(u).map_err(|e| e.to_string())?;
-    watch.run(app, id);
-    Ok(())
-}
-
 /// Selftest only: hold `agent_navigate` before it takes the operation lock (the unshare race check).
 #[cfg(feature = "selftest")]
 pub static PAUSE_NAV: AtomicBool = AtomicBool::new(false);
 
-/// Send an agent tab to `url`, which the caller has checked and been allowed. The tab's allowed origin
-/// becomes the new address's, in the same step. `once`: the approval is single use (http, `ask` sites).
-/// Group membership is checked again here, under the operation lock that `share` takes, so a tab
-/// unshared a moment ago is never navigated: it gets "not shared" and nothing loads.
-pub fn agent_navigate(app: &AppHandle, id: u32, url: Url, seen: u64, once: bool) -> Result<(), String> {
+/// Send a tab Claude may use to `url`, which the caller has checked. The owner is checked again here,
+/// under the operation lock that `share` takes, so a tab another job claimed a moment ago is never
+/// navigated: it gets "cannot use that tab" and nothing loads.
+pub fn agent_navigate(app: &AppHandle, id: u32, url: Url, seen: u64) -> Result<(), String> {
     #[cfg(feature = "selftest")]
     while PAUSE_NAV.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(10));
     }
     let _op = op_lock(app);
-    let origin = crate::grants::origin_key(&url).ok_or("only http and https web addresses")?;
+    crate::grants::origin_key(&url).ok_or("only http and https web addresses")?;
     check_target(app, &url)?;
+    let watch = PayWatch::new(seen);
     let lazy = with(app, |i| {
         if crate::agent::stopped(seen) {
             return Err("Claude was stopped.".to_string());
@@ -1747,8 +1694,9 @@ pub fn agent_navigate(app: &AppHandle, id: u32, url: Url, seen: u64, once: bool)
         // claimed since the caller picked it is not navigated.
         // A hidden page whose store was torn down is not navigated (its on_navigation refuses the
         // load too, if a retire lands after this look).
-        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && !t.frozen && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)).ok_or("That tab is not shared with Claude.")?;
-        (t.allowed, t.once) = (Some(origin), once);
+        let t = i.tabs.iter_mut().find(|t| t.id == id && !t.frozen && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store)).ok_or("Claude cannot use that tab now.")?;
+        // Watched before the load starts, so its redirects are checked (round 2).
+        arm_tab(t, watch);
         // A sleeping or restored tab has no view: it is built on the new address, and its saved
         // history goes (a restore would race the new load).
         if t.lazy {
@@ -1797,14 +1745,6 @@ fn last_look(look: impl FnOnce() -> bool) -> bool {
     look()
 }
 
-/// Inside on_navigation: does WebKit send a form again (vendored wry, Mac only)?
-fn resubmits() -> bool {
-    #[cfg(target_os = "macos")]
-    return tauri_runtime_wry::wry::navigation_resubmits() && !crate::agent_tools::act_control("noresubmit");
-    #[cfg(not(target_os = "macos"))]
-    false
-}
-
 /// Inside on_navigation: is it the top frame's navigation (vendored wry, Mac only)? Elsewhere there
 /// are no popups, so nothing reads it as a frame's.
 fn main_frame() -> bool {
@@ -1844,43 +1784,12 @@ fn frame_origin(s: &tauri_runtime_wry::wry::NewWindowSource) -> Option<Url> {
     Url::parse(&format!("{}://{}{port}/", s.scheme, s.host)).ok().filter(|u| !s.host.is_empty() && matches!(u.scheme(), "http" | "https"))
 }
 
-/// Fix round 2: a top-frame navigation, to a web origin it was not let into, of a Claude popup (never
-/// used by Ali) that still holds WebKit's popup view, and so a live window.opener into Claude's tab
-/// (`popup`): a redirect, a script or meta refresh, a timer, or the opener setting its address. Such
-/// a load is cancelled before its request and the tab parked (no view, so no opener any more).
-fn popup_hop(t: &Tab, u: &Url) -> bool {
-    let origin = crate::grants::origin_key(u);
-    t.agent && t.popup && t.opened && !t.frozen && origin.is_some() && origin != t.allowed && !popup_control("nonavpark")
-}
-
-/// Set the origin agent tab `id` may commit next (Back and Forward, checked by the caller), under
-/// the operation lock and with the same owner checks as `agent_navigate`. Returns what it was, so a
-/// step that did not go can put it back. None: the tab is not Claude's to use.
-pub fn set_allowed(app: &AppHandle, id: u32, seen: u64, allowed: Option<String>, once: bool) -> Option<(Option<String>, bool)> {
-    let _op = op_lock(app);
-    with(app, |i| {
-        let t = i.tabs.iter_mut().find(|t| t.id == id && t.agent && !t.frozen && owned_by_caller(t.job, seen) && crate::hidden::is_live(t.store))?;
-        Some((std::mem::replace(&mut t.allowed, allowed), std::mem::replace(&mut t.once, once)))
-    })
-}
-
 /// Selftest only: hold `agent_navigate` after its checks and before the navigation, and how many
 /// times it was held.
 #[cfg(feature = "selftest")]
 pub static PAUSE_NAV_GO: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "selftest")]
 pub static NAV_GO_HELD: AtomicUsize = AtomicUsize::new(0);
-
-/// An answer for freeze number `freeze` of agent tab `id` allows it: unfreeze it. A
-/// lasting approval remembers `origin`; a single-use one (`once`) was for this page only. Does
-/// nothing if the tab is in another freeze now (a newer one has its own question) or is not frozen.
-pub fn agent_allow(app: &AppHandle, id: u32, freeze: u64, origin: &str, once: bool) -> bool {
-    with(app, |i| {
-        // A sleeping tab keeps a single-use approval as its allowed site until its wake's first commit
-        // spends it (commit_state); without it that commit would freeze again and ask twice.
-        i.tabs.iter_mut().find(|t| t.id == id && t.agent && freeze_current(t.frozen, t.freeze, freeze) && crate::hidden::is_live(t.store)).map(|t| (t.allowed, t.once, t.frozen) = ((!once || t.lazy).then(|| origin.to_string()), once, false)).is_some()
-    })
-}
 
 /// Stop the load of tab `id` (a page that went somewhere not allowed). Quick, safe on the main thread.
 pub fn stop_loading(app: &AppHandle, id: u32) {
@@ -2166,13 +2075,9 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 crate::applinks::request(&nav_app, id, u, &app_nav());
                 return false;
             }
-            // A frozen agent tab cancels every navigation (frames too) until Ali answers or unshares it.
-            // In the 2 s after an agent click that did not ask, a purchase, send or delete path is
-            // cancelled too (the tool then asks Ali, who can Continue).
-            // An agent tab also cancels, before the request, every navigation (page, frame, redirect)
-            // to a site Ali blocked or to a host with a trailing dot, and every web one while the site
-            // list is not in memory (from memory only, grants::nav_refusal).
-            let refusal = crate::grants::nav_refusal(u);
+            // A frozen tab (a Claude tab that is closing) cancels every navigation (frames too). While
+            // a Claude run that touched the tab lasts, a payment address is cancelled too (PayWatch):
+            // a payment stop. WebKit asks here for every page, frame and server redirect.
             let main = main_frame();
             // Cmd+click and middle click on a link open it in a new tab, Cmd+Shift+click in front (Chrome).
             // Only Ali's own press counts (the monitor in mac.rs), once, and only for a link followed in the
@@ -2186,28 +2091,35 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             if main && tauri_runtime_wry::wry::navigation_history() && crate::mac::channel::history_blocked(&label(id)) {
                 return false;
             }
-            let mut park = None;
-            let (found, frozen, stopped, blocked, file_ok, from) = with(&nav_app, |i| {
-                let r = i.tabs.iter_mut().find(|t| t.id == id).map_or((false, false, false, None, false, None), |t| {
+            // Ali's own press in this tab (the event monitor; Claude's input never makes one), newer
+            // than Claude's last action here, makes a top-frame payment navigation his, whatever its
+            // kind (a link, a form, a script): the payment watch lets it go, and its redirects until
+            // the next commit (`ali_nav`). The press is spent only when the watch would stop (round 3).
+            #[cfg(target_os = "macos")]
+            let view = if main { nav_app.get_webview(&label(id)).and_then(|w| view_ptr(&w)) } else { None };
+            #[cfg(target_os = "macos")]
+            let ali_press = |at: Instant| view.is_some_and(|v| crate::mac::take_press_since(v, at));
+            #[cfg(not(target_os = "macos"))]
+            let ali_press = |_: Instant| false;
+            let (found, frozen, stopped, file_ok, from) = with(&nav_app, |i| {
+                let r = i.tabs.iter_mut().find(|t| t.id == id).map_or((false, false, false, false, None), |t| {
                     t.requests += 1;
-                    let stop = t.agent && !t.frozen && guard_stops(t.guard, Instant::now(), &mut t.nav_pass, u, resubmits());
+                    // Only a Claude action, script or open arms the watch, so this is a tab Claude touched.
+                    // Top frame only (round 3): a provider's card frame must load; paying in it takes
+                    // a click there, which is a payment stop.
+                    let would = main && !t.frozen && watch_stops(t.watch.as_ref(), u);
+                    let ali = would && (t.ali_nav || t.watch.as_ref().is_some_and(|w| ali_press(w.at)));
+                    t.ali_nav |= ali;
+                    let stop = would && !ali;
                     if stop {
                         t.stopped = Some(cap(u.as_str(), MAX_URL));
                         STEPS_STOPPED.fetch_add(1, Ordering::SeqCst);
                     }
-                    let was_frozen = t.agent && t.frozen;
-                    // A Claude popup that has shown no page of its own yet (WebKit's view, so it has
-                    // window.opener) heading for a site it was not let into: cancelled before the
-                    // request (a redirect too) and parked like `claude_popup`'s, then decided.
-                    if !stop && main && popup_hop(t, u) {
-                        (t.frozen, t.freeze) = (true, next_freeze());
-                        park = Some((t.freeze, t.job));
-                    }
-                    (true, was_frozen, stop, if t.agent { refusal } else { None }, file_allowed(u, t.file.as_deref()), t.guard_from.filter(|_| stop))
+                    (true, t.frozen, stop, file_allowed(u, t.file.as_deref()), t.guard_from.filter(|_| stop))
                 });
                 // A popup's stop belongs to the opener's click (a redirect, or window.open('') then a
-                // new address): that click asks Continue or Leave it, and this popup goes.
-                if let Some(o) = r.5.and_then(|o| i.tabs.iter_mut().find(|t| t.id == o && t.agent)) {
+                // new address): that click is the payment stop, and this popup goes.
+                if let Some(o) = r.4.and_then(|o| i.tabs.iter_mut().find(|t| t.id == o)) {
                     (o.stopped, o.popped) = (Some(cap(u.as_str(), MAX_URL)), None);
                 }
                 r
@@ -2215,16 +2127,8 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             if from.is_some() {
                 close_unused(&nav_app, vec![id]);
             }
-            // Park first (its view goes, so no answer can let the cancelled view on with its opener),
-            // then decide. Off this thread: parking takes the operation lock.
-            if let Some((freeze, job)) = park {
-                let (app, url) = (nav_app.clone(), u.as_str().to_string());
-                std::thread::spawn(move || {
-                    if park_popup(&app, id, &url) {
-                        crate::agent_tools::frozen(&app, &label(id), &url, 0, freeze, false, job, 0);
-                    }
-                });
-                return false;
+            if stopped {
+                crate::agent_tools::note("blocked a payment address", u.as_str(), "A Claude run touched this tab and has no yes for this site.");
             }
             // A hidden page that left the list, or whose store was torn down, loads nothing more. Every
             // load of the page passes here on the main thread before its request.
@@ -2237,14 +2141,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 crate::agent_tools::note("blocked a request", u.as_str(), "A signed-in page may load only its own site.");
                 return false;
             }
-            if let Some(why) = blocked {
-                // The missing list is logged once, not at every request.
-                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if why != crate::grants::NOT_LOADED || !SAID.swap(true, Ordering::SeqCst) {
-                    crate::agent_tools::note("blocked a request", u.as_str(), why);
-                }
-            }
-            let ok = !frozen && !stopped && blocked.is_none() && (tab_may_load(u, &origins) || file_ok);
+            let ok = !frozen && !stopped && (tab_may_load(u, &origins) || file_ok);
             #[cfg(feature = "selftest")]
             if !ok && crate::selftest::probe_on() {
                 eprintln!("PROBE refused {u}");
@@ -2313,8 +2210,6 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
         // must still skip history.
         .on_page_load(move |wv, p| {
             let (url, done) = (cap(p.url().as_str(), MAX_URL), matches!(p.event(), PageLoadEvent::Finished));
-            // A freeze at this commit: (commit, freeze number, was frozen, job, store number).
-            let mut froze: Option<(u32, u64, bool, u64, u64)> = None;
             let (mut revive, mut title, mut quiet, mut ended) = (false, String::new(), false, false);
             let mut commit_now = 0;
             let mut transition = "link";
@@ -2342,7 +2237,7 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                 if !done {
                     t.commits += 1;
                     t.touched = false;
-                    t.app_pending = None;
+                    (t.app_pending, t.ali_nav) = (None, false);
                     ended = std::mem::take(&mut t.app_asking);
                     // A web page here may not go back to the handed-over file.
                     if url.starts_with("http:") || url.starts_with("https:") {
@@ -2350,22 +2245,6 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
                     }
                     quiet = std::mem::take(&mut t.woke);
                     transition = t.hint.take().filter(|(_, at)| at.elapsed().as_secs() < HINT_SECS).map_or("link", |(k, _)| k);
-                    // An agent tab that commits an origin Claude was not let into is frozen at once,
-                    // in the same step as the commit, so no tool call can see it unfrozen.
-                    // A view's first commit on about:blank is Iron's own blank start (a wake's view starts
-                    // there) or a window.open('') popup's (WebKit loads any other popup's address straight
-                    // into its view): nothing loaded yet, so it neither freezes nor spends a single-use
-                    // approval. A later about:blank can be a page's (it takes that page's origin): it freezes.
-                    let blank_start = url == "about:blank" && (quiet || t.commits == 1 || popup_control("anyblank"));
-                    if t.agent && !blank_start {
-                        let origin = Url::parse(&url).ok().and_then(|u| crate::grants::origin_key(&u));
-                        let was_frozen = t.frozen;
-                        (t.frozen, t.allowed) = commit_state(t.frozen, t.allowed.as_deref(), t.once, origin.as_deref());
-                        if t.frozen {
-                            t.freeze = next_freeze();
-                            froze = Some((t.commits, t.freeze, was_frozen, t.job, t.store));
-                        }
-                    }
                 }
                 title = t.title.clone();
                 revive = std::mem::take(&mut t.failed);
@@ -2414,9 +2293,6 @@ fn build(app: &AppHandle, id: u32, url: Url, hidden: Option<(u64, u64)>, pre: Op
             if !done && commit_host.as_deref().is_some_and(|h| !Url::parse(&url).is_ok_and(|u| crate::borrow::same_host(&u, h))) {
                 close_foreign(wv.app_handle(), id, &url);
                 return;
-            }
-            if let Some((nav, freeze, was_frozen, job, store)) = froze {
-                crate::agent_tools::frozen(wv.app_handle(), wv.label(), &url, nav, freeze, was_frozen, job, store);
             }
             if revive {
                 let app = wv.app_handle().clone();
@@ -2898,16 +2774,13 @@ fn popup_gap_ok() -> bool {
 /// there now, at most ACTIVATION old (spent here), the call not stopped and its job still the owner,
 /// room in the group and the window, an address Claude may visit, and no navigation stop catching it.
 /// `same`: the top frame or a frame of the page's own site asked (popup_try).
-/// The opener's own site, asked by such a frame: a real popup (WebKit loads it, with window.opener)
-/// that carries the opener's 2 s navigation stop and Ali's Continue pass, if any. Anything else
-/// (another site, or any frame of another site): a sleeping, frozen tab with no view and no opener,
-/// decided before any request (`Parked`: its freeze number, whether it always asks, its job).
-fn claude_popup(i: &mut Inner, opener: u32, url: &Url, same: bool, now: Instant) -> Result<(u32, Parked), &'static str> {
+/// A real popup (WebKit loads it, with window.opener) that carries the opener's payment watch. No site is decided any more (23/12/26): every site may load.
+fn claude_popup(i: &mut Inner, opener: u32, url: &Url, same: bool, now: Instant) -> Result<u32, &'static str> {
     if i.tabs.iter().filter(|t| !t.lazy).count() >= max_tabs() || i.tabs.iter().filter(|t| t.agent).count() >= MAX_AGENT_TABS {
         return Err("refused: Claude's tab has no room for another");
     }
     let any = popup_control("claudetoken");
-    let t = i.tabs.iter_mut().find(|t| t.id == opener && t.agent && !t.hidden && !t.frozen && !t.lazy).ok_or("refused: not a Claude tab that may open one")?;
+    let t = i.tabs.iter_mut().find(|t| t.id == opener && (t.agent || t.claude_act.is_some()) && !t.hidden && !t.frozen && !t.lazy).ok_or("refused: not a Claude tab that may open one")?;
     let token = if popup_control("reuse") { t.claude_act } else { t.claude_act.take() };
     let (at, commits, seen) = match token {
         Some(c) => c,
@@ -2917,18 +2790,12 @@ fn claude_popup(i: &mut Inner, opener: u32, url: &Url, same: bool, now: Instant)
     if !any && (commits != t.commits || now.saturating_duration_since(at) > ACTIVATION) {
         return Err("refused: Claude's click is too old or was on another page");
     }
-    // A blocked site (or no site list in memory): no tab at all (memory only, main thread).
-    if crate::grants::nav_refusal(url).is_some() && !popup_control("noblock") {
-        return Err("refused: a site Claude may not visit");
-    }
     if crate::agent::stopped(seen) || !owned_by_caller(t.job, seen) {
         return Err("refused: Claude was stopped");
     }
-    // The 2 s navigation stop lives on the opener: a new tab must not carry a purchase, send or
-    // delete address past it. The tool then asks Continue or Leave it, as for its own tab. Checked on
-    // a copy of Ali's Continue pass: the pass itself goes to the new tab, whose own load checks it.
-    let mut probe = t.nav_pass.clone();
-    if !popup_control("noguard") && guard_stops(t.guard, now, &mut probe, url, false) {
+    // The watch lives on the opener: a new tab must not carry a payment address past it. The tool
+    // then gives a payment stop, as for its own tab.
+    if !popup_control("noguard") && watch_stops(t.watch.as_ref(), url) {
         t.stopped = Some(cap(url.as_str(), MAX_URL));
         STEPS_STOPPED.fetch_add(1, Ordering::SeqCst);
         return Err("refused: the navigation stop caught it");
@@ -2938,10 +2805,7 @@ fn claude_popup(i: &mut Inner, opener: u32, url: &Url, same: bool, now: Instant)
     if blank && !same {
         return Err("refused: a blank window from a frame of another site");
     }
-    let origin = crate::grants::origin_key(url);
-    let allowed = t.allowed.clone().filter(|a| !t.once && (blank || origin.as_deref() == Some(a.as_str())));
-    let park = !blank && (allowed.is_none() || !same);
-    let (job, guard) = (t.job, if popup_control("noguardcopy") { None } else { t.guard });
+    let (job, guard) = (t.job, if popup_control("noguardcopy") { None } else { t.watch.clone() });
     // A job's new tab shows the same sidebar as its opener (Ali's tabs keep their own).
     let side = match (job, t.side) {
         (0, _) => 0,
@@ -2952,28 +2816,15 @@ fn claude_popup(i: &mut Inner, opener: u32, url: &Url, same: bool, now: Instant)
     if !popup_gap_ok() {
         return Err("refused: too soon after the last popup");
     }
-    let id = reserve(i, url, Some(opener), vec![], !park);
-    let mut pass = None;
+    let id = reserve(i, url, Some(opener), vec![], true);
     if let Some(o) = i.tabs.iter_mut().find(|t| t.id == opener) {
         o.popped = Some(id);
-        if !park {
-            pass = o.nav_pass.take();
-        }
     }
-    let freeze = next_freeze();
     let t = i.tabs.iter_mut().find(|t| t.id == id).expect("reserved above");
     (t.agent, t.job, t.side, t.added, t.opened) = (true, job, side, job != 0, true);
-    if park {
-        (t.lazy, t.url, t.frozen, t.freeze) = (true, url.as_str().to_string(), true, freeze);
-        // A frame of another site asked: even the opener's own site asks, never a standing grant alone.
-        return Ok((id, Some((freeze, !same, job))));
-    }
-    (t.allowed, t.guard, t.nav_pass, t.guard_from) = (allowed, guard, pass, Some(opener));
-    Ok((id, None))
+    (t.watch, t.guard_from) = (guard, Some(opener));
+    Ok(id)
 }
-
-/// A parked Claude popup: (freeze number, always ask, job). See `claude_popup`.
-type Parked = Option<(u64, bool, u64)>;
 
 /// A page asked for a new window (window.open, a target=_blank or named link or form). Runs on the
 /// main thread inside WebKit's call. If allowed, the new tab's view is built here, on WebKit's offered
@@ -3023,8 +2874,10 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
     }
     // A Claude tab's popup rides only on Claude's own checked click (`claude_act`), any other tab's
     // only on Ali's (`act`).
-    let claude = with(app, |i| i.tabs.iter().any(|t| t.id == opener && t.agent));
-    let clicked = |t: &Tab| if t.agent { t.claude_act.map(|(at, ..)| at) } else { t.act.map(|(at, _)| at) };
+    // Claude acts in Ali's tabs too (23/12/26): a fresh Claude click there counts as Claude's.
+    let claude_click = |t: &Tab| t.claude_act.is_some_and(|(at, c, _)| c == t.commits && at.elapsed() <= ACTIVATION);
+    let claude = with(app, |i| i.tabs.iter().any(|t| t.id == opener && (t.agent || claude_click(t))));
+    let clicked = |t: &Tab| if t.agent || claude_click(t) { t.claude_act.map(|(at, ..)| at) } else { t.act.map(|(at, _)| at) };
     if !same && !popup_control("frame") && !with(app, |i| i.tabs.iter().any(|t| t.id == opener && clicked(t).is_some_and(|at| at.elapsed() <= FRAME_ACTIVATION))) {
         crate::crumbs::note("popup", "refused: a frame of another site, too long after the click");
         return false;
@@ -3036,14 +2889,7 @@ fn popup_try(app: &AppHandle, opener: u32, url: Url, features: tauri::webview::N
     };
     let id = if claude {
         match with(app, |i| claude_popup(i, opener, &url, same, Instant::now())) {
-            Ok((id, None)) => id,
-            // No view for WebKit (the page gets null, so no window.opener): the tab waits asleep and
-            // frozen while Iron decides its site, before any request. Counted as opened.
-            Ok((id, Some((freeze, always_ask, job)))) => {
-                push(app);
-                crate::agent_tools::frozen(app, &label(id), url.as_str(), 0, freeze, always_ask, job, 0);
-                return true;
-            }
+            Ok(id) => id,
             Err(why) => {
                 crate::crumbs::note("popup", why);
                 return false;
@@ -3585,7 +3431,7 @@ fn close_unused(app: &AppHandle, ids: Vec<u32>) {
                 if frozen {
                     stop_loading(&app, id);
                 }
-                with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.agent, t.allowed, t.frozen, t.once, t.opened, t.job, t.added) = (false, None, false, false, false, 0, false)));
+                with(&app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.agent, t.frozen, t.opened, t.job, t.added) = (false, false, false, 0, false)));
                 if frozen && !popup_control("noblank") && !blank_tab(&app, id) {
                     // about:blank could not start: the tab stays frozen (every load cancelled), and
                     // stays Claude's unused tab of the same job, so the next job end or Stop tries
@@ -3616,49 +3462,6 @@ fn blank_tab(app: &AppHandle, id: u32) -> bool {
     }
 }
 
-/// A Claude popup (opened by its click, never used by Ali) whose new site was refused or denied
-/// stays shut: it is closed, so its page keeps no hold on Claude's tab.
-pub fn close_denied(app: &AppHandle, id: u32) {
-    let popup = with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent && t.opened && !t.from.is_empty()));
-    if popup && !popup_control("keepdenied") {
-        close_unused(app, vec![id]);
-    }
-}
-
-/// A Claude popup (never used by Ali) froze on a site that is not allowed: before Ali is asked, drop
-/// its view, so the page there has no window.opener into Claude's tab while he decides, and keep it as
-/// a sleeping frozen tab on `url`. A later wake builds a fresh view with no opener. Takes the op lock.
-/// True when Ali may be asked: the tab was parked, or there was nothing to park. If its view does
-/// not close, the live page keeps its window.opener: the tab is not parked and nobody is asked; it
-/// stays frozen and every tool refuses it (channel `mark_stuck`) until a fresh load of Iron's.
-/// Control `parkask` (IRON_POPUP_CONTROL) asks anyway.
-pub fn park_popup(app: &AppHandle, id: u32, url: &str) -> bool {
-    let _op = op_lock(app);
-    if popup_control("nopark") || !with(app, |i| i.tabs.iter().any(|t| t.id == id && t.agent && t.opened && t.frozen && !t.lazy && !t.from.is_empty())) {
-        return true;
-    }
-    if let Ok(w) = webview(app, id) {
-        #[cfg(feature = "selftest")]
-        let closed = if PARK_FAIL.load(Ordering::SeqCst) { Err("held by the selftest".to_string()) } else { close_view(&w).map_err(|e| e.to_string()) };
-        #[cfg(not(feature = "selftest"))]
-        let closed = close_view(&w).map_err(|e| e.to_string());
-        if let (Err(e), false) = (&closed, popup_control("parkask")) {
-            eprintln!("tabs: a popup's view did not close ({e}); it stays frozen and refused to every tool");
-            #[cfg(target_os = "macos")]
-            crate::mac::channel::mark_stuck(&label(id));
-            return false;
-        }
-    }
-    crate::shield::forget(app, &label(id));
-    with(app, |i| i.tabs.iter_mut().find(|t| t.id == id).map(|t| (t.lazy, t.loaded, t.popup, t.target, t.url) = (true, false, false, url.to_string(), url.to_string())));
-    push(app);
-    true
-}
-
-/// Selftest only: a popup's view does not close when it is parked (the park line).
-#[cfg(feature = "selftest")]
-pub static PARK_FAIL: AtomicBool = AtomicBool::new(false);
-
 /// Selftest only: link tab `child` to `opener` as its popup (the family line).
 #[cfg(feature = "selftest")]
 pub fn test_link(app: &AppHandle, child: u32, opener: u32) {
@@ -3686,7 +3489,7 @@ pub fn close(app: &AppHandle, id: u32) -> Result<(), String> {
 #[cfg(feature = "selftest")]
 pub static MOVE_FAIL: AtomicBool = AtomicBool::new(false);
 
-pub const MOVE_SHARED: &str = "Stop sharing this tab with Claude first.";
+pub const MOVE_SHARED: &str = "Claude is using this tab, so it cannot move now.";
 pub const MOVE_REFUSED: &str = "Iron cannot move this tab to a new window.";
 
 /// May tab `id` move to a new window? Its window slot, or why not. Not a tab Claude uses (agent group,
@@ -3777,13 +3580,6 @@ fn move_win_locked(app: &AppHandle, id: u32, to: crate::ipc_guard::Caller) -> Re
     let (from, was_active, next) = with(app, |i| move_commit(i, id, to_slot)).map_err(str::to_string)?;
     // A question bar about this tab stays in the old window: it is answered no (confirm.rs also
     // catches a bar registered from a window read before this commit).
-    #[cfg(feature = "selftest")]
-    let keep_bar = std::env::var("IRON_MULTIWIN_CONTROL").is_ok_and(|v| v.split(',').any(|x| x == "movekeepbar"));
-    #[cfg(not(feature = "selftest"))]
-    let keep_bar = false;
-    if !keep_bar {
-        crate::confirm::tab_moved(app, id);
-    }
     // Full screen ends for a tab that leaves its window (as a close ends it), before its view moves.
     crate::fullscreen::tab_gone(app, id);
     // A tab with a view takes it along (WKWebView moves between NSWindows; spike P0 (b)); a sleeping
@@ -4462,6 +4258,9 @@ pub fn navigate_as(app: &AppHandle, id: u32, url: Url, kind: &str) -> Result<(),
         _ => "typed",
     };
     set_hint(app, id, kind);
+    // Ali's own load from the chrome: the payment watch Claude left is off (his load, not Claude's);
+    // Claude's next action in the tab arms it again.
+    with(app, |i| i.tabs.iter_mut().filter(|t| t.id == id).for_each(|t| t.watch = None));
     navigate_tab(app, id, url, true)
 }
 
@@ -5206,28 +5005,48 @@ mod tests {
 
     #[test]
     fn the_navigation_stop() {
-        use super::{guard_stops, GUARD};
-        use std::time::{Duration, Instant};
-        let now = Instant::now();
+        use super::{guard_stops, PayWatch};
+        use std::time::Instant;
         let u = |s: &str| Url::parse(s).unwrap();
-        let on = Some(now + GUARD);
-        let mut none: Option<String> = None;
-        assert!(guard_stops(on, now, &mut none, &u("http://a.test/checkout/pay?x=1"), false), "a purchase path inside the 2 s");
-        assert!(guard_stops(on, now, &mut none, &u("http://a.test/t/1/reply"), false), "a send path");
-        assert!(guard_stops(on, now, &mut none, &u("http://a.test/%63heckout"), false), "an encoded path");
-        let mut other = Some("http://b.test/checkout/pay?x=1".to_string());
-        assert!(guard_stops(on, now, &mut other, &u("http://a.test/checkout/pay?x=1"), false), "another host is not the same place");
-        assert!(!guard_stops(on, now, &mut none, &u("http://a.test/items/7"), false), "a plain path goes");
-        assert!(!guard_stops(on, now + Duration::from_secs(3), &mut none, &u("http://a.test/checkout"), false), "after the 2 s");
-        assert!(!guard_stops(None, now, &mut none, &u("http://a.test/checkout"), true), "not armed");
-        assert!(guard_stops(on, now, &mut none, &u("http://a.test/items/7"), true), "a form sent again on a plain path");
-        assert!(!guard_stops(on, now + Duration::from_secs(3), &mut none, &u("http://a.test/items/7"), true), "a form sent again after the 2 s");
-        // Continue: that one address passes once.
-        let mut pass = Some("http://a.test/checkout/pay?x=1".to_string());
-        assert!(guard_stops(on, now, &mut pass, &u("http://a.test/checkout/other"), false), "another address is still stopped");
-        assert!(guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=2&t=9"), false), "the same place, another query");
-        assert!(!guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=1#top"), false), "the same address, another fragment");
-        assert!(pass.is_none() && guard_stops(on, now, &mut pass, &u("http://a.test/checkout/pay?x=1"), false), "used once");
+        let w = PayWatch { seen: 7 << 32, allowed: vec![], at: Instant::now() };
+        let on = Some(&w);
+        assert!(guard_stops(on, true, &u("http://a.test/checkout/pay?x=1")), "a payment path while the run lasts");
+        assert!(guard_stops(on, true, &u("http://a.test/%63heckout")), "an encoded path");
+        assert!(!guard_stops(on, true, &u("http://a.test/t/1/reply")), "a send path goes (23/12/26)");
+        assert!(!guard_stops(on, true, &u("http://a.test/items/7/delete")), "a delete path goes");
+        assert!(!guard_stops(on, true, &u("http://a.test/items/7")), "a plain path goes");
+        assert!(!guard_stops(on, false, &u("http://a.test/checkout")), "after the run");
+        assert!(!guard_stops(None, true, &u("http://a.test/checkout")), "not armed");
+        // Round 2: the allowance covers its own host only, the destination's, never another.
+        let yes = PayWatch { allowed: vec!["a.test".into(), "pay.test".into()], ..w.clone() };
+        assert!(!guard_stops(Some(&yes), true, &u("http://a.test/checkout/pay?x=1")), "the allowed host goes");
+        assert!(!guard_stops(Some(&yes), true, &u("http://a.test/checkout/pay?x=2")), "again, for the whole run");
+        assert!(guard_stops(Some(&yes), true, &u("http://b.test/checkout/pay?x=1")), "another host still stops");
+        assert!(guard_stops(Some(&yes), true, &u("http://pay.a.test/checkout")), "a subdomain is another host");
+        assert!(!guard_stops(Some(&yes), true, &u("http://pay.test/pay")), "each allowed host goes");
+    }
+
+    #[test]
+    fn arming_records_the_run_for_its_end() {
+        use super::{arm_tab, PayWatch, Tab};
+        let mut t = Tab::blank(1);
+        t.stopped = Some("x".into());
+        arm_tab(&mut t, PayWatch { seen: 5 << 32, allowed: vec![], at: std::time::Instant::now() });
+        arm_tab(&mut t, PayWatch { seen: (5 << 32) | 1, allowed: vec![], at: std::time::Instant::now() });
+        arm_tab(&mut t, PayWatch { seen: 2, allowed: vec![], at: std::time::Instant::now() });
+        assert_eq!(t.runs, vec![5], "the sidebar job once; an outside call has no run");
+        assert!(t.watch.is_some() && t.stopped.is_none());
+    }
+
+    #[test]
+    fn an_outside_watch_ends_after_its_time() {
+        use super::{PayWatch, OUTSIDE_WATCH};
+        use std::time::Instant;
+        let now = Instant::now();
+        let w = PayWatch { seen: 3, allowed: vec![], at: now };
+        assert!(w.in_time(now), "an outside call's watch is on");
+        assert!(!w.in_time(now + OUTSIDE_WATCH), "and ends after its time");
+        assert!(PayWatch { seen: 5 << 32, ..w }.in_time(now + OUTSIDE_WATCH), "a sidebar run's lasts the run");
     }
 
     #[test]
@@ -5268,42 +5087,6 @@ mod tests {
         }
         // The active tab never sleeps.
         assert!(!may_sleep(&t, Some(7), now, idle, true));
-    }
-
-    #[test]
-    fn commits_freeze_unless_approved_and_frozen_is_sticky() {
-        use super::commit_state;
-        let (a, b) = (Some("https://a.test:443"), Some("https://b.test:443"));
-        let own = |s: Option<&str>| s.map(str::to_string);
-        // The approved origin: fine, and a lasting approval stays.
-        assert_eq!(commit_state(false, a, false, a), (false, own(a)));
-        // A single-use approval is spent by its commit; the next commit, same origin, freezes.
-        assert_eq!(commit_state(false, a, true, a), (false, None));
-        assert_eq!(commit_state(false, None, true, a), (true, None));
-        // Another origin, or no web origin at all, freezes. A tab shared with nothing approved freezes.
-        assert_eq!(commit_state(false, a, false, b), (true, own(a)));
-        assert_eq!(commit_state(false, a, false, None), (true, own(a)));
-        assert_eq!(commit_state(false, None, false, a), (true, None));
-        // Sticky: a frozen tab stays frozen on a commit back to the allowed origin.
-        assert_eq!(commit_state(true, a, false, a), (true, own(a)));
-        assert_eq!(commit_state(true, a, true, a), (true, own(a)));
-    }
-
-    #[test]
-    fn a_share_during_start_is_frozen() {
-        use super::share_freezes;
-        assert!(share_freezes(true, true, false), "agent on");
-        assert!(share_freezes(true, false, true), "between freeze_shared and the start: still frozen");
-        assert!(!share_freezes(true, false, false), "agent off");
-        assert!(!share_freezes(false, true, true), "unsharing never freezes");
-    }
-
-    #[test]
-    fn an_answer_unfreezes_only_its_own_freeze() {
-        use super::freeze_current;
-        assert!(freeze_current(true, 7, 7));
-        assert!(!freeze_current(true, 8, 7), "a newer freeze has its own question");
-        assert!(!freeze_current(false, 7, 7), "not frozen: nothing to unfreeze");
     }
 
     #[test]
@@ -5376,24 +5159,10 @@ mod tests {
         assert_eq!((l.len(), l[0].id, l[0].title.as_str()), (10, 99, "again"), "the same address moves to the front");
     }
 
-    // Fix round 2: which loads of a Claude popup are parked before their request, and which of its
-    // tabs close at the job's end.
+    // Fix round 2: which of a job's tabs close at its end.
     #[test]
-    fn popup_hop_and_unsettled() {
-        use super::{popup_hop, unsettled, Tab, Url};
-        let u = |s: &str| Url::parse(s).unwrap();
-        let mut t = Tab { agent: true, opened: true, popup: true, allowed: Some("https://a.test:443".into()), ..Tab::blank(2) };
-        assert!(popup_hop(&t, &u("https://b.test/x")), "another site before any commit (a redirect too)");
-        assert!(!popup_hop(&t, &u("https://a.test/x")), "its own site goes");
-        assert!(!popup_hop(&t, &u("about:blank")), "the blank start goes");
-        (t.commits, t.url, t.loaded) = (2, "https://a.test/p".into(), true);
-        assert!(popup_hop(&t, &u("https://b.test/")), "a loaded page that leaves later (script, timer)");
-        t.frozen = true;
-        assert!(!popup_hop(&t, &u("https://b.test/")), "already frozen: every load is cancelled anyway");
-        (t.frozen, t.popup) = (false, false);
-        assert!(!popup_hop(&t, &u("https://b.test/")), "no WebKit popup view (parked, woken, or not a popup)");
-        (t.popup, t.opened) = (true, false);
-        assert!(!popup_hop(&t, &u("https://b.test/")), "not a tab Claude opened");
+    fn unsettled_tabs_close() {
+        use super::{unsettled, Tab};
         let mut t = Tab { agent: true, opened: true, ..Tab::blank(3) };
         assert!(unsettled(&t), "nothing committed yet: closes");
         (t.commits, t.url) = (1, "https://a.test/".into());
@@ -5435,17 +5204,20 @@ mod tests {
         assert!(claude_popup(&mut old, 1, &url, true, now).unwrap_err().contains("too old"));
         let mut other_page = with_token(now, 1);
         assert!(claude_popup(&mut other_page, 1, &url, true, now).unwrap_err().contains("another page"));
+        // Ali's own tab (not shared) opens one only on Claude's fresh click there (23/12/26).
         let mut plain = with_token(now, 2);
         plain.tabs[0].agent = false;
-        assert!(claude_popup(&mut plain, 1, &url, true, now).unwrap_err().contains("not a Claude tab"));
+        assert!(claude_popup(&mut plain, 1, &url, true, now).map_or_else(|e| !e.contains("not a Claude tab"), |_| true));
+        let mut bare = Inner { tabs: vec![Tab { agent: false, ..claude(1) }], wins: vec![super::Win { slot: 1, active: Some(1), ..Default::default() }], next: 1, ..Default::default() };
+        assert!(claude_popup(&mut bare, 1, &url, true, now).unwrap_err().contains("not a Claude tab"));
         let mut full = with_token(now, 2);
         full.tabs.extend((2..=MAX_AGENT_TABS as u32).map(claude));
         assert!(claude_popup(&mut full, 1, &url, true, now).unwrap_err().contains("no room"));
-        // A fresh token: spent by this request, which the site check (before the Stop check, so no
-        // other test's Stop can change the answer) refuses.
+        // A fresh token: spent by this request (any site goes now; another test's Stop may refuse it).
         let mut good = with_token(now, 2);
-        assert_eq!(claude_popup(&mut good, 1, &url, true, now), Err("refused: a site Claude may not visit"));
-        assert!(good.tabs[0].claude_act.is_none() && good.tabs.len() == 1, "token spent, no tab made");
+        let r = claude_popup(&mut good, 1, &url, true, now);
+        assert!(!matches!(r, Err(e) if e.contains("no click") || e.contains("not a Claude tab")), "{r:?}");
+        assert!(good.tabs[0].claude_act.is_none(), "token spent");
         assert_eq!(claude_popup(&mut good, 1, &url, true, now), Err("refused: no click by Claude"));
     }
 

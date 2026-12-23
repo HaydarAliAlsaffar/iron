@@ -22,7 +22,6 @@ impl Run {
             return;
         }
         *crate::profiles::test::STORE.lock().unwrap() = Some(Some(store));
-        grants::TEST_LEVELS.lock().unwrap().push((origin.clone(), grants::Level::Act));
         let gifs = std::env::temp_dir().join(format!("iron-r5-gif-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&gifs);
         let _ = std::fs::create_dir_all(&gifs);
@@ -40,8 +39,6 @@ impl Run {
         let r = self.r5_batch_errors(&mut made);
         self.report("cic r5: a batch stops at the first error (later actions do not run); a nested batch or 51 actions run nothing", r);
         self.dev_close(&mut made);
-        let r = self.r5_batch_asks(&mut made);
-        self.report("cic r5: an action that asks alone asks inside a batch: Deny stops the batch there, Allow runs the rest", r);
         self.dev_close(&mut made);
         let r = self.r5_gif(&mut made, &gifs);
         self.report("cic r5: gif_creator keeps only full screenshots of the recorded tab as frames, exports a looping GIF as a new file (never over one), refuses odd names, and a closed tab's recording goes (keeprec fails it)", r);
@@ -63,7 +60,6 @@ impl Run {
         let r = self.r5_stop(&mut made, &gifs);
         self.report("cic r5: a Stop during a batch ends it at once (the rest does not run), drops every recording, and an export held before its publish saves nothing (keeprec fails it)", r);
         self.dev_close(&mut made);
-        grants::TEST_LEVELS.lock().unwrap().retain(|(o, l)| !(*o == origin && *l == grants::Level::Act));
         agent::stop();
         *crate::agent_tools::GIF_TEST_DIR.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&gifs);
@@ -84,13 +80,9 @@ impl Run {
             let _ = agent::handle(&mut s, INIT.as_bytes(), Instant::now());
             let _ = tx.send(agent::handle(&mut s, line.as_bytes(), Instant::now()));
         });
-        let (mut asked, mut last) = (0, None);
+        let (asked, _) = (0, allow); // no bar exists any more (23/12/26)
         let start = Instant::now();
         loop {
-            if confirm::head_id().is_some_and(|h| Some(h) != last) {
-                asked += 1;
-                last = Some(if allow { self.allow_next(last)? } else { self.deny_next(last)? });
-            }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Some(v)) => return Ok((asked, v["result"].clone())),
                 Ok(None) => return Err("no answer to the line".into()),
@@ -139,7 +131,7 @@ impl Run {
             Some(sc) if !r3.error && s3.0 <= sc.width.round() + 1.0 && s3.1 <= sc.height.round() + 1.0 && s3.0 > 900.0 => {}
             _ => bad.push(format!("90000 x 90000 gave {s3:?} on a screen of {screen:?}: {}", r3.text)),
         }
-        if !r4.error || r4.text != crate::agent_tools::NOT_SHARED {
+        if !r4.error || r4.text != crate::agent_tools::NO_TAB {
             bad.push(format!("a tab not shared: {}", r4.text));
         }
         if visible != Some(false) {
@@ -205,7 +197,7 @@ impl Run {
         let c = r["content"].as_array().cloned().unwrap_or_default();
         let texts: Vec<String> = c.iter().filter_map(|i| i["text"].as_str().map(str::to_string)).collect();
         let stopped_at = texts.last().is_some_and(|t| t.ends_with("stopped at action 2 of 3; the 1 after it did not run."));
-        if asked != 0 || r["isError"] != true || !stopped_at || !texts.iter().any(|t| t == crate::agent_tools::NOT_SHARED) || title(self) == "X5third" {
+        if asked != 0 || r["isError"] != true || !stopped_at || !texts.iter().any(|t| t == crate::agent_tools::NO_TAB) || title(self) == "X5third" {
             return Err(format!("asked {asked}: {texts:?}"));
         }
         // A nested batch, and 51 actions: nothing runs, nothing asks.
@@ -219,25 +211,6 @@ impl Run {
             return Err(format!("nested or 51: asked {asked2} {asked3}, title {t:?}: {:.200} / {:.200}", r2.to_string(), r3.to_string()));
         }
         Ok("stopped at action 2 (not shared), the 3rd did not run; nested and 51 refused before running".into())
-    }
-
-    fn r5_batch_asks(&self, made: &mut Vec<u32>) -> Result<String, String> {
-        let a = self.r5_tab(made, "r5ask")?;
-        let title = |s: &Run| s.private_eval(&format!("tab-{a}"), "document.title").unwrap_or_default();
-        let set = |t: &str| serde_json::json!({"name": "javascript_tool", "input": {"action": "javascript_exec", "text": format!("document.title = '{t}'; 1"), "tabId": a}});
-        let raised = confirm::raised();
-        let (asked, r) = self.r5_line("browser_batch", serde_json::json!({"actions": [set("X5denied"), set("X5after")]}), false)?;
-        let t1 = title(self);
-        let texts: Vec<String> = r["content"].as_array().cloned().unwrap_or_default().iter().filter_map(|i| i["text"].as_str().map(str::to_string)).collect();
-        if asked != 1 || confirm::raised() - raised != 1 || r["isError"] != true || t1.starts_with("X5") || !texts.iter().any(|t| t == confirm::DENIED) {
-            return Err(format!("deny: asked {asked}, title {t1:?}: {texts:?}"));
-        }
-        let (asked2, r2) = self.r5_line("browser_batch", serde_json::json!({"actions": [set("X5one"), set("X5two")]}), true)?;
-        let t2 = title(self);
-        if asked2 != 1 || r2["isError"] != false || t2 != "X5two" {
-            return Err(format!("allow: asked {asked2}, title {t2:?}: {:.300}", r2.to_string()));
-        }
-        Ok("Deny: one question, nothing ran after it; Allow: one question for the site, both ran".into())
     }
 
     fn r5_gif(&self, made: &mut Vec<u32>, dir: &std::path::Path) -> Result<String, String> {

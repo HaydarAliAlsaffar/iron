@@ -16,7 +16,6 @@
   import { folderAsk, type FolderInfo } from './util';
   import ClaudePanel from './ClaudePanel.svelte';
   import { task, chats, chat, dropChat, ask as askClaude, stop as stopClaude, sync as syncClaude, leave as leaveClaude } from './claudeTask.svelte';
-  import AgentBar, { type Confirm } from './AgentBar.svelte';
   import type { Pair } from './PairBar.svelte';
   import { watchDismiss, type Dismiss } from './dismiss';
   import Home from './Home.svelte';
@@ -54,10 +53,6 @@
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
   // Tabs offered by the "Restore tabs" bar (0: no bar).
   let offer = $state(0);
-  // The agent confirm Rust is waiting on (the oldest one), or null. At least three slim rows.
-  let confirm: Confirm | null = $state(null);
-  let confirmSeq = 0; // the newest agent-confirm emit taken
-  let agentRows = $state(3);
   // The password helper's pairing code bar (Rust shows it while macOS shows a code), or null.
   let pair: Pair | null = $state(null);
   let pairSeq = 0;
@@ -547,11 +542,9 @@
   // for the suggestion list.
   // The "Video stuck?" bar (Rust sets `stall` on the tab; it is the page's report, so the bar only asks).
   const stuck = $derived(!!current?.stall && !current.home);
-  const slim = $derived((confirm ? agentRows : 0) + (storageError ? 1 : 0) + (offer > 0 ? 1 : 0) + (stuck ? 1 : 0) + (findOpen ? 1 : 0) + (note ? 1 : 0) + (error ? 1 : 0));
+  const slim = $derived((storageError ? 1 : 0) + (offer > 0 ? 1 : 0) + (stuck ? 1 : 0) + (findOpen ? 1 : 0) + (note ? 1 : 0) + (error ? 1 : 0));
   // The bookmarks bar (View > Always Show Bookmarks Bar). Rust keeps the choice and says when it changes.
   let bmOn = $state(false);
-  // Let Claude Act Without Asking (Agent menu, Touch ID). Shown only: nothing here can change it.
-  let free = $state(false);
   let bmEdit = $state<number | null>(null); // the bookmark being renamed in the bar
   let bmRow = $state<HTMLElement>();
   let folders: FolderInfo[] = $state([]);
@@ -777,8 +770,7 @@
     const offBmPane = listen('bookmarks-pane', () => {
       if (!(sidebar && pane === 'bookmarks')) openPane('bookmarks');
     });
-    const offFree = listen<boolean>('free-changed', (e) => (free = e.payload));
-    invoke<{ bmbar: boolean; free: boolean }>('get_settings').then((s) => ((bmOn = s.bmbar), (free = s.free)), () => {});
+    invoke<{ bmbar: boolean }>('get_settings').then((s) => (bmOn = s.bmbar), () => {});
     const offHistory = listen('show-history', () => openPane('history'));
     const offSidebar = listen('toggle-sidebar', () => (sidebar = !sidebar));
     // View > Translate Page: Rust sends the fixed question. It goes through the same ask as the Ask button, so the page text stays in Rust's page part.
@@ -804,11 +796,6 @@
     const offNote = listen<string>('note', (e) => say(e.payload));
     // Every emit is numbered; one that arrives after a newer one is dropped, so an older question
     // never replaces the one Rust bound the buttons to.
-    const offConfirm = listen<{ seq: number; confirm: Omit<Confirm, 'seq'> | null }>('agent-confirm', (e) => {
-      if (e.payload.seq <= confirmSeq) return;
-      confirmSeq = e.payload.seq;
-      confirm = e.payload.confirm ? { ...e.payload.confirm, seq: e.payload.seq } : null;
-    });
     const offPair = listen<{ seq: number; pair: { id: number; text: string } | null }>('pw-pair', (e) => {
       if (e.payload.seq <= pairSeq) return;
       pairSeq = e.payload.seq;
@@ -847,7 +834,6 @@
       offDlProg.then((f) => f());
       offLog.then((f) => f());
       offOverlay.then((f) => f());
-      offConfirm.then((f) => f());
       offPair.then((f) => f());
       offPaired.then((f) => f());
       offPick.then((f) => f());
@@ -858,7 +844,6 @@
       offStar.then((f) => f());
       offMarks.then((f) => f());
       offBmBar.then((f) => f());
-      offFree.then((f) => f());
       offFolderAct.then((f) => f());
       offBmOpen.then((f) => f());
       offBmPane.then((f) => f());
@@ -1055,10 +1040,6 @@
   </div>
 
   <div class="grp end" data-tauri-drag-region data-claude={task.pill}>
-    {#if free}
-      <!-- Agent > Let Claude Act Without Asking is on. Only the menu turns it off. -->
-      <div class="pill free" role="status" title="Claude acts without asking. Purchases and sends Iron can spot still ask. Turn it off in the Agent menu."><span class="open"><span class="pd"></span><span class="pt">Acting without asking</span></span></div>
-    {/if}
     {#if snap.hidden > 0}
       <!-- Pages Claude reads that Ali cannot see. Stop shuts the agent, which closes them. -->
       <div class="pill" role="status">
@@ -1129,7 +1110,6 @@
 
 <div class="slim" style:top="{topInset - slim * SLIM}px">
   <!-- First, so the bars below never move it while Ali aims at Allow. -->
-  {#if confirm}<AgentBar {confirm} bind:rows={agentRows} />{/if}
   {#if storageError}<p class="bar danger" role="alert">{storageError}</p>{/if}
   {#if offer > 0}
     <div class="bar" role="status">
@@ -1171,7 +1151,7 @@
     {:else if pane === 'sync'}
       <SyncCheckView ondone={() => { sidebar = false; loadBookmarks(); }} />
     {:else if pane === 'claude' && owner !== null && chats[owner]}
-      <ClaudePanel tab={current ? snap.active : null} {free} {owner} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} onswitch={showTask} />
+      <ClaudePanel tab={current ? snap.active : null} {owner} url={current?.url ?? ''} doc={current?.doc ?? 0} title={current?.title || shown} onswitch={showTask} />
     {/if}
   </aside>
 {/if}

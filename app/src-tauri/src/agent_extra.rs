@@ -436,7 +436,7 @@ pub static TEST_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 #[cfg(feature = "selftest")]
 pub static HOLD_PUBLISH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub const REC_ENDED: &str = "The recording ended before the GIF was saved (a Stop, an unshare or a closed tab). Nothing was saved.";
+pub const REC_ENDED: &str = "The recording ended before the GIF was saved (a Stop or a closed tab). Nothing was saved.";
 
 /// Our own temp file, removed when dropped whatever happened (a published GIF keeps its own name).
 struct Temp(std::path::PathBuf);

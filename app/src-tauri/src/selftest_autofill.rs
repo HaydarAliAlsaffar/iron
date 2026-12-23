@@ -593,7 +593,7 @@ impl Run {
         let l = format!("tab-{id}");
         let script = |this: &Self| -> Result<(), String> {
             tabs::share(&this.app, id, true)?;
-            wait_for(Duration::from_secs(10), || tabs::group(&this.app).iter().any(|g| g.id == id && !g.frozen)).ok_or("the shared tab stayed frozen")?;
+            wait_for(Duration::from_secs(10), || tabs::agent_group(&this.app).iter().any(|g| g.id == id && !g.frozen)).ok_or("the shared tab stayed frozen")?;
             let (_, e, t) = this.dev_js(id, "document.body.dataset.claude = 'ran'; 'ok'", agent::mark(0))?;
             tabs::share(&this.app, id, false)?;
             tabs::switch(&this.app, id)?;
@@ -640,7 +640,7 @@ impl Run {
         channel::NO_RELOAD.store(true, Ordering::SeqCst);
         let s2 = (|| -> Result<(), String> {
             tabs::share(&self.app, id_s, true)?;
-            wait_for(Duration::from_secs(10), || tabs::group(&self.app).iter().any(|g| g.id == id_s && !g.frozen)).ok_or("the shared tab stayed frozen")?;
+            wait_for(Duration::from_secs(10), || tabs::agent_group(&self.app).iter().any(|g| g.id == id_s && !g.frozen)).ok_or("the shared tab stayed frozen")?;
             let (_, e, t) = self.dev_js(id_s, "document.body.dataset.claude = 'ran'; 'ok'", agent::mark(0))?;
             tabs::share(&self.app, id_s, false)?;
             tabs::switch(&self.app, id_s)?;
@@ -685,14 +685,14 @@ impl Run {
                 m => bad.push(format!("screenshot: #{el} masked {m:?}")),
             }
         }
-        let calls = channel::PAGE_CALLS.load(Ordering::SeqCst);
+        // 23/12/26: javascript_tool runs in a tab Iron filled a password in, too.
         let js = self.direct("javascript_tool", serde_json::json!({"action": "javascript_exec", "text": "document.title", "tabId": id}), s);
-        if !js.error || js.text != crate::agent_tools::JS_SEALED || channel::PAGE_CALLS.load(Ordering::SeqCst) != calls {
+        if js.error {
             bad.push(format!("javascript_tool: {:?}", js.text));
         }
         let _ = tabs::share(&self.app, id, false);
         if bad.is_empty() {
-            Ok(format!("read_page: {hidden} fields [hidden], no filled value; the textarea and the select masked; javascript_tool refused"))
+            Ok(format!("read_page: {hidden} fields [hidden], no filled value; the textarea and the select masked; javascript_tool runs"))
         } else {
             Err(bad.join("; "))
         }

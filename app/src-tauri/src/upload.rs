@@ -10,9 +10,8 @@
 //! the same answer. The bytes are hashed and read from that one open file, so nothing swapped in
 //! after the checks (a folder or a symlink) can change what is read.
 //!
-//! Each folder also has Ali's Upload Without Asking setting (off unless he turns it on, in the menu
-//! or with the upload bar's "Always allow from <folder>" button). It only skips the question; every check
-//! here still runs.
+//! Uploads from an approved folder go with no question (Ali, 23/12/26). The old per-folder Upload
+//! Without Asking setting is gone; a saved `auto` row still counts as an approved folder.
 
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -33,13 +32,12 @@ pub const DOTS: &str = "The path must not have . or .. parts.";
 pub const TOO_BIG: &str = "That file is larger than 200 MB.";
 pub const CANT_READ: &str = "Iron could not open that file.";
 pub const NOT_ABSOLUTE: &str = "The path must be a full path starting with /.";
-pub const CHANGED: &str = "The file changed after the user was asked, so Iron did not upload it.";
+pub const CHANGED: &str = "The file changed while Iron read it, so Iron did not upload it.";
 pub const TOO_BROAD: &str = "That folder is too broad (the home folder, a folder above it, a disk or Iron's own data).";
 pub const ON_DATA_VOL: &str = "Pick the folder by its usual path, not through /System/Volumes/Data.";
 
 /// Rows in the `permissions` table: origin "iron:upload:<dev>:<ino>:<folder>", never a site's origin.
-/// The decision is `on` (Iron asks before each upload) or `auto` (Upload Without Asking, Ali's own
-/// choice per folder); anything else is not a folder.
+/// The decision is `on` or `auto` (the removed Upload Without Asking); anything else is not a folder.
 const KIND: &str = "agent_upload";
 const PREFIX: &str = "iron:upload:";
 const ASK: &str = "on";
@@ -97,32 +95,6 @@ pub fn saved(app: &AppHandle) -> Vec<Saved> {
     .iter()
     .filter_map(|(o, d)| parse_origin(o).map(|s| Saved { auto: d == AUTO, ..s }))
     .collect()
-}
-
-/// Turn Upload Without Asking on or off for this saved folder and every other row of the same
-/// folder (device and inode: a folder renamed and added again has two), since all of them must be
-/// on for it to count. False if this exact row is gone (removed, or added again as another folder)
-/// or the write failed.
-pub fn set_auto(app: &AppHandle, s: &Saved, on: bool) -> bool {
-    let db = app.state::<crate::db::Db>();
-    // The prefix is digits and colons only, so LIKE needs no escaping.
-    let same = format!("{PREFIX}{}:{}:%", s.dev, s.ino);
-    db.run(|c| {
-        c.execute(
-            "UPDATE permissions SET decision = ?1, updated_ms = ?2 WHERE origin LIKE ?3 AND kind = ?4 AND decision IN (?5, ?6)
-             AND EXISTS (SELECT 1 FROM permissions WHERE origin = ?7 AND kind = ?4 AND decision IN (?5, ?6))",
-            rusqlite::params![if on { AUTO } else { ASK }, crate::db::now_ms(), same, KIND, ASK, AUTO, origin_of(s)],
-        )
-    })
-    .is_ok_and(|n| n >= 1)
-}
-
-/// Are the approved folders the walk opened (`chain`, by device and inode) still all set to upload
-/// without asking, as saved now? False if none of them is approved any more. A database read, so an
-/// upload with no question calls it right before its hand-off.
-pub fn still_auto(app: &AppHandle, chain: &[(u64, u64)]) -> bool {
-    let found = on_ids(chain, &roots(app));
-    !found.is_empty() && found.iter().all(|r| r.auto)
 }
 
 /// The approved folders among `chain`, one per device and inode, in chain order. A folder saved
@@ -215,43 +187,12 @@ pub fn shown(dir: &Path) -> String {
     }
 }
 
-/// `text` cut in the middle to at most `max` characters, keeping the file name (and its extension).
-pub fn short_path(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let name = text.rsplit('/').next().unwrap_or(text);
-    let name = short_name(name, max.saturating_sub(8).max(8));
-    let head: String = text.chars().take(max.saturating_sub(name.chars().count() + 2)).collect();
-    format!("{head}\u{2026}/{name}")
-}
-
-/// A file name cut to `max` characters, keeping a short extension.
-fn short_name(name: &str, max: usize) -> String {
-    if name.chars().count() <= max {
-        return name.to_string();
-    }
-    let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty() && e.chars().count() <= 8).unwrap_or("");
-    let keep = max.saturating_sub(ext.chars().count() + 2).max(1);
-    let stem: String = name.chars().take(keep).collect();
-    if ext.is_empty() { format!("{stem}\u{2026}") } else { format!("{stem}\u{2026}.{ext}") }
-}
-
-/// A size as people read it: bytes, KB or MB.
-pub fn size_text(n: u64) -> String {
-    match n {
-        0..1024 => format!("{n} bytes"),
-        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
-        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
-    }
-}
-
 /// Agent > Upload Folders clicks. Only Ali's clicks reach here (no tool or command can).
 #[cfg(target_os = "macos")]
 pub fn on_menu(app: &AppHandle, id: &str) {
     if id == crate::menu::UPLOAD_ADD {
         let at = home().unwrap_or_else(|| PathBuf::from("/"));
-        let Some(picked) = crate::mac::cookies::choose_folder(app, &at, "Choose a folder Claude may upload files from. Iron asks you before each upload unless you turn on Upload Without Asking for it.") else { return };
+        let Some(picked) = crate::mac::cookies::choose_folder(app, &at, "Choose a folder Claude may upload files from.") else { return };
         match add(app, &picked) {
             Ok(_) => crate::agent_tools::note("added an upload folder", "", ""),
             Err(why) => drop(crate::mac::cookies::alert(app, "Iron cannot use that folder", why, &[])),
@@ -261,14 +202,6 @@ pub fn on_menu(app: &AppHandle, id: &str) {
         if let Some(dir) = folders(app).into_iter().find(|f| f.as_os_str() == dir) {
             remove(app, &dir);
             crate::agent_tools::note("removed an upload folder", "", "");
-        }
-    } else if let Some(dir) = id.strip_prefix(crate::menu::UPLOAD_AUTO) {
-        // Upload Without Asking, flipped for that folder as it is saved now. Selftest control
-        // `menunoop`: the click changes nothing.
-        if let Some(s) = saved(app).into_iter().find(|s| s.dir.as_os_str() == dir) {
-            if !crate::agent_tools::act_control("menunoop") && set_auto(app, &s, !s.auto) {
-                crate::agent_tools::note(if s.auto { "upload folder asks again" } else { "upload folder uploads without asking" }, "", "");
-            }
         }
     }
     crate::menu::sync_uploads(app);
@@ -778,15 +711,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    #[test]
-    fn paths_and_sizes_for_the_bar() {
-        assert_eq!(short_path("~/Movies/clip.mp4", 40), "~/Movies/clip.mp4");
-        let p = short_path("~/Movies/projects/2026/november/arz/renders/final/arz-src-drizzle.mp4", 40);
-        assert!(p.chars().count() <= 40 && p.ends_with("/arz-src-drizzle.mp4") && p.starts_with("~/Movies"), "{p}");
-        let n = short_path(&format!("~/a/{}.mp4", "x".repeat(80)), 40);
-        assert!(n.chars().count() <= 40 && n.ends_with(".mp4"), "{n}");
-        assert_eq!(size_text(5), "5 bytes");
-        assert_eq!(size_text(2048), "2.0 KB");
-        assert_eq!(size_text(2_621_440), "2.5 MB");
-    }
 }

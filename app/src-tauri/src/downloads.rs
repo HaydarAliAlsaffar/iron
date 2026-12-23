@@ -573,7 +573,7 @@ pub fn recover(app: &AppHandle) {
     {
         let handle = app.clone();
         let press = app.clone();
-        crate::mac::watch_gestures(move |event, slot| record_gesture(&handle, event, slot), crate::confirm::mouse, move || {
+        crate::mac::watch_gestures(move |event, slot| record_gesture(&handle, event, slot), |_, _| {}, move || {
             // Off the event monitor: closing a popover sends messages to the UI thread. The opening it
             // saw goes along, so a late press cannot close a popover opened since.
             let (app, gen) = (press.clone(), crate::overlay::generation());
@@ -963,7 +963,7 @@ fn start(app: &AppHandle, label: &str, url: &Url, destination: &Path) -> Result<
     // Claude's tabs never download, whatever clicks came before: a download is Ali's own choice.
     if crate::tabs::is_agent(app, tab) {
         REFUSED_AGENT_TAB.fetch_add(1, SeqCst);
-        return Err("tabs shared with Claude cannot download".into());
+        return Err("tabs Claude is using cannot download".into());
     }
     // A download Iron already stopped before it had a place (`cancel:` does not stop it then: measured).
     #[cfg(target_os = "macos")]

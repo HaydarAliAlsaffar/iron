@@ -43,6 +43,7 @@ mod menu;
 mod nav;
 // The portable half of passwords (Phase 5 step 2): origin rule, code check, pipe messages.
 mod passwords;
+mod paystop;
 mod permissions;
 #[cfg(target_os = "macos")]
 mod reader;
@@ -984,48 +985,19 @@ async fn claude_cancel(webview: Webview, job: Option<u64>) -> Result<(), String>
     Ok(())
 }
 
-/// The agent switch ("Let Claude Control Iron"). It is off at every launch; off is the kill switch.
-#[tauri::command]
-async fn agent_set(webview: Webview, on: bool) -> Result<agent::Status, String> {
-    // Taken first: a Stop after this call came in wins over it.
-    let seen = agent::stops();
-    ipc_guard::guard(&webview)?;
-    agent::set(webview.app_handle(), on, seen)
-}
-
 #[tauri::command]
 async fn agent_status(webview: Webview) -> Result<agent::Status, String> {
     ipc_guard::guard(&webview)?;
     Ok(agent::status())
 }
 
-/// "Stop Claude": shut every agent connection and remove the socket. Never blocks.
+/// "Stop Claude": shut every agent connection and remove the socket (it comes back for new
+/// connections, agent.rs `user_stop`). Never blocks.
 #[tauri::command]
 async fn agent_stop(webview: Webview) -> Result<(), String> {
     ipc_guard::guard(&webview)?;
-    agent::kill(webview.app_handle());
+    agent::user_stop(webview.app_handle());
     Ok(())
-}
-
-/// The confirm bar's Deny. An allow is never a call: it is Ali's real mouse click on the button,
-/// which Rust takes from mac.rs's event monitor (see confirm.rs). Allow choices here are refused.
-#[tauri::command]
-async fn agent_answer(webview: Webview, id: u64, choice: String) -> Result<(), String> {
-    ipc_guard::guard(&webview)?;
-    confirm::answer(ipc_guard::caller_slot(&webview)?, id, &choice)
-}
-
-/// Where the confirm bar's buttons are and where its origin row ends, in CSS pixels, each time it
-/// shows or moves, with the confirm id and emit number (`seq`) it shows and its own report number
-/// (`n`, so an older report arriving late is dropped). Rust keeps only each
-/// button's x and width; the row they sit on is Rust's own.
-#[tauri::command]
-async fn agent_bar(webview: Webview, id: u64, seq: u64, n: u64, buttons: Vec<confirm::Button>, origin: f64, detail: Option<f64>) -> Result<(), String> {
-    ipc_guard::guard(&webview)?;
-    if buttons.len() > 4 {
-        return Err("Bad bar size.".into());
-    }
-    confirm::set_buttons(ipc_guard::caller_slot(&webview)?, id, seq, n, &buttons, origin, detail)
 }
 
 /// The agent activity log (memory only), oldest first.
@@ -1050,7 +1022,7 @@ async fn agent_revoke(webview: Webview, id: u64) -> Result<(), String> {
     hidden::revoke(webview.app_handle(), id)
 }
 
-/// Open the native menu for tab `id` ("Share with Claude") at (x, y) in the window.
+/// Open the native menu for tab `id` (pin, move, mute and the rest) at (x, y) in the window.
 #[tauri::command]
 async fn tab_menu(webview: Webview, id: u32, x: f64, y: f64) -> Result<(), String> {
     tab_guard(&webview, id)?;
@@ -1400,7 +1372,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_tabs, chrome_events, new_tab, title_double_click, reopen_closed_tab, close_tab, switch_tab, toggle_mute, move_tab, favicon, navigate, go_back, go_forward, reload, stop_load, reset_zoom, toggle_reader,
             suggest, web_suggest, web_suggest_setting, autofill, list_history, delete_history, clear_history, add_bookmark, remove_bookmark, list_bookmarks, open_bookmark_tab, bookmark_menu, bookmark_rename, list_bookmark_folders, add_bookmark_folder, rename_bookmark_folder, delete_bookmark_folder, move_bookmark, bookmark_folder_menu, bookmark_folder_ctx, bookmark_card_move,
-            copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, address_list, address_save, address_delete, address_import_me, address_reset, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, claude_projects, agent_set, agent_status, agent_stop, agent_answer, agent_bar, agent_log, agent_borrows, agent_revoke, tab_menu,
+            copy_calc, storage_status, session_offer, restore_session, dismiss_session, set_overlay, list_downloads, show_download, open_download, drag_download, add_auto_open, list_auto_open, remove_auto_open, address_list, address_save, address_delete, address_import_me, address_reset, cancel_download, retry_download, delete_download, clear_downloads, bookmark_card, bookmark_card_rename, bookmark_card_remove, get_site_mode, set_site_mode, shield_menu, rule_log, allow_rule, watchdog_reload, watchdog_dismiss, claude_ask, claude_cancel, claude_status, claude_projects, agent_status, agent_stop, agent_log, agent_borrows, agent_revoke, tab_menu,
             most_visited, list_recently_closed, reopen_recent, user_first_name, get_home_background, set_home_background, set_home_photo, home_tiles, add_home_tile, remove_home_tile, restore_home_tiles, delete_history_day, list_visits, delete_visit,
             pw_pair_code, pw_pair_cancel, pw_lock, pw_menu, addr_menu, pw_pick, pw_pick_cancel, pw_save, pw_save_no, pw_status, find, find_close, clear_browsing_data, get_settings, set_setting,
             overlay_show, overlay_hide, overlay_state, overlay_size, overlay_close, siteinfo::site_perms, siteinfo::site_perm_set, siteinfo::site_perm_reset, siteinfo::site_info, siteinfo::site_data_clear,siteinfo::qr_code, siteinfo::qr_copy, siteinfo::qr_save, sync_app::sync_check, sync_app::sync_check_apply
@@ -1490,7 +1462,7 @@ fn main() {
             let staging = downloads::staging_dir(&dir).map_err(|e| eprintln!("downloads: no staging folder: {e}")).ok();
             app.manage(downloads::Downloads::new(downloads_dir(app.handle(), &dir, hidden), staging));
             downloads::recover(app.handle());
-            // The agent switch is off at every launch, so a socket left by a crash goes.
+            // A socket left by a crash goes; the server starts below, once the data folder is managed.
             agent::remove_stale(&dir);
             // Job folders left by a crash go too (off the main thread: it reads a folder).
             std::thread::spawn(claude::remove_stale);
@@ -1498,6 +1470,11 @@ fn main() {
             #[cfg(target_os = "macos")]
             std::thread::spawn(brave::remove_stale);
             app.manage(db::DataDir(dir.clone()));
+            // The agent server runs while Iron runs, with no switch (23/12/26). Hidden test runs start
+            // it themselves.
+            if !hidden {
+                agent::launch(&dir);
+            }
             history::start(app.handle());
             #[cfg(feature = "selftest")]
             if urlprobe {
@@ -1550,8 +1527,6 @@ fn main() {
             menu::sync_profiles(app.handle());
             #[cfg(target_os = "macos")]
             menu::sync_uploads(app.handle());
-            #[cfg(target_os = "macos")]
-            menu::sync_always(app.handle());
             // Edit > Spelling and Grammar is native (AppKit), added to the menu bar once it exists.
             #[cfg(target_os = "macos")]
             if !mac::pagetools::install_spelling() {

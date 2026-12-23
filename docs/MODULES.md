@@ -2,6 +2,10 @@
 
 One short section per Rust and UI module, added as they are built.
 
+**23/12/26, no approvals round 1:** the agent server (agent.rs) runs while Iron runs, with no switch; Stop ends every connection and it comes back. The payment stop (risk.rs) looks at the target and where it goes, and on a page that is itself a payment page (pay step address, card field, visible provider frame) stops every button and unseen part (DECISIONS 23/12/26 rounds 1 to 3). tabs.rs `PayWatch` cancels top-frame payment addresses in any tab a run touched until the run ends. The allowance (paystop.rs) lasts the whole run, per host, and grows by one host per stop and yes. The tab menu has no Share with Claude item.
+
+**23/12/26, no approvals:** the agent confirm bar (AgentBar.svelte), site grants, tab freezes, Let Claude Act Without Asking and Upload Without Asking are gone. confirm.rs now holds only the text helpers and the pairing code bar; grants.rs holds only the origin helpers and the Stop lock; paystop.rs holds the one stop left (paying). Older sections below that describe bars, grants or freezes are history. See DECISIONS.md, 23/12/26.
+
 ## Rust (app/src-tauri/src)
 
 ### filters.rs
